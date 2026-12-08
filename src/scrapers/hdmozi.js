@@ -6,10 +6,56 @@
  */
 
 const { extractRpmStream } = require('../utils/rpm');
+const { getStatusContext } = require('../utils/scraper_status');
 const { extractVideaStreams, isValidRuntime, checkPageMetadata } = require('./videa');
 
 const HDMOZI_BASE = 'https://hdmozi.hu';
 const HDMOZI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+/**
+ * Terminal-state tracking for HDMozi scraping.
+ * Only safe metadata is recorded — never response bodies or URLs with tokens.
+ */
+let hdmoziFallbackStatus = { code: 'ok', provider: 'hdmozi' };
+
+/**
+ * Returns the status object to write to: the current diagnostic request's
+ * private context when inside `/api/provider-test`, otherwise the
+ * module-level fallback used by normal `/stream` traffic (unchanged).
+ */
+function activeHdmoziState() {
+  const ctx = getStatusContext();
+  if (ctx && ctx.provider === 'hdmozi') return ctx;
+  return hdmoziFallbackStatus;
+}
+
+function setHdmoziStatus(code) {
+  const target = activeHdmoziState();
+  target.code = String(code || 'ok');
+  target.provider = 'hdmozi';
+  return { ...target };
+}
+
+function getHdmoziStatus() {
+  return { ...activeHdmoziState() };
+}
+
+function resetHdmoziStatus() {
+  const target = activeHdmoziState();
+  target.code = 'ok';
+  target.provider = 'hdmozi';
+  return { ...target };
+}
+
+/**
+ * Pure detector for an explicit site-level empty search response
+ * (WordPress `search-no-results` body class). Never throws.
+ */
+function isHdmoziNoResultsPage(html) {
+  const body = String(html || '');
+  return body.includes('search-no-results') ||
+    /<body[^>]*class=["'][^"']*search-no-results/i.test(body);
+}
 
 function normalize(s) {
   return (s || '')
@@ -72,6 +118,15 @@ async function resolveHdmoziUrl(mediaInfo, season = null, episode = null) {
     if (!resp.ok) return createHdmoziUrl(mediaInfo, season, episode);
 
     const html = await resp.text();
+
+    // Explicit site-level empty result: do NOT fall through to a guessed
+    // slug — the title is simply not catalogued under this query.
+    if (isHdmoziNoResultsPage(html)) {
+      console.warn(`[HDMozi] Site reports no results for "${mediaInfo.title}" (not_found, no slug guessed)`);
+      setHdmoziStatus('not_found');
+      return null;
+    }
+
     const results = [];
     const detailsPattern = /<div class="details">([\s\S]*?)<\/div>\s*<\/div>/gi;
     let m;
@@ -345,10 +400,16 @@ async function scrapeHDMozi(meta) {
       }
     }
 
-    if (!hdmoziUrl) return streams;
+    if (!hdmoziUrl) {
+      if (getHdmoziStatus().code === 'ok') setHdmoziStatus('no_results');
+      return streams;
+    }
 
     const rpmId = await extractRpmIdFromHdmozi(hdmoziUrl, meta);
-    if (!rpmId) return streams;
+    if (!rpmId) {
+      if (getHdmoziStatus().code === 'ok') setHdmoziStatus('no_results');
+      return streams;
+    }
 
     // Videa fallback
     if (typeof rpmId === 'string' && (rpmId.startsWith('videa:') || /^[a-zA-Z0-9]{16}$/.test(rpmId))) {
@@ -417,5 +478,9 @@ async function scrapeHDMozi(meta) {
 module.exports = {
   scrapeHDMozi,
   resolveHdmoziUrl,
-  extractRpmIdFromHdmozi
+  extractRpmIdFromHdmozi,
+  isHdmoziNoResultsPage,
+  setHdmoziStatus,
+  getHdmoziStatus,
+  resetHdmoziStatus
 };

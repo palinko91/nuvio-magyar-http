@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>NetMozi ellenőrzés</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #15191f; color: #f1f3f5; margin: 0; padding: 20px; }
+  main { max-width: 560px; margin: 0 auto; background: #20262e; border: 1px solid #39424d; border-radius: 12px; padding: 24px; }
+  h1 { font-size: 1.3rem; margin: 0 0 12px; }
+  p { line-height: 1.5; }
+  label { display: block; margin: 12px 0 4px; font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; font-size: 1rem; border-radius: 6px; border: 1px solid #536274; background: #15191f; color: #f1f3f5; }
+  button { margin-top: 14px; padding: 10px 18px; font-size: 1rem; border-radius: 7px; border: 1px solid #7d94ad; background: #35475e; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #captchaImg { display: block; margin: 12px 0; max-width: 100%; border-radius: 6px; border: 1px solid #536274; background: #fff; }
+  #status, #result { padding: 10px 12px; border-radius: 6px; margin: 12px 0; }
+  .ok { background: #12351f; border: 1px solid #2c7a3f; }
+  .warn { background: #3d2f10; border: 1px solid #a07c1f; }
+  .err { background: #471b1b; border: 1px solid #a03a3a; }
+  .row { display: flex; gap: 8px; }
+  .row > div { flex: 1; }
+  small { color: #b8c5d5; }
+</style>
+</head>
+<body>
+<main>
+  <h1>NetMozi vendég-ellenőrzés</h1>
+  <p>A NetMozi vendégként időnként ellenőrző kódot kér. Írd be az alábbi képen látható kódot — a szerver <strong>csak továbbítja</strong> a NetMozi saját ellenőrző rendszerének, nem fejti meg helyetted. Sikeres ellenőrzés után kb. 6 órán át nem kér új kódot.</p>
+  <div id="status">Állapot lekérdezése…</div>
+
+  <div class="row">
+    <div><label for="mid">NetMozi azonosító (mid)</label><input id="mid" inputmode="numeric" placeholder="pl. 1390"></div>
+    <div><label for="season">Évad</label><input id="season" inputmode="numeric" placeholder="pl. 9"></div>
+    <div><label for="episode">Rész</label><input id="episode" inputmode="numeric" placeholder="pl. 9"></div>
+  </div>
+  <button id="startBtn" type="button">Ellenőrző kép kérése</button>
+
+  <div id="challenge" hidden>
+    <img id="captchaImg" alt="Ellenőrző kód képe">
+    <label for="code">A képen látható kód</label>
+    <input id="code" autocomplete="off" maxlength="8" placeholder="4 karakter">
+    <button id="submitBtn" type="button">Ellenőrzés beküldése</button>
+  </div>
+  <div id="result"></div>
+  <p><small>Filmekhez hagyd üresen az évad/rész mezőket. Ha Dockerben fut az addon, ezt az oldalt a hosztolt porton keresztül nyisd meg ugyanabban a böngészőben.</small></p>
+</main>
+<script>
+(function () {
+  var statusEl = document.getElementById('status');
+  var resultEl = document.getElementById('result');
+  var challengeEl = document.getElementById('challenge');
+  var imgEl = document.getElementById('captchaImg');
+  var pendingId = null;
+
+  function show(el, cls, text) { el.className = cls; el.textContent = text; }
+  function api(url, body) {
+    return fetch(url, {
+      method: body ? 'POST' : 'GET',
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (r) { return r.json(); });
+  }
+  function refreshStatus() {
+    api('/api/netmozi/verify/status').then(function (s) {
+      if (s.ok && s.verified) {
+        show(statusEl, 'ok', 'Ellenőrzött munkamenet, érvényes: ' + (s.validUntil || 'ismeretlen ideig'));
+      } else {
+        show(statusEl, 'warn', 'Nincs érvényes ellenőrzés. Kérj képet és írd be a kódot.');
+      }
+    }).catch(function () { show(statusEl, 'err', 'Az állapot nem érhető el.'); });
+  }
+  document.getElementById('startBtn').addEventListener('click', function () {
+    show(resultEl, '', '');
+    var mid = document.getElementById('mid').value.trim();
+    var season = document.getElementById('season').value.trim();
+    var episode = document.getElementById('episode').value.trim();
+    var btn = this; btn.disabled = true;
+    api('/api/netmozi/verify/start', { mid: mid, season: season, episode: episode }).then(function (r) {
+      btn.disabled = false;
+      if (!r.ok) { show(resultEl, 'err', r.error || 'Nem indítható.'); return; }
+      if (r.verified) {
+        show(resultEl, 'ok', r.alreadyVerified ? 'Már ellenőrzött munkamenet van érvényben.' : 'Ellenőrzés sikeres, nincs szükség kódra.');
+        challengeEl.hidden = true; refreshStatus(); return;
+      }
+      if (r.verificationRequired) {
+        pendingId = r.pendingId;
+        imgEl.src = r.imageUrl + '&t=' + Date.now();
+        challengeEl.hidden = false;
+        document.getElementById('code').value = '';
+        document.getElementById('code').focus();
+        show(resultEl, 'warn', 'Írd be a képen látható kódot, majd küldd be.');
+      }
+    }).catch(function () { btn.disabled = false; show(resultEl, 'err', 'Hálózati hiba.'); });
+  });
+  document.getElementById('submitBtn').addEventListener('click', function () {
+    var code = document.getElementById('code').value.trim();
+    var btn = this; btn.disabled = true;
+    api('/api/netmozi/verify/submit', { pendingId: pendingId, captcha: code }).then(function (r) {
+      btn.disabled = false;
+      if (r.ok && r.verified) {
+        show(resultEl, 'ok', 'Sikeres ellenőrzés, érvényes: ' + (r.validUntil || 'ismeretlen ideig'));
+        challengeEl.hidden = true; pendingId = null; refreshStatus();
+      } else {
+        show(resultEl, 'err', (r && r.error) || 'Sikertelen, kérj új képet.');
+        pendingId = null; challengeEl.hidden = true;
+      }
+    }).catch(function () { btn.disabled = false; show(resultEl, 'err', 'Hálózati hiba.'); });
+  });
+  refreshStatus();
+})();
+</script>
+</body>
+</html>

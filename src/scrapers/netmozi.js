@@ -9,6 +9,8 @@ const tls = require('tls');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { unpack, resolveContent } = require('../utils/linkpayload');
+const { getStatusContext } = require('../utils/scraper_status');
+const { createNetMoziSession } = require('../utils/netmozi_session');
 const { isDownloadOnlyHost, isUrlIpLocked } = require('../utils/netmozi_hosters');
 const { extractVideaStreams } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
@@ -61,6 +63,73 @@ function normalize(str) {
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Conjunction-insensitive canonical form for title matching.
+ * Hungarian `és`, English `and` and `&` (already stripped to a space by
+ * normalize) carry no distinguishing meaning, so `Rick and Morty`,
+ * `Rick és Morty` and `Rick & Morty` all canonicalize to `rick morty`.
+ * The original (non-canonical) strings are still used for website searches.
+ */
+function canonicalTitle(normed) {
+  return String(normed || '')
+    .split(' ')
+    .filter(t => t && t !== 'es' && t !== 'and')
+    .join(' ');
+}
+
+/**
+ * Scores a normalized item title against a normalized search target.
+ * Returns 100 (exact), 80 (canonical whole-phrase match, e.g. és/and/&
+ * equivalence), 75 (legacy whole-phrase word match), 60 (token-overlap
+ * fallback: every significant target token is contained in the item or
+ * vice versa, with at least 2 shared tokens), or 0 (no match).
+ * Canonical matches outrank legacy partials so a true cross-language title
+ * always beats an unrelated single-word subset of the query.
+ * The token floor avoids matching unrelated titles on a single common word.
+ */
+function scoreTitleMatch(normItem, normTarget) {
+  if (!normItem || !normTarget) return 0;
+  if (normItem === normTarget) return 100;
+
+  const safeTarget = escapeRegex(normTarget);
+  const safeItem = escapeRegex(normItem);
+  const wholePhrase = (hay, needle) =>
+    new RegExp(`(?:^|\\s)${needle}(?:\\s|$)`, 'i').test(hay);
+  const isWordMatch = normTarget.length <= 3
+    ? wholePhrase(normItem, safeTarget)
+    : (wholePhrase(normItem, safeTarget) ||
+      (normItem.length > 3 && wholePhrase(normTarget, safeItem)));
+  if (isWordMatch) return 75;
+
+  const canonItem = canonicalTitle(normItem);
+  const canonTarget = canonicalTitle(normTarget);
+  if (canonItem && canonTarget) {
+    if (canonItem === canonTarget) return 80;
+    const safeCanonTarget = escapeRegex(canonTarget);
+    const safeCanonItem = escapeRegex(canonItem);
+    if (wholePhrase(canonItem, safeCanonTarget) ||
+      wholePhrase(canonTarget, safeCanonItem)) return 80;
+
+    // Token-overlap fallback: require at least 2 shared significant tokens
+    // and full containment of one side's token set in the other.
+    // Numeric tokens are always significant so numbered sequels
+    // (e.g. John Wick 4 vs John Wick 3) stay distinguishable.
+    const sigTokens = s => s.split(' ').filter(t => t.length > 2 || /\d/.test(t));
+    const itemTokens = sigTokens(canonItem);
+    const targetTokens = sigTokens(canonTarget);
+    if (itemTokens.length >= 2 && targetTokens.length >= 2) {
+      const itemSet = new Set(itemTokens);
+      const targetSet = new Set(targetTokens);
+      const shared = targetTokens.filter(t => itemSet.has(t)).length;
+      const allTargetInItem = targetTokens.every(t => itemSet.has(t));
+      const allItemInTarget = itemTokens.every(t => targetSet.has(t));
+      if (shared >= 2 && (allTargetInItem || allItemInTarget)) return 60;
+    }
+  }
+
+  return 0;
 }
 
 function decodeChunkedBuffer(buf) {
@@ -222,6 +291,34 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
         // debug log removed
       }
 
+      if (options.binary) {
+        // Binary mode (e.g. CAPTCHA images): return the raw bytes untouched.
+        let buf;
+        if ((headers['transfer-encoding'] || '').toLowerCase().includes('chunked')) {
+          const parts = [];
+          let pos = 0;
+          while (pos < rawBody.length) {
+            let crlf = -1;
+            for (let i = pos; i < rawBody.length - 1; i++) {
+              if (rawBody[i] === 0x0D && rawBody[i + 1] === 0x0A) { crlf = i; break; }
+            }
+            if (crlf === -1) break;
+            const sizeStr = rawBody.slice(pos, crlf).toString('ascii').trim().split(';')[0];
+            const chunkSize = parseInt(sizeStr, 16);
+            if (isNaN(chunkSize) || chunkSize === 0) break;
+            const start = crlf + 2;
+            const end = start + chunkSize;
+            if (end > rawBody.length) { parts.push(rawBody.slice(start)); break; }
+            parts.push(rawBody.slice(start, end));
+            pos = end + 2;
+          }
+          buf = Buffer.concat(parts);
+        } else {
+          buf = rawBody;
+        }
+        return resolve({ statusCode, headers, body: buf });
+      }
+
       resolve({ statusCode, headers, body: bodyStr });
     });
 
@@ -291,12 +388,7 @@ function parseCandidatesFromHtml(html, isSeries, normTarget, targetYear) {
       const itemDesc = descMatch ? descMatch[1].replace(/<[^>]+>/g, '').trim() : '';
 
       const normItem = normalize(itemTitle);
-      const safeTarget = escapeRegex(normTarget);
-      const safeItem = escapeRegex(normItem);
-      const isWordMatch = normTarget.length <= 3
-        ? new RegExp(`(?:^|\\s)${safeTarget}(?:\\s|$)`, 'i').test(normItem)
-        : (new RegExp(`(?:^|\\s)${safeTarget}(?:\\s|$)`, 'i').test(normItem) || (normItem.length > 3 && new RegExp(`(?:^|\\s)${safeItem}(?:\\s|$)`, 'i').test(normTarget)));
-      const matchScore = normItem === normTarget ? 100 : (isWordMatch ? 75 : 0);
+      const matchScore = scoreTitleMatch(normItem, normTarget);
       if (isSeries === false && targetYear && itemYear && Math.abs(parseInt(targetYear, 10) - parseInt(itemYear, 10)) > 1) {
         continue;
       }
@@ -350,12 +442,7 @@ function parseCandidatesFromHtml(html, isSeries, normTarget, targetYear) {
       const itemDesc = descMatch ? descMatch[1].replace(/<[^>]+>/g, '').trim() : '';
 
       const normItem = normalize(itemTitle);
-      const safeTarget = escapeRegex(normTarget);
-      const safeItem = escapeRegex(normItem);
-      const isWordMatch = normTarget.length <= 3
-        ? new RegExp(`(?:^|\\s)${safeTarget}(?:\\s|$)`, 'i').test(normItem)
-        : (new RegExp(`(?:^|\\s)${safeTarget}(?:\\s|$)`, 'i').test(normItem) || (normItem.length > 3 && new RegExp(`(?:^|\\s)${safeItem}(?:\\s|$)`, 'i').test(normTarget)));
-      const matchScore = normItem === normTarget ? 100 : (isWordMatch ? 75 : 0);
+      const matchScore = scoreTitleMatch(normItem, normTarget);
       if (isSeries === false && targetYear && itemYear && Math.abs(parseInt(targetYear, 10) - parseInt(itemYear, 10)) > 1) {
         continue;
       }
@@ -383,6 +470,177 @@ function parseCandidatesFromHtml(html, isSeries, normTarget, targetYear) {
   }
 
   return candidates;
+}
+
+/**
+ * Parses every available AJAX result variant (classic / modern / tv) and
+ * merges the candidates, deduplicated by stable content ID (numeric mid when
+ * present, otherwise the exact result link). The exact opaque slug returned
+ * by the search is always preserved; nothing is synthesized or rewritten.
+ * Ranking (score) of each surviving candidate is left untouched.
+ */
+function parseAjaxVariants(dataHtml, isSeries, normTarget, targetYear) {
+  const merged = [];
+  if (!dataHtml || typeof dataHtml !== 'object') return merged;
+  for (const key of ['classic', 'modern', 'tv']) {
+    const raw = dataHtml[key];
+    if (!raw || typeof raw !== 'string') continue;
+    const resolved = resolveContent(raw);
+    const parsed = parseCandidatesFromHtml(resolved, isSeries, normTarget, targetYear);
+    for (const c of parsed) {
+      const idKey = c.mid
+        ? `mid:${c.isSeries ? 's' : 'm'}:${c.mid}`
+        : `link:${c.link}`;
+      const existing = merged.find(m =>
+        (m.key === idKey) ||
+        (m.candidate.link && m.candidate.link === c.link));
+      if (existing) {
+        if (c.score > existing.candidate.score) existing.candidate = c;
+      } else {
+        merged.push({ key: idKey, candidate: c });
+      }
+    }
+  }
+  return merged.map(m => m.candidate);
+}
+
+/**
+ * Terminal-state tracking for NetMozi scraping.
+ * The public scraper functions keep returning plain stream arrays; this
+ * status object lets diagnostics (e.g. /api/provider-test) distinguish
+ * `captcha_required` / `missing_token` from ordinary `no_results`.
+ * Only safe metadata (provider, mid, season, episode) is recorded —
+ * never cookies, tokens, or response bodies.
+ */
+const NETMOZI_STATUS_PRIORITY = {
+  ok: 0,
+  no_results: 1,
+  error: 2,
+  missing_token: 3,
+  expired_token: 3,
+  captcha_required: 4
+};
+
+/**
+ * Shared persistent guest session (website-issued cookies + verification
+ * timestamp). One session is reused across all episodes until it lapses;
+ * per-request diagnostic status stays independent via AsyncLocalStorage.
+ */
+let netmoziSessionStore = null;
+
+function getNetMoziSession() {
+  if (!netmoziSessionStore) netmoziSessionStore = createNetMoziSession();
+  return netmoziSessionStore;
+}
+
+function getSessionJar() {
+  return getNetMoziSession().checkoutJar();
+}
+
+let netmoziFallbackStatus = { code: 'ok', provider: 'netmozi', mid: '', season: null, episode: null };
+
+/**
+ * Returns the status object to write to: the current diagnostic request's
+ * private context when inside `/api/provider-test`, otherwise the
+ * module-level fallback used by normal `/stream` traffic (unchanged).
+ */
+function activeNetMoziState() {
+  const ctx = getStatusContext();
+  if (ctx && ctx.provider === 'netmozi') return ctx;
+  return netmoziFallbackStatus;
+}
+
+function setNetMoziStatus(code, info = {}) {
+  const target = activeNetMoziState();
+  const next = String(code || 'ok');
+  const curPriority = NETMOZI_STATUS_PRIORITY[target.code] ?? 0;
+  const nextPriority = NETMOZI_STATUS_PRIORITY[next] ?? 0;
+  if (nextPriority < curPriority) return { ...target };
+  target.code = next;
+  target.provider = 'netmozi';
+  if (info.mid !== undefined && info.mid !== null) target.mid = String(info.mid);
+  if (info.season !== undefined) target.season = info.season;
+  if (info.episode !== undefined) target.episode = info.episode;
+  return { ...target };
+}
+
+function getNetMoziStatus() {
+  return { ...activeNetMoziState() };
+}
+
+function resetNetMoziStatus() {
+  const target = activeNetMoziState();
+  target.code = 'ok';
+  target.provider = 'netmozi';
+  target.mid = '';
+  target.season = null;
+  target.episode = null;
+  return { ...target };
+}
+
+/**
+ * Pure classifier for a /details/loadLinks response body.
+ * Returns 'captcha_required' only when the endpoint explicitly reports
+ * `{"success":0,"captcha":1,...}`; 'ok' when success is truthy;
+ * 'no_results' otherwise. Never throws.
+ */
+function classifyLoadLinksBody(bodyStr) {
+  try {
+    const data = JSON.parse(String(bodyStr || ''));
+    if (data && data.success) return 'ok';
+    if (data && (data.captcha === 1 || data.captcha === true || data.captcha === '1')) return 'captcha_required';
+    return 'no_results';
+  } catch (e) {
+    return 'no_results';
+  }
+}
+
+/**
+ * Pure detector for the Mindjart missing-token gate page
+ * ("A hivatkozás lejárt vagy érvénytelen … Nem érkezett token …").
+ * Never throws.
+ */
+function isMindjartMissingTokenPage(statusCode, html) {
+  if (Number(statusCode) !== 403) return false;
+  const body = String(html || '');
+  return body.includes('Nem érkezett token') ||
+    body.includes('hivatkozás lejárt vagy érvénytelen') ||
+    body.includes('Tokenazonosító: Nincs token');
+}
+
+/**
+ * Classifies a Mindjart link-listing response.
+ * Returns 'missing_token' when the website reports no token was supplied,
+ * 'expired_token' when a previously issued token has lapsed, or null when
+ * the response is not a token-gate page. Never throws. Reads only the
+ * machine-readable diagnostic fields (Hibakód/Eredmény), never any secret.
+ */
+function classifyMindjartGate(statusCode, html) {
+  const body = String(html || '');
+  if (!body) return null;
+  const codeMatch = body.match(/Hibakód:\s*([^\s<]+)/i);
+  const code = codeMatch ? codeMatch[1].toLowerCase() : '';
+  if (code === 'missing') return 'missing_token';
+  if (code === 'expired' || /lej[aá]rt/i.test(code)) return 'expired_token';
+  if (isMindjartMissingTokenPage(statusCode, body)) return 'missing_token';
+  if (Number(statusCode) === 403 && /lej[aá]rt/i.test(body)) return 'expired_token';
+  return null;
+}
+
+/**
+ * Returns true when a previous direct Mindjart attempt in this request
+ * already established the missing-token gate for the exact same target.
+ * Lets callers skip re-requesting the identical token-less listing URL.
+ * Pure; never throws. Season/episode default to 1, mirroring the
+ * `s = season || 1` / `e = episode || 1` URL defaults in
+ * scrapeMindjartDirect, so only truly identical targets match.
+ */
+function isSameMissingTokenTarget(status, mid, season, episode) {
+  if (!status || status.code !== 'missing_token') return false;
+  if (!status.mid || mid === undefined || mid === null || String(mid) === '') return false;
+  if (String(status.mid) !== String(mid)) return false;
+  return Number(status.season ?? 1) === Number(season ?? 1) &&
+    Number(status.episode ?? 1) === Number(episode ?? 1);
 }
 
 function formatNetMoziStream(loc, cleanTitle) {
@@ -514,7 +772,7 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
     : { clientIp: optsOrClientIp };
   const clientIp = opts.clientIp || null;
   const streams = [];
-  const cookieJar = new Map();
+  const cookieJar = getSessionJar();
   const reqOpts = { clientIp };
 
   try {
@@ -549,15 +807,17 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
         try {
           const data = JSON.parse(resultsRes.body);
           if (data && data.success) {
-            const classicHtml = data.html?.classic || '';
-            const resolvedHtml = resolveContent(classicHtml);
-            candidates = parseCandidatesFromHtml(resolvedHtml, isSeries, normTarget, targetYear);
+            candidates = parseAjaxVariants(data.html, isSeries, normTarget, targetYear);
           }
         } catch (e) {}
       }
     }
 
-    if (candidates.length === 0) return streams;
+    if (candidates.length === 0) {
+      getNetMoziSession().checkinJar(cookieJar);
+      setNetMoziStatus('no_results', { season, episode });
+      return streams;
+    }
 
     candidates.sort((a, b) => b.score - a.score);
     const best = candidates[0];
@@ -574,6 +834,7 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
       const e = episode || 1;
       const directStreams = await scrapeMindjartDirect(best.mid, best.isSeries, s, e, cleanTitle, scrapeOpts);
       if (directStreams && directStreams.length > 0) {
+        getNetMoziSession().checkinJar(cookieJar);
         return directStreams;
       }
     }
@@ -589,6 +850,7 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
     return await scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, scrapeOpts, cookieJar, season, episode);
   } catch (err) {
     console.warn('[NetMozi] Scraping error:', err.message);
+    try { getNetMoziSession().checkinJar(cookieJar); } catch (e) {}
   }
 
   return streams;
@@ -697,8 +959,9 @@ async function scrapeNetMozi(metaOrTitle, year = null, season = null, episode = 
         ? `https://netmozi.com/sorozatok/${mid}/${finalSlug}/s${s}/e${e}`
         : `https://netmozi.com/filmek/${mid}/${finalSlug}`;
 
-      const cookieJar = new Map();
+      const cookieJar = getSessionJar();
       const fallbackStreams = await scrapeNetMoziDetailPage(pageUrl, cleanTitle || finalSlug.replace(/-/g, ' '), { ...scrapeOpts, mid }, cookieJar, s, e);
+      getNetMoziSession().checkinJar(cookieJar);
       return fallbackStreams;
     }
   }
@@ -762,6 +1025,10 @@ function parseMindjartRows(html, opts = {}) {
   const remoteNoProxy = Boolean(opts.remoteNoProxy);
 
   const rowRe = /<tr\b([^>]*)data-link-row([^>]*)>([\s\S]*?)<\/tr>/gi;
+  // Mindjart row links are either plain "/links/open/<id>" or carry a
+  // server-issued query token ("/links/open/<id>?token=..."); both forms
+  // are followed the same way (the token is never logged or stored).
+  const openRouteRe = /href=["'](\/links\/open\/\d+(?:\?[^"']*)?)["']/i;
   for (const m of html.matchAll(rowRe)) {
     const attrStr = `${m[1] || ''} ${m[2] || ''}`;
     const body = m[3] || '';
@@ -772,7 +1039,7 @@ function parseMindjartRows(html, opts = {}) {
     const linkType = (attrStr.match(/data-link-type=["']([^"']+)["']/i)?.[1] || '').toLowerCase();
     if (linkType === 'download') continue;
 
-    const routeMatch = body.match(/href=["'](\/links\/open\/\d+)["']/i);
+    const routeMatch = body.match(openRouteRe);
     if (!routeMatch) continue;
 
     const linkLang = (attrStr.match(/data-link-language=["']([^"']+)["']/i)?.[1] || '').toLowerCase();
@@ -842,7 +1109,7 @@ function parseMindjartRows(html, opts = {}) {
 
   // Fallback for legacy or encrypted payload HTML tables without data-link-row
   const seen = new Set();
-  for (const m of html.matchAll(/href=["'](\/links\/open\/\d+)["']/g)) {
+  for (const m of html.matchAll(/href=["'](\/links\/open\/\d+(?:\?[^"']*)?)["']/g)) {
     if (!seen.has(m[1])) {
       seen.add(m[1]);
       candidates.push({
@@ -1015,6 +1282,12 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
     : { clientIp: optsOrClientIp };
   try {
     if (!movieId) return [];
+    if (isSameMissingTokenTarget(getNetMoziStatus(), movieId, season, episode)) {
+      // This exact token-less listing URL already returned the missing-token
+      // gate earlier in this request; re-requesting it cannot succeed.
+      // Fall through to the detail-page + loadLinks flow instead.
+      return [];
+    }
     const b64 = Buffer.from(String(movieId)).toString('base64');
     const s = season || 1;
     const e = episode || 1;
@@ -1029,8 +1302,26 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
       },
       signal: AbortSignal.timeout(5000)
     });
-    if (!pageRes.ok) return [];
+    if (!pageRes.ok) {
+      const errBody = await pageRes.text().catch(() => '');
+      const gate = classifyMindjartGate(pageRes.status, errBody);
+      if (gate) {
+        // Token gate page: the direct Mindjart bypass requires a
+        // session token now. Report it distinctly; do NOT retry or forge one.
+        setNetMoziStatus(gate, { mid: movieId, season, episode });
+        console.warn(`[NetMozi] Mindjart ${gate === 'expired_token' ? 'expired-token' : 'missing-token'} gate (mid=${movieId} s=${season || 1} e=${episode || 1})`);
+      } else {
+        setNetMoziStatus('error', { mid: movieId, season, episode });
+      }
+      return [];
+    }
     const html = await pageRes.text();
+    const bodyGate = classifyMindjartGate(pageRes.status, html);
+    if (bodyGate) {
+      setNetMoziStatus(bodyGate, { mid: movieId, season, episode });
+      console.warn(`[NetMozi] Mindjart ${bodyGate === 'expired_token' ? 'expired-token' : 'missing-token'} gate (mid=${movieId} s=${season || 1} e=${episode || 1})`);
+      return [];
+    }
     return await resolveMindjartHtml(html, mindjartUrl, cleanTitle, { ...opts, mid: opts.mid || movieId }, new Map(), false);
   } catch (err) {
     console.warn('[NetMozi] scrapeMindjartDirect error:', err.message);
@@ -1103,12 +1394,30 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     try {
       linksData = JSON.parse(loadLinksRes.body);
     } catch (e) {
+      getNetMoziSession().checkinJar(cookieJar);
+      setNetMoziStatus('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
       return streams;
     }
 
     if (!linksData || !linksData.success) {
+      getNetMoziSession().checkinJar(cookieJar);
+      const classification = classifyLoadLinksBody(loadLinksRes.body);
+      if (classification === 'captcha_required') {
+        // Explicit guest CAPTCHA gate: the stored session is (or has become)
+        // unverified. Report it as a terminal state; do NOT retry, solve, or
+        // bypass it. Verification happens through the genuine website flow.
+        getNetMoziSession().markUnverified();
+        setNetMoziStatus('captcha_required', { mid: movieId, season: targetSeason, episode: targetEpisode });
+        console.warn(`[NetMozi] Guest CAPTCHA required (provider=netmozi mid=${movieId} season=${targetSeason} episode=${targetEpisode})`);
+      } else {
+        setNetMoziStatus('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
+      }
       return streams;
     }
+
+    // A successful link load means the guest session is currently authorized.
+    getNetMoziSession().markVerified();
+    getNetMoziSession().checkinJar(cookieJar);
 
     let mindjartUrl = null;
     if (linksData.html) {
@@ -1130,7 +1439,16 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     const mindjartRes = await netmoziFetchWithRedirects(mindjartUrl, { referer: 'https://netmozi.com/', clientIp }, cookieJar);
     if (!mindjartRes.body) return streams;
 
-    return await resolveMindjartHtml(
+    // The token-bearing listing itself can report an expired (or missing)
+    // token; distinguish that from ordinary empty results.
+    const listingGate = classifyMindjartGate(mindjartRes.statusCode, mindjartRes.body);
+    if (listingGate) {
+      setNetMoziStatus(listingGate, { mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode });
+      console.warn(`[NetMozi] Mindjart ${listingGate === 'expired_token' ? 'expired-token' : 'missing-token'} listing (mid=${opts.mid || movieId} s=${targetSeason || 1} e=${targetEpisode || 1})`);
+      return streams;
+    }
+
+    const _resolvedStreams = await resolveMindjartHtml(
       mindjartRes.body,
       mindjartUrl,
       cleanTitle,
@@ -1138,10 +1456,349 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
       cookieJar,
       true
     );
+    return _resolvedStreams;
   } catch (err) {
     console.warn('[NetMozi] scrapeNetMoziDetailPage error:', err.message);
   }
   return streams;
+}
+
+/**
+ * Extracts [data-link-loader] blocks from an episode/details page.
+ * Each loader carries the movie id, page token, CSRF query and (for series)
+ * the season/episode it belongs to. Pure; never throws.
+ */
+function extractLoaders(html) {
+  const out = [];
+  try {
+    for (const m of String(html || '').matchAll(/<div[^>]*data-link-loader[^>]*>/gi)) {
+      const tag = m[0];
+      const get = n => {
+        const mm = tag.match(new RegExp(`data-${n}="([^"]*)"`));
+        return mm ? mm[1] : null;
+      };
+      out.push({
+        movieId: get('movie-id'),
+        token: get('token'),
+        csrf: get('csrf'),
+        season: get('season'),
+        episode: get('episode')
+      });
+    }
+  } catch (e) {}
+  return out;
+}
+
+/**
+ * Picks the loader matching the requested season/episode, falling back to
+ * the first loader on the page. Pure; never throws.
+ */
+function pickLoader(loaders, season, episode) {
+  if (!Array.isArray(loaders) || loaders.length === 0) return null;
+  const key = v => (v === null || v === undefined || v === '' ? '' : String(v));
+  const wantedS = key(season);
+  const wantedE = key(episode);
+  if (wantedS !== '' || wantedE !== '') {
+    const match = loaders.find(l => key(l.season) === wantedS && key(l.episode) === wantedE);
+    if (match) return match;
+  }
+  return loaders[0];
+}
+
+/**
+ * Parses a guest link-CAPTCHA form (as returned by details/loadLinks with
+ * {"success":0,"captcha":1,...}) into the fields needed to display the
+ * challenge image and to submit the human-typed code. Returns null when the
+ * form is not usable. Pure; never throws; extracts no secrets beyond the
+ * single-use challenge hidden fields, which callers must never log.
+ */
+function parseCaptchaForm(html) {
+  try {
+    const h = String(html || '');
+    const formM = h.match(/<form[^>]*data-link-captcha[^>]*>/i);
+    if (!formM) return null;
+    const endpoint = (formM[0].match(/data-endpoint="([^"]+)"/i) || [])[1] || null;
+    const inputs = {};
+    for (const im of h.matchAll(/<input[^>]*>/gi)) {
+      const tag = im[0];
+      const name = (tag.match(/name="([^"]+)"/i) || [])[1];
+      if (!name) continue;
+      if (!(name in inputs)) inputs[name] = (tag.match(/value="([^"]*)"/i) || [])[1] || '';
+    }
+    let imageSrc = null;
+    const imgM = h.match(/<img[^>]*src="([^"]+)"[^>]*data-link-captcha-image/i) ||
+      h.match(/<img[^>]*data-link-captcha-image[^>]*src="([^"]+)"/i);
+    if (imgM) imageSrc = imgM[1].replace(/&amp;/g, '&');
+    if (!endpoint || !imageSrc) return null;
+    if (!inputs.csrf_token || !inputs.captcha_context) return null;
+    return {
+      endpoint,
+      imageSrc,
+      csrf_token: inputs.csrf_token,
+      captcha_context: inputs.captcha_context,
+      token: inputs.token || ''
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Pending human verifications: id -> {mid, season, episode, endpoint,
+// imageSrc, csrf_token, captcha_context, token, createdAt}. Single-use and
+// short-lived; only random ids ever leave the process.
+const pendingVerifications = new Map();
+const PENDING_TTL_MS = 10 * 60 * 1000;
+const MAX_PENDING = 50;
+
+function sweepPendingVerifications(now = Date.now()) {
+  for (const [k, v] of pendingVerifications) {
+    if (!v || now - v.createdAt > PENDING_TTL_MS) pendingVerifications.delete(k);
+  }
+}
+
+/**
+ * Default network transport for the verification flow (real website calls).
+ * Tests inject fakes with the same shape.
+ */
+const defaultVerificationTransport = {
+  fetchPage: (url, jar) => netmoziFetchWithRedirects(url, { referer: 'https://netmozi.com/' }, jar),
+  postForm: (url, body, referer, jar) => netmoziTlsRequest(url, {
+    method: 'POST',
+    body,
+    referer,
+    headers: {
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+    }
+  }, jar),
+  fetchImage: (url, jar) => netmoziTlsRequest(url, {
+    referer: 'https://netmozi.com/',
+    binary: true,
+    headers: { Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' }
+  }, jar)
+};
+
+/**
+ * Starts a guest verification for one episode (or movie).
+ * - Reuses the stored session when still valid (no network needed).
+ * - Otherwise performs the genuine loadLinks request; on captcha:1 it
+ *   stores the single-use challenge and returns a local image URL.
+ * Never solves, forges, or bypasses anything: only a human-typed code
+ * submitted via submitNetMoziVerification can complete verification.
+ */
+async function startNetMoziVerification(input = {}, deps = {}) {
+  const session = deps.session || getNetMoziSession();
+  const transport = deps.transport || defaultVerificationTransport;
+  const mid = String(input.mid || '');
+  if (!/^\d+$/.test(mid)) return { ok: false, error: 'Érvénytelen NetMozi azonosító.' };
+  const num = v => (v === null || v === undefined || v === '' ? null : Number(v));
+  const s = num(input.season);
+  const e = num(input.episode);
+  if ((s !== null && (!Number.isInteger(s) || s < 0)) || (e !== null && (!Number.isInteger(e) || e < 0))) {
+    return { ok: false, error: 'Érvénytelen évad- vagy epizódszám.' };
+  }
+  if (session.isVerified()) {
+    return {
+      ok: true, verified: true, alreadyVerified: true,
+      validUntil: new Date(session.verifiedUntil()).toISOString(),
+      mid, season: s, episode: e,
+      persisted: session.lastPersistOk !== false,
+      ...(session.lastPersistOk === false ? { persistWarning: session.lastPersistError || 'A munkamenet nincs fájlba mentve.' } : {})
+    };
+  }
+
+  const jar = session.checkoutJar();
+  let page;
+  try {
+    page = await transport.fetchPage(`https://netmozi.com/details/${mid}`, jar);
+  } catch (err) {
+    return { ok: false, error: 'Az adatlap nem érhető el.' };
+  }
+  session.checkinJar(jar);
+  if (!page || Number(page.statusCode) < 200 || Number(page.statusCode) >= 300 || !page.body) {
+    return { ok: false, error: 'Az adatlap nem érhető el.' };
+  }
+
+  let csrf = null;
+  let pageToken = '';
+  const loader = pickLoader(extractLoaders(page.body), s, e);
+  if (loader) {
+    csrf = loader.csrf || null;
+    pageToken = loader.token || '';
+  }
+  if (!csrf) {
+    const m = String(page.body).match(/data-csrf="(\?c=[a-f0-9]{40})"/i) ||
+      String(page.body).match(/(\?c=[a-f0-9]{40})/i);
+    if (m) csrf = m[1].startsWith('?') ? m[1] : `?${m[1]}`;
+  }
+  if (!csrf) return { ok: false, error: 'Az ellenőrzés most nem indítható.' };
+
+  const isSeries = Boolean(s && e);
+  const postBody = isSeries
+    ? `token=${encodeURIComponent(pageToken)}&season=${s}&episode=${e}`
+    : `token=${encodeURIComponent(pageToken)}`;
+  let res;
+  try {
+    res = await transport.postForm(
+      `https://netmozi.com/details/loadLinks/${mid}${csrf}`,
+      postBody,
+      `https://netmozi.com/details/${mid}`,
+      jar
+    );
+  } catch (err) {
+    return { ok: false, error: 'Az ellenőrzés most nem indítható.' };
+  }
+  session.checkinJar(jar);
+
+  let data;
+  try {
+    data = JSON.parse(res.body);
+  } catch (err) {
+    return { ok: false, error: 'Érvénytelen válasz érkezett.' };
+  }
+
+  if (data && data.success) {
+    const persisted = session.markVerified();
+    return {
+      ok: true, verified: true, alreadyVerified: false,
+      validUntil: new Date(session.verifiedUntil()).toISOString(),
+      mid, season: s, episode: e,
+      persisted: persisted.ok === true,
+      ...(persisted.ok ? {} : { persistWarning: persisted.error })
+    };
+  }
+
+  if (data && data.captcha === 1 && typeof data.html === 'string') {
+    session.markUnverified();
+    const form = parseCaptchaForm(data.html);
+    if (!form) return { ok: false, error: 'Az ellenőrző űrlap nem dolgozható fel.' };
+    let imageAbs;
+    try {
+      imageAbs = new URL(form.imageSrc, 'https://netmozi.com').toString();
+    } catch (err) {
+      return { ok: false, error: 'Az ellenőrző kép nem érhető el.' };
+    }
+    sweepPendingVerifications(session.now());
+    if (pendingVerifications.size >= MAX_PENDING) {
+      return { ok: false, error: 'Túl sok függő ellenőrzés, próbáld később.' };
+    }
+    const id = crypto.randomBytes(16).toString('hex');
+    pendingVerifications.set(id, {
+      mid, season: s, episode: e,
+      endpoint: form.endpoint,
+      imageSrc: imageAbs,
+      csrf_token: form.csrf_token,
+      captcha_context: form.captcha_context,
+      token: form.token,
+      createdAt: session.now()
+    });
+    return {
+      ok: true, verificationRequired: true, pendingId: id,
+      imageUrl: `/api/netmozi/verify/image?id=${id}`,
+      mid, season: s, episode: e, expiresInSec: Math.floor(PENDING_TTL_MS / 1000)
+    };
+  }
+
+  const siteError = typeof data?.error === 'string' && data.error.length > 0 && data.error.length <= 200
+    ? data.error
+    : 'Az ellenőrzés most nem indítható.';
+  return { ok: false, error: siteError };
+}
+
+/**
+ * Submits the human-read CAPTCHA code for a pending verification, using the
+ * exact fields of the genuine website form. Single-use: the pending entry is
+ * consumed regardless of outcome; a wrong code requires starting over with a
+ * fresh challenge image (same as the website itself behaves).
+ */
+async function submitNetMoziVerification(input = {}, deps = {}) {
+  const session = deps.session || getNetMoziSession();
+  const transport = deps.transport || defaultVerificationTransport;
+  sweepPendingVerifications(session.now());
+  const id = String(input.pendingId || '');
+  if (!/^[a-f0-9]{32}$/.test(id)) return { ok: false, error: 'Érvénytelen vagy lejárt kérelem.' };
+  const pending = pendingVerifications.get(id);
+  if (!pending) return { ok: false, error: 'A kérelem lejárt, kérj új ellenőrző képet.' };
+  pendingVerifications.delete(id);
+
+  const code = String(input.captcha || '').trim();
+  if (!/^[A-Za-z0-9]{4,8}$/.test(code)) {
+    return { ok: false, error: 'A kód 4–8 alfanumerikus karakter legyen.' };
+  }
+
+  const jar = session.checkoutJar();
+  const parts = [
+    `captcha=${encodeURIComponent(code)}`,
+    `csrf_token=${encodeURIComponent(pending.csrf_token)}`,
+    `captcha_context=${encodeURIComponent(pending.captcha_context)}`,
+    `token=${encodeURIComponent(pending.token)}`
+  ];
+  if (pending.season && pending.episode) {
+    parts.push(`season=${pending.season}`, `episode=${pending.episode}`);
+  }
+  let res;
+  try {
+    res = await transport.postForm(
+      `https://netmozi.com${pending.endpoint}`,
+      parts.join('&'),
+      `https://netmozi.com/details/${pending.mid}`,
+      jar
+    );
+  } catch (err) {
+    return { ok: false, error: 'Az ellenőrzés nem sikerült (hálózati hiba).' };
+  }
+  session.checkinJar(jar);
+
+  let data;
+  try {
+    data = JSON.parse(res.body);
+  } catch (err) {
+    return { ok: false, error: 'Érvénytelen válasz érkezett.' };
+  }
+  if (data && data.success) {
+    const persisted = session.markVerified();
+    return {
+      ok: true, verified: true,
+      validUntil: new Date(session.verifiedUntil()).toISOString(),
+      mid: pending.mid, season: pending.season, episode: pending.episode,
+      persisted: persisted.ok === true,
+      ...(persisted.ok ? {} : { persistWarning: persisted.error })
+    };
+  }
+  session.markUnverified();
+  const siteError = typeof data?.error === 'string' && data.error.length > 0 && data.error.length <= 200
+    ? data.error
+    : 'Hibás kód, kérj új ellenőrző képet.';
+  return { ok: false, error: siteError };
+}
+
+/**
+ * Proxies the pending challenge image through the session cookie jar.
+ * Returns {ok, contentType, data} with raw bytes, or {ok:false}.
+ */
+async function fetchNetMoziCaptchaImage(pendingId, deps = {}) {
+  const session = deps.session || getNetMoziSession();
+  const transport = deps.transport || defaultVerificationTransport;
+  sweepPendingVerifications(session.now());
+  const id = String(pendingId || '');
+  if (!/^[a-f0-9]{32}$/.test(id)) return { ok: false, error: 'Ismeretlen kérelem.' };
+  const pending = pendingVerifications.get(id);
+  if (!pending) return { ok: false, error: 'A kérelem lejárt.' };
+  const jar = session.checkoutJar();
+  let res;
+  try {
+    res = await transport.fetchImage(pending.imageSrc, jar);
+  } catch (err) {
+    return { ok: false, error: 'A kép nem tölthető be.' };
+  }
+  session.checkinJar(jar);
+  const contentType = String(res?.headers?.['content-type'] || '').split(';')[0].trim();
+  if (!res || Number(res.statusCode) < 200 || Number(res.statusCode) >= 300 ||
+    !Buffer.isBuffer(res.body) || res.body.length === 0 || !/^image\//i.test(contentType)) {
+    return { ok: false, error: 'A kép nem tölthető be.' };
+  }
+  return { ok: true, contentType, data: res.body };
 }
 
 /**
@@ -1150,7 +1807,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
 async function searchNetMozi(query, type = null) {
   if (!query || query.trim().length < 2) return [];
   const clean = query.trim();
-  const cookieJar = new Map();
+  const cookieJar = getSessionJar();
 
   try {
     const searchUrl = `https://netmozi.com/?search=${encodeURIComponent(clean)}`;
@@ -1179,9 +1836,8 @@ async function searchNetMozi(query, type = null) {
 
         try {
           const data = JSON.parse(resultsRes.body);
-          if (data && data.success && data.html?.classic) {
-            const resolvedHtml = resolveContent(data.html.classic);
-            candidates = parseCandidatesFromHtml(resolvedHtml, isSeries, normTarget, null);
+          if (data && data.success) {
+            candidates = parseAjaxVariants(data.html, isSeries, normTarget, null);
           }
         } catch (e) {}
       }
@@ -1193,6 +1849,7 @@ async function searchNetMozi(query, type = null) {
       return true;
     });
 
+    getNetMoziSession().checkinJar(cookieJar);
     return (filtered.length > 0 ? filtered : candidates).map(c => {
       const mid = c.mid || (c.link.match(/\d+/) ? c.link.match(/\d+/)[0] : '');
       const itemType = c.isSeries ? 'series' : 'movie';
@@ -1507,5 +2164,25 @@ module.exports = {
   netmoziTitleCache,
   netmoziSlugCache,
   netmoziTlsRequest,
-  netmoziFetchWithRedirects
+  netmoziFetchWithRedirects,
+  normalize,
+  canonicalTitle,
+  scoreTitleMatch,
+  parseCandidatesFromHtml,
+  parseAjaxVariants,
+  parseMindjartRows,
+  classifyLoadLinksBody,
+  isMindjartMissingTokenPage,
+  classifyMindjartGate,
+  isSameMissingTokenTarget,
+  extractLoaders,
+  pickLoader,
+  parseCaptchaForm,
+  startNetMoziVerification,
+  submitNetMoziVerification,
+  fetchNetMoziCaptchaImage,
+  getNetMoziSession,
+  setNetMoziStatus,
+  getNetMoziStatus,
+  resetNetMoziStatus
 };

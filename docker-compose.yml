@@ -10,6 +10,12 @@ services:
       PORT: "7000"
       # NETMOZI_REMOTE: "1"        # Csak felhős VPS-en kapcsold be; otthoni IP-n maradjon kikapcsolva (VOE 1080p)!
       # STATS_KEY: "titkos-kulcs"  # Opcionális: védett /api/stats statisztika oldalhoz
+      # Perzisztens NetMozi vendég-munkamenet (ellenőrzés megőrzése újraindítás után):
+      # NETMOZI_SESSION_FILE: "/app/data/netmozi-session.json"
+    # volumes:
+    #   - ./nuvio-data:/app/data  # A hoszt-könyvtár legyen írható a konténer `node` felhasználója számára:
+    #                             #   sudo chown -R 1000:1000 ./nuvio-data
+    #                             # (Enélkül az ellenőrzés csak memóriában él és újraindításkor elvész.)
     labels:
       com.centurylinklabs.watchtower.enable: "true"
 

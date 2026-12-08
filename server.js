@@ -22,6 +22,33 @@ const { searchCatalog, getMeta, HUNGARIAN_CLASSIC_SERIES_IDS } = require('./src/
 const { getWeeklyRotationSeed } = require('./src/catalogs');
 const { getMediaMeta, getSeriesEpisodes } = require('./src/utils/meta');
 const { getLiveHlsStream, getRewrittenMasterPlaylist } = require('./src/scrapers/mediaklikk');
+const { runWithScraperStatus } = require('./src/utils/scraper_status');
+const { getNetMoziStatus } = require('./src/scrapers/netmozi');
+const { getHdmoziStatus } = require('./src/scrapers/hdmozi');
+const {
+  getNetMoziSession,
+  startNetMoziVerification,
+  submitNetMoziVerification,
+  fetchNetMoziCaptchaImage
+} = require('./src/scrapers/netmozi');
+
+// Lightweight per-IP throttle for verification submits (anti-abuse; the
+// endpoint only forwards a human-typed code, it never solves anything).
+const netmoziVerifyAttempts = new Map();
+const VERIFY_SUBMIT_LIMIT = 20;
+const VERIFY_SUBMIT_WINDOW_MS = 10 * 60 * 1000;
+function netmoziVerifyAllowed(ip) {
+  const key = ip || 'local';
+  const now = Date.now();
+  const entry = netmoziVerifyAttempts.get(key);
+  if (!entry || now - entry.resetAt > VERIFY_SUBMIT_WINDOW_MS) {
+    netmoziVerifyAttempts.set(key, { count: 1, resetAt: now });
+    return true;
+  }
+  entry.count += 1;
+  if (entry.count > VERIFY_SUBMIT_LIMIT) return false;
+  return true;
+}
 const {
   recordRequestMetric,
   isAuthorizedStatsRequest,
@@ -1166,12 +1193,38 @@ app.get('/api/provider-test', async (req, res) => {
       clientIp
     };
 
-    const streams = await Promise.race([
-      scraper.fn(meta),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Időtúllépés (15s)')), 15000))
-    ]);
+    // Each diagnostic runs inside its own AsyncLocalStorage status context,
+    // so concurrent provider-test requests (and parallel /stream traffic)
+    // can neither overwrite nor misread each other's terminal state.
+    // The context is fresh per run, no reset needed; status is read inside
+    // the context before it is destroyed. Nothing internal leaks out except
+    // the whitelisted `status`/`detail` fields below.
+    const runResult = await runWithScraperStatus(providerId, async () => {
+      const s = await Promise.race([
+        scraper.fn(meta),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Időtúllépés (15s)')), 15000))
+      ]);
 
+      let status = 'success';
+      let detail = null;
+      if (!s || s.length === 0) {
+        if (providerId === 'netmozi') {
+          detail = getNetMoziStatus();
+        } else if (providerId === 'hdmozi') {
+          detail = getHdmoziStatus();
+        }
+        status = (detail && detail.code && detail.code !== 'ok') ? detail.code : 'no_results';
+      }
+      return { streams: s || [], status, detail };
+    });
+
+    const { streams, status, detail } = runResult;
     const durationMs = Date.now() - t0;
+    const statusDetail = (detail && status !== 'success')
+      ? { provider: detail.provider, code: detail.code, ...(detail.mid ? { mid: detail.mid } : {}), ...(detail.season != null ? { season: detail.season } : {}),
+          ...(detail.episode != null ? { episode: detail.episode } : {}),
+          ...(status === 'captcha_required' ? { verifyUrl: '/netmozi-verify' } : {}) }
+      : undefined;
     res.json({
       ok: true,
       provider: scraper.id,
@@ -1179,6 +1232,8 @@ app.get('/api/provider-test', async (req, res) => {
       title: rawTitle,
       count: (streams || []).length,
       durationMs,
+      status,
+      ...(statusDetail ? { detail: statusDetail } : {}),
       streams: streams || []
     });
   } catch (err) {
@@ -1190,9 +1245,71 @@ app.get('/api/provider-test', async (req, res) => {
       title: rawTitle,
       count: 0,
       durationMs,
+      status: 'error',
       error: err.message,
       streams: []
     });
+  }
+});
+
+// NetMozi guest verification (human-solved CAPTCHA relayed to the genuine
+// website flow; the server never solves, forges, or bypasses anything).
+app.get(['/netmozi-verify', '/netmozi-verify.html'], (req, res) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.sendFile(path.join(__dirname, 'public', 'netmozi-verify.html'));
+});
+
+app.get('/api/netmozi/verify/status', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const session = getNetMoziSession();
+    const verified = session.isVerified();
+    res.json({
+      ok: true,
+      verified,
+      validUntil: verified ? new Date(session.verifiedUntil()).toISOString() : null
+    });
+  } catch (err) {
+    res.json({ ok: false, error: 'Az állapot nem érhető el.' });
+  }
+});
+
+app.post('/api/netmozi/verify/start', express.json({ limit: '16kb' }), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const { mid, season, episode } = req.body || {};
+    const result = await startNetMoziVerification({ mid, season, episode });
+    res.json(result);
+  } catch (err) {
+    res.json({ ok: false, error: 'Az ellenőrzés most nem indítható.' });
+  }
+});
+
+app.get('/api/netmozi/verify/image', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const result = await fetchNetMoziCaptchaImage(req.query.id);
+    if (!result.ok) return res.status(404).json({ ok: false, error: result.error || 'A kép nem érhető el.' });
+    res.setHeader('Content-Type', result.contentType);
+    res.send(result.data);
+  } catch (err) {
+    res.status(404).json({ ok: false, error: 'A kép nem érhető el.' });
+  }
+});
+
+app.post('/api/netmozi/verify/submit', express.json({ limit: '16kb' }), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const clientIp = getClientIp(req) || req.ip || 'local';
+    if (!netmoziVerifyAllowed(clientIp)) {
+      return res.status(429).json({ ok: false, error: 'Túl sok próbálkozás, pihenj pár percet.' });
+    }
+    const { pendingId, captcha } = req.body || {};
+    const result = await submitNetMoziVerification({ pendingId, captcha });
+    res.json(result);
+  } catch (err) {
+    res.json({ ok: false, error: 'Az ellenőrzés nem sikerült.' });
   }
 });
 
