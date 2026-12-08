@@ -1643,6 +1643,11 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     // The historical gate stays visible in lastMindjartGate.
     recordLoadLinksOutcome('ok', { mid: movieId, season: targetSeason, episode: targetEpisode });
     supersedeNetMoziGate({ mid: movieId, season: targetSeason, episode: targetEpisode });
+    // Note: no VOD cache invalidation here by design. This is the per-scrape
+    // hot path — rolling the generation on every successful scrape would
+    // defeat the cache entirely. Only genuine verification transitions
+    // (start/submit success) invalidate; a working session keeps serving
+    // from cache as before.
     getNetMoziSession().markVerified();
     getNetMoziSession().checkinJar(cookieJar);
 
@@ -1907,6 +1912,11 @@ async function startNetMoziVerification(input = {}, deps = {}) {
 
   if (data && data.success) {
     const persisted = session.markVerified();
+    // Fresh verification (the session was unverified on entry — the verified
+    // case returns early above): VOD results cached while gated are now
+    // stale, so roll the VOD cache generation. Lazy require avoids a
+    // top-level addon <-> netmozi cycle; never throws.
+    try { require('../addon').invalidateVodCacheOnVerification('netmozi-start'); } catch (e) {}
     return {
       ok: true, verified: true, alreadyVerified: false,
       validUntil: new Date(session.verifiedUntil()).toISOString(),
@@ -2005,6 +2015,10 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
   }
   if (data && data.success) {
     const persisted = session.markVerified();
+    // Manual verification succeeded: VOD results cached while the session was
+    // gated are now stale, so roll the VOD cache generation. Lazy require
+    // avoids a top-level addon <-> netmozi cycle; never throws.
+    try { require('../addon').invalidateVodCacheOnVerification('netmozi-submit'); } catch (e) {}
     return {
       ok: true, verified: true,
       validUntil: new Date(session.verifiedUntil()).toISOString(),

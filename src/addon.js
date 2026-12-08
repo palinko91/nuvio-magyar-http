@@ -69,6 +69,26 @@ const VOD_CACHE_TTL_MS = 60 * 60 * 1000;
 const VOD_EMPTY_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_VOD_CACHE = 100;
 
+// VOD cache generation: bumped every time NetMozi guest verification
+// succeeds. The generation is part of every VOD cache and in-flight key, so
+// entries cached while the session was unverified (e.g. empty CAPTCHA-gated
+// results, or mixes missing NetMozi streams) can never be served — or joined
+// mid-flight — after a fresh verification. An old-generation in-flight scrape
+// may still finish, but its result is dropped instead of repopulating the
+// active generation. Narrower than a full cache clear: only verification
+// transitions roll the generation, successful scrapes never do.
+let vodCacheGeneration = 0;
+
+function getVodCacheGeneration() {
+  return vodCacheGeneration;
+}
+
+function invalidateVodCacheOnVerification(reason) {
+  vodCacheGeneration += 1;
+  console.log(`[VOD Cache] generation invalidated (gen=${vodCacheGeneration}, reason=${reason || 'netmozi-verified'})`);
+  return vodCacheGeneration;
+}
+
 function isRenderRuntime() {
   return Boolean(
     process.env.RENDER ||
@@ -204,7 +224,7 @@ function getVodCacheKey(type, id, activeScrapers, config) {
     : 'all';
   const stageKey = config.stage || 'all';
   const hostScope = isRemoteCloudRuntime() ? 'remote' : (config.clientIp || 'local');
-  return `${type}|${id}|${srcKey}|${qualKey}|${stageKey}|${hostScope}`;
+  return `${type}|${id}|${srcKey}|${qualKey}|${stageKey}|${hostScope}|g${vodCacheGeneration}`;
 }
 
 function setVodCacheEntry(key, value) {
@@ -475,19 +495,28 @@ async function getStreams(type, rawId, config = {}) {
   }
 
   const vodCacheKey = getVodCacheKey(type, id, activeScrapers, config);
+  const requestGeneration = vodCacheGeneration;
+  // Safe diagnostic fields only: media type + id (which carries the
+  // season/episode for series). Never cookies, tokens or URLs.
+  console.log(`[Stream] request type=${type} id=${id} gen=${requestGeneration}`);
   const cachedEntry = VOD_STREAM_CACHE.get(vodCacheKey);
   if (cachedEntry) {
     const ttl = (cachedEntry.data?.streams?.length || 0) > 0 ? VOD_CACHE_TTL_MS : VOD_EMPTY_CACHE_TTL_MS;
     if (Date.now() - cachedEntry.ts < ttl) {
+      console.log(`[VOD Cache] hit type=${type} id=${id} streams=${cachedEntry.data.streams.length} gen=${requestGeneration}`);
       return {
         streams: prependVercelNoticeIfNeeded(cachedEntry.data.streams, config),
         metaInfo: cachedEntry.data.metaInfo
       };
     }
+    console.log(`[VOD Cache] expired type=${type} id=${id} gen=${requestGeneration}`);
     VOD_STREAM_CACHE.delete(vodCacheKey);
+  } else {
+    console.log(`[VOD Cache] miss type=${type} id=${id} gen=${requestGeneration}`);
   }
 
   if (INFLIGHT_VOD_SCRAPES.has(vodCacheKey)) {
+    console.log(`[VOD Cache] inflight join type=${type} id=${id} gen=${requestGeneration}`);
     const sharedResult = await INFLIGHT_VOD_SCRAPES.get(vodCacheKey);
     if (!sharedResult) return { streams: [] };
     return {
@@ -653,7 +682,13 @@ async function getStreams(type, rawId, config = {}) {
         year: meta.year
       }
     };
-    setVodCacheEntry(vodCacheKey, cleanResult);
+    // A verification may have rolled the generation while this scrape was in
+    // flight. In that case the result belongs to a superseded generation and
+    // must not repopulate the active one; drop it instead. The requester
+    // still receives its own computed result below.
+    if (requestGeneration === vodCacheGeneration) {
+      setVodCacheEntry(vodCacheKey, cleanResult);
+    }
     return cleanResult;
   })();
 
@@ -684,5 +719,12 @@ module.exports = {
   isRemoteCloudRuntime,
   getCdnPublicBaseUrl,
   rewriteStaticAssetUrl,
-  rewriteMetaMediaUrls
+  rewriteMetaMediaUrls,
+  getVodCacheGeneration,
+  invalidateVodCacheOnVerification,
+  // Test-only introspection hooks (in-memory maps, no network).
+  __vodCacheTestHooks: {
+    cache: VOD_STREAM_CACHE,
+    inflight: INFLIGHT_VOD_SCRAPES
+  }
 };
