@@ -52,11 +52,23 @@ class NetMoziSession {
     this.cookies = {};
     this.verifiedAt = 0;
     this.loaded = true;
-    if (!this.filePath) return this;
+    if (!this.filePath) {
+      this.lastPersistOk = false;
+      this.lastPersistError = 'No session file path configured.';
+      return this;
+    }
     let raw;
     try {
       raw = fs.readFileSync(this.filePath, 'utf8');
     } catch (e) {
+      // No file (or unreadable) means nothing has been persisted for this
+      // setup. A missing file on first boot is not an error — just report
+      // persisted:false without noise. Any other read failure is surfaced
+      // (path + OS code only, never file content).
+      this.lastPersistOk = false;
+      this.lastPersistError = (e && e.code && e.code !== 'ENOENT')
+        ? `Cannot read session file ${this.filePath} (${e.code}).`
+        : '';
       return this; // no file yet: start empty
     }
     try {
@@ -71,10 +83,17 @@ class NetMoziSession {
         }
         if (Number.isFinite(Number(data.verifiedAt))) this.verifiedAt = Number(data.verifiedAt);
       }
+      // The on-disk session parsed intact and matches memory: it counts as
+      // persisted even though this process did not write it (restart-proof).
+      this.lastPersistOk = true;
+      this.lastPersistError = '';
     } catch (e) {
-      // Malformed file: start empty rather than crashing.
+      // Malformed file: start empty rather than crashing, but do not claim
+      // persistence — the message names only the path, never the content.
       this.cookies = {};
       this.verifiedAt = 0;
+      this.lastPersistOk = false;
+      this.lastPersistError = `Cannot read session file ${this.filePath} (invalid content).`;
     }
     return this;
   }
@@ -124,7 +143,14 @@ class NetMoziSession {
         changed = true;
       }
     }
-    if (changed) this.save();
+    if (changed) {
+      // Cookie-only writes persist the whole session file too, so a failed
+      // write here must be visible to operators exactly like a failed
+      // verified-flag save. Merge behavior is unchanged (additive only).
+      const result = this.save();
+      this.lastPersistOk = result.ok === true;
+      this.lastPersistError = result.ok ? '' : (result.error || '');
+    }
     return changed;
   }
 
@@ -154,6 +180,70 @@ class NetMoziSession {
       return result;
     }
     return { ok: true };
+  }
+
+  /**
+   * Conditional invalidation: clears the verified flag only when no newer
+   * verification happened since `sinceMs`.
+   *
+   * Why this exists: several requests share one session object. A request
+   * that checked out its cookie jar *before* a manual verification
+   * completed can receive a stale `captcha:1` afterwards; wiping the fresh
+   * verification because of that stale snapshot would discard the user's
+   * work. Callers pass the moment their request started
+   * (`session.now()` captured before the network round-trip); a
+   * `verifiedAt` at or after that point proves a newer verification and is
+   * preserved (the stale captcha is still reported, just not applied).
+   * A genuinely expired session (`verifiedAt` older than the request start)
+   * is still cleared. Never throws, never logs values.
+   */
+  markUnverifiedUnlessReverified(sinceMs) {
+    const since = Number(sinceMs);
+    if (Number.isFinite(since) && this.verifiedAt >= since) {
+      return { ok: true, skipped: true };
+    }
+    const result = this.markUnverified();
+    return { ...result, skipped: false };
+  }
+
+  /**
+   * Safe status snapshot for diagnostics (status API, logs).
+   * Contains only metadata: timestamps, file state, cookie *names* and
+   * counts. Never cookie values, CAPTCHA codes, CSRF tokens or URLs.
+   */
+  describeForStatus() {
+    let fileExists = false;
+    let fileMtime = null;
+    try {
+      if (this.filePath) {
+        const st = fs.statSync(this.filePath);
+        fileExists = true;
+        fileMtime = st.mtime.toISOString();
+      }
+    } catch (e) {
+      fileExists = false;
+      fileMtime = null;
+    }
+    let names = [];
+    try {
+      names = Object.keys(this.cookies || {}).filter(k => typeof k === 'string' && k).sort();
+    } catch (e) {
+      names = [];
+    }
+    return {
+      // True only when the last write succeeded AND the configured file is
+      // currently on disk. A fresh boot with no file, a failed save, or an
+      // externally deleted file all report false (see fileExists below).
+      persisted: this.lastPersistOk === true && fileExists,
+      persistError: this.lastPersistError || null,
+      verifiedAt: this.verifiedAt ? new Date(this.verifiedAt).toISOString() : null,
+      validUntil: this.verifiedAt ? new Date(this.verifiedUntil()).toISOString() : null,
+      filePath: this.filePath || null,
+      fileExists,
+      fileMtime,
+      cookieCount: names.length,
+      cookieNames: names
+    };
   }
 }
 

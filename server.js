@@ -29,7 +29,8 @@ const {
   getNetMoziSession,
   startNetMoziVerification,
   submitNetMoziVerification,
-  fetchNetMoziCaptchaImage
+  fetchNetMoziCaptchaImage,
+  getNetMoziDiagnostics
 } = require('./src/scrapers/netmozi');
 
 // Lightweight per-IP throttle for verification submits (anti-abuse; the
@@ -1220,10 +1221,14 @@ app.get('/api/provider-test', async (req, res) => {
 
     const { streams, status, detail } = runResult;
     const durationMs = Date.now() - t0;
+    // The manual verification page resolves every terminal gate the
+    // operator can act on: the NetMozi guest CAPTCHA as well as the
+    // Mindjart token gates (which clear once loadLinks succeeds again).
+    const needsVerifyUrl = status === 'captcha_required' || status === 'missing_token' || status === 'expired_token';
     const statusDetail = (detail && status !== 'success')
       ? { provider: detail.provider, code: detail.code, ...(detail.mid ? { mid: detail.mid } : {}), ...(detail.season != null ? { season: detail.season } : {}),
           ...(detail.episode != null ? { episode: detail.episode } : {}),
-          ...(status === 'captcha_required' ? { verifyUrl: '/netmozi-verify' } : {}) }
+          ...(needsVerifyUrl ? { verifyUrl: '/netmozi-verify' } : {}) }
       : undefined;
     res.json({
       ok: true,
@@ -1265,10 +1270,28 @@ app.get('/api/netmozi/verify/status', (req, res) => {
   try {
     const session = getNetMoziSession();
     const verified = session.isVerified();
+    // Safe diagnostics only: timestamps, file state, cookie *names* and
+    // last outcome codes. Never cookie values, CAPTCHA codes, CSRF tokens
+    // or signed URLs.
+    const desc = session.describeForStatus();
+    const diag = getNetMoziDiagnostics();
     res.json({
       ok: true,
       verified,
-      validUntil: verified ? new Date(session.verifiedUntil()).toISOString() : null
+      validUntil: desc.validUntil,
+      verifiedAt: desc.verifiedAt,
+      persisted: desc.persisted,
+      ...(desc.persistError ? { persistError: desc.persistError } : {}),
+      sessionFile: {
+        path: desc.filePath,
+        exists: desc.fileExists,
+        mtime: desc.fileMtime
+      },
+      cookieCount: desc.cookieCount,
+      cookieNames: desc.cookieNames,
+      lastLoadLinks: diag.lastLoadLinks,
+      lastMindjartGate: diag.lastMindjartGate,
+      ...(!verified ? { verifyUrl: '/netmozi-verify' } : {})
     });
   } catch (err) {
     res.json({ ok: false, error: 'Az állapot nem érhető el.' });

@@ -23,6 +23,8 @@ const {
   submitNetMoziVerification,
   fetchNetMoziCaptchaImage,
   getNetMoziSession,
+  getNetMoziDiagnostics,
+  buildCookieHeader,
   setNetMoziStatus,
   getNetMoziStatus,
   resetNetMoziStatus
@@ -452,6 +454,91 @@ checkAsync('duplicate identical Mindjart direct attempt is skipped', async () =>
   }
 });
 
+checkAsync('direct Mindjart listing sends the verified session jar', async () => {
+  // Listing HTML with one watch row (plain route), then the /links/open
+  // follow must both carry the session cookies. Previously the direct path
+  // used a fresh empty Map and cookie-less fetch for both hops.
+  const listingHtml = '<table><tr data-link-row data-link-type="watch" data-link-host="voe.sx" data-link-language="dubbed">' +
+    '<td class="col-host">voe.sx</td><td><a href="/links/open/123">x</a></td></tr></table>';
+  let listingCookie = '';
+  let openCookie = '';
+  let openCalls = 0;
+  const origFetch = global.fetch;
+  global.fetch = async (url, init) => {
+    const h = (init && init.headers) || {};
+    const ck = h.Cookie || h.cookie || '';
+    if (String(url).includes('/links/vv/')) {
+      listingCookie = ck;
+      return { ok: true, status: 200, text: async () => listingHtml };
+    }
+    if (String(url).includes('/links/open/')) {
+      openCookie = ck;
+      openCalls++;
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => '<html>no rows</html>' };
+    }
+    return { ok: false, status: 404, headers: { get: () => null }, text: async () => '' };
+  };
+  try {
+    const jar = new Map([['PHPSESSID', 'jar-probe-123']]);
+    await runWithScraperStatus('netmozi', async () => {
+      await scrapeMindjartDirect('1390', true, 9, 3, 'Probe', { cookieJar: jar });
+    });
+    assert.ok(listingCookie.includes('PHPSESSID='), 'listing request missed session cookie');
+    assert.strictEqual(openCalls, 1, 'expected exactly one /links/open follow');
+    assert.ok(openCookie.includes('PHPSESSID='), 'open-link follow missed session cookie (fresh empty Map regression)');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+checkAsync('direct Mindjart request without a jar sends no Cookie header', async () => {
+  let sentCookie = null;
+  const origFetch = global.fetch;
+  global.fetch = async (url, init) => {
+    sentCookie = (init && init.headers && (init.headers.Cookie || init.headers.cookie)) || '';
+    return { ok: true, status: 200, text: async () => '<html>no rows</html>' };
+  };
+  try {
+    await runWithScraperStatus('netmozi', async () => {
+      await scrapeMindjartDirect('1390', true, 9, 3, 'Probe', { cookieJar: new Map() });
+    });
+    assert.strictEqual(sentCookie, '', 'empty jar must not produce a Cookie header');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+checkAsync('buildCookieHeader joins pairs and never throws', () => {
+  assert.strictEqual(buildCookieHeader(new Map([['a', '1'], ['b', '2']])), 'a=1; b=2');
+  assert.strictEqual(buildCookieHeader(new Map()), '');
+  assert.strictEqual(buildCookieHeader(null), '');
+  assert.strictEqual(buildCookieHeader({ x: 'yz' }), 'x=yz');
+});
+
+checkAsync('missing_token gate is recorded in diagnostics without secrets', async () => {
+  const gateHtml = '<html><body>A hivatkozás lejárt vagy érvénytelen. ' +
+    'Nem érkezett token a hivatkozással. Hibakód: missing</body></html>';
+  const origFetch = global.fetch;
+  global.fetch = async () => ({ ok: false, status: 403, text: async () => gateHtml });
+  try {
+    await runWithScraperStatus('netmozi', async () => {
+      await scrapeMindjartDirect('1390', true, 9, 5, 'Rick és Morty', { cookieJar: new Map() });
+      assert.strictEqual(getNetMoziStatus().code, 'missing_token');
+    });
+    const diag = getNetMoziDiagnostics();
+    assert.ok(diag && diag.lastMindjartGate, 'expected lastMindjartGate to be recorded');
+    assert.strictEqual(diag.lastMindjartGate.gate, 'missing_token');
+    assert.strictEqual(diag.lastMindjartGate.mid, '1390');
+    assert.strictEqual(diag.lastMindjartGate.episode, 5);
+    assert.strictEqual(diag.lastMindjartGate.path, 'scrape:direct');
+    assert.ok(typeof diag.lastMindjartGate.at === 'string');
+    const leaked = JSON.stringify(diag);
+    assert.ok(!leaked.includes('token='), 'diagnostics must not contain token material');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
 checkAsync('already verified session skips network entirely', async () => {
   const { dir, session } = tempSession();
   try {
@@ -568,6 +655,206 @@ checkAsync('wrong code keeps the session unverified', async () => {
     assert.strictEqual(session.isVerified(), false);
   } finally {
     cleanupDir(dir);
+  }
+});
+
+checkAsync('stale episode captcha does not wipe a fresh verification', async () => {
+  // A scrape request that started before a manual verification completed
+  // receives a stale captcha:1 for its old snapshot. The fresh session
+  // must survive (the captcha itself is still reported, just not applied).
+  let now = 1000000;
+  const { dir, session } = tempSession(() => now);
+  try {
+    const guardMs = session.now(); // request starts while unverified
+    now += 5000;
+    session.markVerified(); // manual verification completes concurrently
+    assert.strictEqual(session.isVerified(), true);
+    const r = session.markUnverifiedUnlessReverified(guardMs);
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(session.isVerified(), true, 'fresh verification must survive stale captcha');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('genuine captcha still invalidates the shared session', async () => {
+  // No verification happened since the request started: the captcha:1 is
+  // genuine evidence that the session lapsed and must be cleared.
+  let now = 2000000;
+  const { dir, session } = tempSession(() => now);
+  try {
+    session.markVerified();
+    assert.strictEqual(session.isVerified(), true);
+    now += 60 * 1000; // request starts after the verification, nothing newer
+    const r = session.markUnverifiedUnlessReverified(session.now());
+    assert.strictEqual(r.skipped, false);
+    assert.strictEqual(session.isVerified(), false, 'genuine captcha must clear the session');
+    assert.strictEqual(session.verifiedAt, 0);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('failed submit does not wipe a concurrently verified session', async () => {
+  // Sibling verification completes while this submit is in flight: the
+  // wrong code rejects only this challenge, the fresh session must stand.
+  let now = 3000000;
+  const { dir, session } = tempSession(() => now);
+  try {
+    const csrf = '?c=' + 'f'.repeat(40);
+    const transport = {
+      fetchPage: async () => ({ statusCode: 200, headers: {}, body: fakeEpisodeHtml('1390', 9, 3, csrf) }),
+      postForm: async (url, body) => {
+        if (body.includes('captcha=')) {
+          now += 1000;
+          session.markVerified(); // concurrent success lands mid-submit
+          return { statusCode: 200, headers: {}, body: JSON.stringify({ success: 0, error: 'Hibás kód' }) };
+        }
+        return { statusCode: 200, headers: {}, body: JSON.stringify({ success: 0, captcha: 1, html: fakeCaptchaForm('/e', '/i', 'tok', 'ctx') }) };
+      },
+      fetchImage: async () => { throw new Error('must not be called'); }
+    };
+    const start = await startNetMoziVerification({ mid: '1390', season: 9, episode: 3 }, { session, transport });
+    assert.strictEqual(start.verificationRequired, true);
+    const done = await submitNetMoziVerification({ pendingId: start.pendingId, captcha: 'ZZ99' }, { session, transport });
+    assert.strictEqual(done.ok, false);
+    assert.strictEqual(session.isVerified(), true, 'concurrent verification must survive failed submit');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('failed submit without concurrent verification leaves session unverified', async () => {
+  // Genuine wrong-code path: no verification happened since the challenge
+  // was issued, so the session stays (already) unverified and the caller
+  // gets a clear error without any wipe side effects.
+  let now = 4000000;
+  const { dir, session } = tempSession(() => now);
+  try {
+    const csrf = '?c=' + 'a'.repeat(40);
+    const transport = {
+      fetchPage: async () => ({ statusCode: 200, headers: {}, body: fakeEpisodeHtml('1390', 9, 3, csrf) }),
+      postForm: async (url, body) => {
+        if (body.includes('captcha=')) {
+          return { statusCode: 200, headers: {}, body: JSON.stringify({ success: 0, captcha: 1, error: 'Hibás kód' }) };
+        }
+        return { statusCode: 200, headers: {}, body: JSON.stringify({ success: 0, captcha: 1, html: fakeCaptchaForm('/e2', '/i2', 'tokE', 'ctxE') }) };
+      },
+      fetchImage: async () => { throw new Error('must not be called'); }
+    };
+    const start = await startNetMoziVerification({ mid: '1390', season: 9, episode: 3 }, { session, transport });
+    assert.strictEqual(session.verifiedAt, 0);
+    const done = await submitNetMoziVerification({ pendingId: start.pendingId, captcha: 'ZZ99' }, { session, transport });
+    assert.strictEqual(done.ok, false);
+    assert.strictEqual(session.isVerified(), false);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('session diagnostics expose metadata without secrets', async () => {
+  const { dir, file, session } = tempSession();
+  try {
+    const jar = session.checkoutJar();
+    jar.set('PHPSESSID', 'SECRET_PROBE_VALUE_999');
+    session.checkinJar(jar);
+    session.markVerified();
+    const desc = session.describeForStatus();
+    assert.strictEqual(desc.persisted, true);
+    assert.strictEqual(desc.fileExists, true);
+    assert.ok(typeof desc.fileMtime === 'string');
+    assert.strictEqual(desc.filePath, file);
+    assert.strictEqual(desc.cookieCount, 1);
+    assert.deepStrictEqual(desc.cookieNames, ['PHPSESSID']);
+    assert.ok(typeof desc.verifiedAt === 'string' && typeof desc.validUntil === 'string');
+    const leaked = JSON.stringify(desc);
+    assert.ok(!leaked.includes('SECRET_PROBE_VALUE_999'), 'diagnostics must never contain cookie values');
+    assert.ok(!('cookies' in desc), 'diagnostics must not carry the cookie map');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('fresh startup with no session file reports not persisted', async () => {
+  // First boot: nothing has been written and nothing is on disk. persisted
+  // must be false (previously it reported true), with no error noise.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'netmozi-fresh-'));
+  try {
+    const file = path.join(dir, 'session.json');
+    assert.strictEqual(fs.existsSync(file), false);
+    const session = createNetMoziSession({ filePath: file });
+    assert.strictEqual(session.isVerified(), false);
+    assert.strictEqual(session.lastPersistOk, false);
+    assert.strictEqual(session.lastPersistError, '');
+    const desc = session.describeForStatus();
+    assert.strictEqual(desc.persisted, false);
+    assert.strictEqual(desc.persistError, null);
+    assert.strictEqual(desc.fileExists, false);
+    assert.strictEqual(desc.fileMtime, null);
+    assert.strictEqual(desc.filePath, file);
+    assert.strictEqual(desc.cookieCount, 0);
+    assert.deepStrictEqual(desc.cookieNames, []);
+    assert.strictEqual(desc.verifiedAt, null);
+    assert.strictEqual(desc.validUntil, null);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('successful save marks the session persisted and reloadable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'netmozi-saved-'));
+  try {
+    const file = path.join(dir, 'session.json');
+    const session = createNetMoziSession({ filePath: file });
+    assert.strictEqual(session.describeForStatus().persisted, false);
+    const jar = session.checkoutJar();
+    jar.set('netmozi_browser', 'probe-fresh-1');
+    assert.strictEqual(session.checkinJar(jar), true);
+    assert.strictEqual(session.lastPersistOk, true);
+    assert.strictEqual(session.lastPersistError, '');
+    session.markVerified();
+    const desc = session.describeForStatus();
+    assert.strictEqual(desc.persisted, true);
+    assert.strictEqual(desc.fileExists, true);
+    assert.ok(typeof desc.fileMtime === 'string');
+    assert.deepStrictEqual(desc.cookieNames, ['netmozi_browser']);
+    assert.ok(!JSON.stringify(desc).includes('probe-fresh-1'), 'diagnostics must not contain cookie values');
+    // A restart loading the intact file also reports persisted (not just
+    // sessions written by this process lifetime).
+    const reloaded = createNetMoziSession({ filePath: file });
+    assert.strictEqual(reloaded.isVerified(), true);
+    assert.strictEqual(reloaded.lastPersistOk, true);
+    assert.strictEqual(reloaded.describeForStatus().persisted, true);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+checkAsync('failed cookie-only checkin propagates persistence failure', async () => {
+  // Cookie merges still apply in memory (merge behavior unchanged), but the
+  // failed file write must flip persisted to false with a safe error.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'netmozi-test-'));
+  try {
+    const blocker = path.join(dir, 'blocker');
+    fs.writeFileSync(blocker, 'x');
+    const session = createNetMoziSession({ filePath: path.join(blocker, 'session.json') });
+    assert.strictEqual(session.lastPersistOk, false);
+    const jar = session.checkoutJar();
+    jar.set('netmozi_browser', 'SECRET_COOKIE_probe-999');
+    assert.strictEqual(session.checkinJar(jar), true, 'merge result is unchanged by write failure');
+    assert.strictEqual(session.lastPersistOk, false);
+    assert.ok(session.lastPersistError.includes('blocker'), 'error must name the blocking path');
+    assert.ok(!session.lastPersistError.includes('SECRET_COOKIE_probe-999'), 'error must not leak cookie values');
+    // Memory still holds the merged cookies for this run (unchanged).
+    assert.strictEqual(session.checkoutJar().get('netmozi_browser'), 'SECRET_COOKIE_probe-999');
+    const desc = session.describeForStatus();
+    assert.strictEqual(desc.persisted, false);
+    assert.strictEqual(desc.fileExists, false);
+    assert.ok((desc.persistError || '').includes('blocker'));
+    assert.ok(!JSON.stringify(desc).includes('SECRET_COOKIE_probe-999'), 'diagnostics must not leak cookie values');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -11,10 +11,21 @@ services:
       # NETMOZI_REMOTE: "1"        # Csak felhős VPS-en kapcsold be; otthoni IP-n maradjon kikapcsolva (VOE 1080p)!
       # STATS_KEY: "titkos-kulcs"  # Opcionális: védett /api/stats statisztika oldalhoz
       # Perzisztens NetMozi vendég-munkamenet (ellenőrzés megőrzése újraindítás után):
+      # A /netmozi-verify oldalon elvégzett kézi ellenőrzés a szerveren, egy
+      # JSON fájlban tárolódik (NETMOZI_SESSION_FILE; Dockerben alapértelmezés:
+      # /app/data/netmozi-session.json). Kötet nélkül ez a fájl csak a konténer
+      # efemer rétegében él: konténer-újraindításkor (pl. Watchtower automata
+      # frissítéskor, ami ebben a fájlban 6 óránként fut) elvész, és újra
+      # ellenőrzést kell végezni — a scraper ilyenkor ismét captcha_required /
+      # missing_token állapotot jelent. Ezért éles üzemben kötelező a kötet.
+      # Bekapcsolás (a hoszt-könyvtár legyen írható a konténer `node`
+      # felhasználója számára: sudo chown -R 1000:1000 ./nuvio-data):
       # NETMOZI_SESSION_FILE: "/app/data/netmozi-session.json"
+      # Windows Docker Desktop alatt a ./nuvio-data relatív útvonal a
+      # Compose-fájl melletti mappát jelenti (WSL2 backenddel támogatott);
+      # alternatíva a nevesített kötet (lásd a fájl végi `volumes:` példát).
     # volumes:
-    #   - ./nuvio-data:/app/data  # A hoszt-könyvtár legyen írható a konténer `node` felhasználója számára:
-    #                             #   sudo chown -R 1000:1000 ./nuvio-data
+    #   - ./nuvio-data:/app/data  # Lásd fent: előtte chown 1000:1000
     #                             # (Enélkül az ellenőrzés csak memóriában él és újraindításkor elvész.)
     labels:
       com.centurylinklabs.watchtower.enable: "true"
