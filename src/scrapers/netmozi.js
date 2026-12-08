@@ -671,6 +671,7 @@ function buildCookieHeader(jar) {
  */
 let lastLoadLinksOutcome = null;
 let lastMindjartGateInfo = null;
+let lastDetailFlow = null;
 
 function recordLoadLinksOutcome(result, info = {}, requestPath = 'scrape:detail/loadLinks') {
   lastLoadLinksOutcome = {
@@ -697,8 +698,68 @@ function recordMindjartGate(gate, info = {}, requestPath = 'scrape:direct') {
 function getNetMoziDiagnostics() {
   return {
     lastLoadLinks: lastLoadLinksOutcome ? { ...lastLoadLinksOutcome } : null,
-    lastMindjartGate: lastMindjartGateInfo ? { ...lastMindjartGateInfo } : null
+    lastMindjartGate: lastMindjartGateInfo ? { ...lastMindjartGateInfo } : null,
+    lastDetailFlow: lastDetailFlow ? { ...lastDetailFlow } : null
   };
+}
+
+/**
+ * Records the last completed stage of one episode's authenticated detail
+ * flow (mid/season/episode/stage/outcome/timestamp plus safe numeric
+ * counts). Read-only diagnostics: never alters scraping decisions.
+ * Only scalar metadata is stored — counts keep finite numbers, labels keep
+ * short strings; URLs, tokens, cookies, CSRF values and response bodies can
+ * never enter this record. Never throws.
+ */
+function recordDetailStage(stage, outcome, info = {}, counts = {}, extra = {}) {
+  try {
+    const safeCounts = {};
+    for (const [k, v] of Object.entries(counts || {})) {
+      if (typeof k === 'string' && k && Number.isFinite(Number(v))) safeCounts[k] = Number(v);
+    }
+    const safeExtra = {};
+    for (const [k, v] of Object.entries(extra || {})) {
+      if (typeof k === 'string' && k && typeof v === 'string' && v) safeExtra[k] = v.slice(0, 80);
+    }
+    lastDetailFlow = {
+      ...(info.mid !== undefined && info.mid !== null && String(info.mid) !== '' ? { mid: String(info.mid) } : {}),
+      ...(info.season !== undefined && info.season !== null ? { season: info.season } : {}),
+      ...(info.episode !== undefined && info.episode !== null ? { episode: info.episode } : {}),
+      stage: String(stage || 'unknown'),
+      outcome: String(outcome || 'unknown'),
+      ...safeCounts,
+      ...safeExtra,
+      at: new Date().toISOString()
+    };
+  } catch (e) {}
+}
+
+/**
+ * Clears a token-gate status recorded for the token-less direct listing once
+ * the authenticated detail flow succeeds for the same episode. Without this,
+ * a request whose later stages worked would still end labelled
+ * `missing_token` (the priority-only status tracker never downgrades).
+ * Historical gate detail stays intact in lastMindjartGate. Only clears when
+ * the recorded gate belongs to the same target; captcha_required and other
+ * states are never touched. Returns true when superseded. Never throws.
+ */
+function supersedeNetMoziGate(info = {}) {
+  try {
+    const target = activeNetMoziState();
+    if (!target) return false;
+    if (target.code !== 'missing_token' && target.code !== 'expired_token') return false;
+    const mid = info.mid !== undefined && info.mid !== null ? String(info.mid) : '';
+    if (mid && target.mid && target.mid !== mid) return false;
+    const numEq = (a, b) => (a === undefined || a === null || b === undefined || b === null)
+      ? true
+      : Number(a) === Number(b);
+    if (!numEq(target.season, info.season) || !numEq(target.episode, info.episode)) return false;
+    target.code = 'ok';
+    target.provider = 'netmozi';
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 function formatNetMoziStream(loc, cleanTitle) {
@@ -1286,8 +1347,19 @@ function finalizeNetMoziStream(s, rowMeta, cleanTitle, opts = {}) {
 
 async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, cookieJar = new Map(), useTlsRedirect = false) {
   const remoteNoProxy = isRemoteHostContext(opts.hostUrl) && !hasExternalProxy();
+  // Episode attribution for diagnostics (read-only; no filtering impact).
+  const stageInfo = { mid: opts.mid, season: opts.season ?? null, episode: opts.episode ?? null };
+  const stageVia = useTlsRedirect ? 'detail' : 'direct';
   const rowCandidates = parseMindjartRows(html, { remoteNoProxy });
-  if (rowCandidates.length === 0) return [];
+  if (rowCandidates.length === 0) {
+    let rowsExamined = 0;
+    try {
+      rowsExamined = (String(html || '').match(/<tr\b[^>]*data-link-row/gi) || []).length;
+    } catch (e) {}
+    recordDetailStage('mindjart_rows_rejected', 'empty', stageInfo, { rows: rowsExamined, acceptedRows: 0 }, { via: stageVia });
+    return [];
+  }
+  recordDetailStage('mindjart_rows_found', 'success', stageInfo, { rows: rowCandidates.length, acceptedRows: rowCandidates.length }, { via: stageVia });
 
   const resolvedTargets = [];
   const seenEmbeds = new Set();
@@ -1329,7 +1401,11 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
     }
   }
 
-  if (resolvedTargets.length === 0) return [];
+  if (resolvedTargets.length === 0) {
+    recordDetailStage('open_redirects_empty', 'empty', stageInfo, { routes: rowCandidates.length, resolvedRedirects: 0 }, { via: stageVia });
+    return [];
+  }
+  recordDetailStage('open_redirects_resolved', 'success', stageInfo, { routes: rowCandidates.length, resolvedRedirects: resolvedTargets.length }, { via: stageVia });
 
   const { resolveAnyEmbed } = require('../utils/hosters');
   const streams = [];
@@ -1350,6 +1426,11 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
     } catch {}
   }));
 
+  if (streams.length === 0) {
+    recordDetailStage('streams_empty', 'empty', stageInfo, { extractedStreams: 0 }, { via: stageVia });
+  } else {
+    recordDetailStage('streams_extracted', 'success', stageInfo, { extractedStreams: streams.length }, { via: stageVia });
+  }
   return streams;
 }
 
@@ -1422,7 +1503,7 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
     else if (opts.cookieJar instanceof Map) resolveJar = opts.cookieJar;
     else if (opts.jar instanceof Map) resolveJar = opts.jar;
     if (!resolveJar) resolveJar = listingJar;
-    return await resolveMindjartHtml(html, mindjartUrl, cleanTitle, { ...opts, mid: opts.mid || movieId }, resolveJar || new Map(), false);
+    return await resolveMindjartHtml(html, mindjartUrl, cleanTitle, { ...opts, mid: opts.mid || movieId, season, episode }, resolveJar || new Map(), false);
   } catch (err) {
     console.warn('[NetMozi] scrapeMindjartDirect error:', err.message);
     return [];
@@ -1478,7 +1559,10 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     }
 
     const detailPageRes = await netmoziFetchWithRedirects(targetPageUrl, { referer: 'https://netmozi.com/', clientIp }, cookieJar);
-    if (!detailPageRes.body) return await directFallback();
+    if (!detailPageRes.body) {
+      recordDetailStage('detail_page_empty', 'empty', { mid: urlMid, season: urlS, episode: urlE });
+      return await directFallback();
+    }
 
     const attrs = {};
     for (const mMatch of detailPageRes.body.matchAll(/(data-movie-id|data-token|data-csrf|data-season|data-episode)="([^"]*)"/g)) {
@@ -1492,6 +1576,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     if (!movieId || !csrf) {
       // The detail page carries no link loader: the authenticated flow has
       // nothing to post, so the direct listing is the only remaining hope.
+      recordDetailStage('detail_page_missing_loader', 'empty', { mid: urlMid, season: urlS, episode: urlE });
       return await directFallback();
     }
 
@@ -1522,6 +1607,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     } catch (e) {
       getNetMoziSession().checkinJar(cookieJar);
       recordLoadLinksOutcome('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
+      recordDetailStage('loadLinks_invalid_response', 'error', { mid: movieId, season: targetSeason, episode: targetEpisode });
       setNetMoziStatus('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
       return await directFallback();
     }
@@ -1537,11 +1623,13 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
         // `captcha:1` for a pre-verification snapshot must not wipe a fresh
         // manual verification completed concurrently.
         recordLoadLinksOutcome('captcha_required', { mid: movieId, season: targetSeason, episode: targetEpisode });
+        recordDetailStage('loadLinks_captcha_required', 'captcha', { mid: movieId, season: targetSeason, episode: targetEpisode });
         getNetMoziSession().markUnverifiedUnlessReverified(captchaGuardMs);
         setNetMoziStatus('captcha_required', { mid: movieId, season: targetSeason, episode: targetEpisode });
         console.warn(`[NetMozi] Guest CAPTCHA required (provider=netmozi mid=${movieId} season=${targetSeason} episode=${targetEpisode})`);
       } else {
         recordLoadLinksOutcome('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
+        recordDetailStage('loadLinks_no_results', 'empty', { mid: movieId, season: targetSeason, episode: targetEpisode });
         setNetMoziStatus('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
         return await directFallback();
       }
@@ -1549,11 +1637,17 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     }
 
     // A successful link load means the guest session is currently authorized.
+    // It also supersedes any token gate recorded for the token-less direct
+    // listing earlier in this request: the final provider status must not
+    // stay stuck at `missing_token` once the authenticated flow worked.
+    // The historical gate stays visible in lastMindjartGate.
     recordLoadLinksOutcome('ok', { mid: movieId, season: targetSeason, episode: targetEpisode });
+    supersedeNetMoziGate({ mid: movieId, season: targetSeason, episode: targetEpisode });
     getNetMoziSession().markVerified();
     getNetMoziSession().checkinJar(cookieJar);
 
     let mindjartUrl = null;
+    let mindjartUrlSource = null;
     if (linksData.html) {
       const match = linksData.html.match(/href="([^"]+)"/);
       if (match) {
@@ -1561,17 +1655,26 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
       }
     }
 
+    if (mindjartUrl && !mindjartUrlSource) mindjartUrlSource = 'html';
     if (!mindjartUrl && linksData.linkPayload?.value) {
       const redirectPages = unpack(linksData.linkPayload.value, token);
       if (Array.isArray(redirectPages) && redirectPages.length > 0) {
         mindjartUrl = redirectPages[0];
+        mindjartUrlSource = 'linkPayload';
       }
     }
 
-    if (!mindjartUrl) return await directFallback();
+    if (!mindjartUrl) {
+      recordDetailStage('loadLinks_success_no_url', 'empty', { mid: movieId, season: targetSeason, episode: targetEpisode });
+      return await directFallback();
+    }
+    recordDetailStage('loadLinks_payload_url_extracted', 'success', { mid: movieId, season: targetSeason, episode: targetEpisode }, {}, { source: mindjartUrlSource || 'html' });
 
     const mindjartRes = await netmoziFetchWithRedirects(mindjartUrl, { referer: 'https://netmozi.com/', clientIp }, cookieJar);
-    if (!mindjartRes.body) return await directFallback();
+    if (!mindjartRes.body) {
+      recordDetailStage('mindjart_listing_empty', 'empty', { mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode });
+      return await directFallback();
+    }
 
     // The token-bearing listing itself can report an expired (or missing)
     // token; distinguish that from ordinary empty results. No direct
@@ -1580,16 +1683,18 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     const listingGate = classifyMindjartGate(mindjartRes.statusCode, mindjartRes.body);
     if (listingGate) {
       recordMindjartGate(listingGate, { mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode }, 'scrape:detail/listing');
+      recordDetailStage('mindjart_listing_gate', 'gate', { mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode }, {}, { gate: listingGate });
       setNetMoziStatus(listingGate, { mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode });
       console.warn(`[NetMozi] Mindjart ${listingGate === 'expired_token' ? 'expired-token' : 'missing-token'} listing (mid=${opts.mid || movieId} s=${targetSeason || 1} e=${targetEpisode || 1})`);
       return streams;
     }
+    recordDetailStage('mindjart_listing_loaded', 'success', { mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode }, { statusCode: mindjartRes.statusCode });
 
     const _resolvedStreams = await resolveMindjartHtml(
       mindjartRes.body,
       mindjartUrl,
       cleanTitle,
-      { ...opts, mid: opts.mid || movieId },
+      { ...opts, mid: opts.mid || movieId, season: targetSeason, episode: targetEpisode },
       cookieJar,
       true
     );
@@ -2302,6 +2407,7 @@ module.exports = {
   scrapeNetMozi,
   scrapeMindjartDirect,
   scrapeNetMoziDetailPage,
+  resolveMindjartHtml,
   searchNetMozi,
   getNetMoziMovieMeta,
   getNetMoziSeriesEpisodes,
@@ -2329,6 +2435,10 @@ module.exports = {
   fetchNetMoziCaptchaImage,
   getNetMoziSession,
   getNetMoziDiagnostics,
+  recordLoadLinksOutcome,
+  recordMindjartGate,
+  recordDetailStage,
+  supersedeNetMoziGate,
   buildCookieHeader,
   setNetMoziStatus,
   getNetMoziStatus,

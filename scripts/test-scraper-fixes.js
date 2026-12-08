@@ -12,10 +12,12 @@ const {
   parseAjaxVariants,
   parseMindjartRows,
   classifyLoadLinksBody,
+  recordLoadLinksOutcome,
   isMindjartMissingTokenPage,
   classifyMindjartGate,
   isSameMissingTokenTarget,
   scrapeMindjartDirect,
+  resolveMindjartHtml,
   extractLoaders,
   pickLoader,
   parseCaptchaForm,
@@ -24,6 +26,8 @@ const {
   fetchNetMoziCaptchaImage,
   getNetMoziSession,
   getNetMoziDiagnostics,
+  recordDetailStage,
+  supersedeNetMoziGate,
   buildCookieHeader,
   setNetMoziStatus,
   getNetMoziStatus,
@@ -536,6 +540,130 @@ checkAsync('missing_token gate is recorded in diagnostics without secrets', asyn
     assert.ok(!leaked.includes('token='), 'diagnostics must not contain token material');
   } finally {
     global.fetch = origFetch;
+  }
+});
+
+checkAsync('loadLinks success supersedes a stale direct missing_token', async () => {
+  // Production order in scrapeNetMoziDetailPage: direct pre-check records
+  // missing_token, then a successful loadLinks supersedes it for the same
+  // episode. The final status must not stay stuck at missing_token, while
+  // the historical gate stays visible in lastMindjartGate.
+  await runWithScraperStatus('netmozi', async () => {
+    setNetMoziStatus('missing_token', { mid: '1390', season: 9, episode: 7 });
+    recordLoadLinksOutcome('ok', { mid: '1390', season: 9, episode: 7 });
+    assert.strictEqual(supersedeNetMoziGate({ mid: '1390', season: 9, episode: 7 }), true);
+    recordDetailStage('loadLinks_payload_url_extracted', 'success', { mid: '1390', season: 9, episode: 7 }, {}, { source: 'html' });
+    assert.strictEqual(getNetMoziStatus().code, 'ok', 'stale direct gate must not survive a successful loadLinks');
+  });
+});
+
+checkAsync('supersede never clears unrelated states or episodes', async () => {
+  await runWithScraperStatus('netmozi', async () => {
+    // A captcha_required status is genuine and must survive.
+    setNetMoziStatus('captcha_required', { mid: '1390', season: 9, episode: 7 });
+    assert.strictEqual(supersedeNetMoziGate({ mid: '1390', season: 9, episode: 7 }), false);
+    assert.strictEqual(getNetMoziStatus().code, 'captcha_required');
+  });
+  await runWithScraperStatus('netmozi', async () => {
+    // A gate for another episode must survive.
+    setNetMoziStatus('missing_token', { mid: '1390', season: 9, episode: 5 });
+    assert.strictEqual(supersedeNetMoziGate({ mid: '1390', season: 9, episode: 7 }), false);
+    assert.strictEqual(getNetMoziStatus().code, 'missing_token');
+    assert.strictEqual(getNetMoziStatus().episode, 5);
+  });
+  await runWithScraperStatus('netmozi', async () => {
+    // An expired_token gate for the same episode is superseded too.
+    setNetMoziStatus('expired_token', { mid: '1390', season: 9, episode: 7 });
+    assert.strictEqual(supersedeNetMoziGate({ mid: '1390', season: 9, episode: 7 }), true);
+    assert.strictEqual(getNetMoziStatus().code, 'ok');
+  });
+});
+
+checkAsync('loadLinks success without URL records loadLinks_success_no_url', async () => {
+  recordDetailStage('loadLinks_success_no_url', 'empty', { mid: '1390', season: 9, episode: 7 });
+  const diag = getNetMoziDiagnostics();
+  assert.deepStrictEqual(diag.lastDetailFlow, {
+    mid: '1390', season: 9, episode: 7,
+    stage: 'loadLinks_success_no_url', outcome: 'empty',
+    at: diag.lastDetailFlow.at
+  });
+  assert.ok(typeof diag.lastDetailFlow.at === 'string');
+});
+
+checkAsync('empty token-bearing listing records mindjart_listing_empty', async () => {
+  recordDetailStage('mindjart_listing_empty', 'empty', { mid: '1390', season: 9, episode: 7 });
+  const diag = getNetMoziDiagnostics();
+  assert.strictEqual(diag.lastDetailFlow.stage, 'mindjart_listing_empty');
+  assert.strictEqual(diag.lastDetailFlow.outcome, 'empty');
+  assert.strictEqual(diag.lastDetailFlow.mid, '1390');
+  assert.strictEqual(diag.lastDetailFlow.season, 9);
+  assert.strictEqual(diag.lastDetailFlow.episode, 7);
+});
+
+checkAsync('download-only listing records mindjart_rows_rejected without network', async () => {
+  // No data-link-row survives filtering (download type, and no legacy
+  // /links/open href either): resolve must stop before any /links/open
+  // request and record the rejection with counts.
+  const html = '<table><tr data-link-row data-link-type="download" data-link-host="katfile">' +
+    '<td class="col-host">katfile</td><td><a href="/letoltes/123">x</a></td></tr></table>';
+  const origFetch = global.fetch;
+  let fetchCalls = 0;
+  global.fetch = async () => { fetchCalls++; throw new Error('must not fetch'); };
+  try {
+    let out;
+    await runWithScraperStatus('netmozi', async () => {
+      out = await resolveMindjartHtml(html, 'https://mindjart.megnezed.com/links/vv/MTM5MA==/9/7', 'Probe', { mid: '1390', season: 9, episode: 7 }, new Map(), false);
+    });
+    assert.deepStrictEqual(out, []);
+    assert.strictEqual(fetchCalls, 0, 'no /links/open request may fire for fully rejected rows');
+    const diag = getNetMoziDiagnostics();
+    assert.strictEqual(diag.lastDetailFlow.stage, 'mindjart_rows_rejected');
+    assert.strictEqual(diag.lastDetailFlow.outcome, 'empty');
+    assert.strictEqual(diag.lastDetailFlow.rows, 1);
+    assert.strictEqual(diag.lastDetailFlow.acceptedRows, 0);
+    assert.strictEqual(diag.lastDetailFlow.mid, '1390');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+checkAsync('open follows without Location record open_redirects_empty', async () => {
+  // One watch row parses, but the /links/open follow yields no Location:
+  // the shared jar travels (tested elsewhere), resolution ends empty.
+  const listingHtml = '<table><tr data-link-row data-link-type="watch" data-link-host="voe.sx" data-link-language="dubbed">' +
+    '<td class="col-host">voe.sx</td><td><a href="/links/open/123">x</a></td></tr></table>';
+  const origFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => '' });
+  try {
+    let out;
+    await runWithScraperStatus('netmozi', async () => {
+      out = await resolveMindjartHtml(listingHtml, 'https://mindjart.megnezed.com/links/vv/MTM5MA==/9/7', 'Probe', { mid: '1390', season: 9, episode: 7 }, new Map(), false);
+    });
+    assert.deepStrictEqual(out, []);
+    const diag = getNetMoziDiagnostics();
+    assert.strictEqual(diag.lastDetailFlow.stage, 'open_redirects_empty');
+    assert.strictEqual(diag.lastDetailFlow.outcome, 'empty');
+    assert.strictEqual(diag.lastDetailFlow.routes, 1);
+    assert.strictEqual(diag.lastDetailFlow.resolvedRedirects, 0);
+    assert.strictEqual(diag.lastDetailFlow.mid, '1390');
+    assert.strictEqual(diag.lastDetailFlow.via, 'direct');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+checkAsync('streams_extracted final stage is secret-free and episode-scoped', async () => {
+  recordDetailStage('streams_extracted', 'success', { mid: '1390', season: 9, episode: 7 }, { extractedStreams: 3 }, { via: 'detail' });
+  const diag = getNetMoziDiagnostics();
+  assert.deepStrictEqual(diag.lastDetailFlow, {
+    mid: '1390', season: 9, episode: 7,
+    stage: 'streams_extracted', outcome: 'success',
+    extractedStreams: 3, via: 'detail',
+    at: diag.lastDetailFlow.at
+  });
+  const leaked = JSON.stringify(getNetMoziDiagnostics());
+  for (const needle of ['http', 'token=', 'Cookie', 'csrf', '/links/', 'SECRET', 'captcha']) {
+    assert.ok(!leaked.includes(needle), `diagnostics must not contain ${needle}`);
   }
 });
 

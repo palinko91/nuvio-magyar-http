@@ -1291,6 +1291,7 @@ app.get('/api/netmozi/verify/status', (req, res) => {
       cookieNames: desc.cookieNames,
       lastLoadLinks: diag.lastLoadLinks,
       lastMindjartGate: diag.lastMindjartGate,
+      lastDetailFlow: diag.lastDetailFlow,
       ...(!verified ? { verifyUrl: '/netmozi-verify' } : {})
     });
   } catch (err) {
