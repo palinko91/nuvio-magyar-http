@@ -6,7 +6,6 @@ const assert = require('node:assert');
 
 const {
   extractDtube,
-  extractBigwarp,
   extractVidmoly,
   decodeDtubeId,
   parseDtubeMasterPlaylist,
@@ -415,14 +414,17 @@ check('unknown-language links are kept, foreign ones sort last', () => {
   const dupes = selectEpisodeLinks([], [...table, table[0]], 1, 10);
   assert.strictEqual(dupes.length, 3);
 });
-checkAsync('human-gated interstitial hosts short-circuit without any network', async () => {
+checkAsync('hosts with no server-side episode media short-circuit without any network', async () => {
   const origFetch = global.fetch;
   let calls = 0;
   global.fetch = async () => { calls++; throw new Error('must not fetch'); };
   try {
     // sbot/streambot serve ad interstitials with no server-side playable
-    // URL; bigwarp is NOT listed here — it has a real resolver (tested below).
+    // URL; bigwarp watch pages expose only a ~1MB ad clip as `sources`
+    // (verified live) while the real episode duration is declared
+    // elsewhere — neither may ever yield a stream.
     assert.deepStrictEqual(await resolveSorozatCcEmbed('https://sbot.cf/?k=MjIyMDkwMw', 'Ep', null), []);
+    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep', null), []);
     assert.deepStrictEqual(await resolveSorozatCcEmbed('https://streambot.click/?k=x', 'Ep', null), []);
     assert.strictEqual(calls, 0, 'unsupported hosts must not trigger fetches');
   } finally {
@@ -439,53 +441,24 @@ check('Hungarian-dub labels come only from site metadata', () => {
   assert.strictEqual((already.title.match(/magyar/gi) || []).length, 1, 'no duplicated HU tags');
 });
 
-console.log('Bigwarp resolver');
-const BIGWARP_FIXTURE = '<html><head><title>Watch Test S1E1 720p</title></head><body>'
-  + '<script>jwplayer("vplayer").setup({sources: [{file:"https://bigwarp.pro/player/321b.mp4",label:"HD"}]});</script>'
+console.log('Bigwarp decoy (fail-closed regression)');
+const BIGWARP_DECOY_PAGE = '<html><head><title>Watch South Park S27E01 720p AMZN WEB DDP5 264 HUN ENG pcroland</title></head><body>'
+  + '<script>jwplayer("vplayer").setup({sources: [{file:"https://bigwarp.pro/player/321b.mp4",label:"HD"}],'
+  + 'image: "https://fs63.bigwarp.io/i/01/02201/uu2vewdq9o7s.jpg", duration: "1345.05"});</script>'
   + '</body></html>';
-checkAsync('bigwarp extracts the plain JWPlayer MP4 without scripts or login', async () => {
+checkAsync('bigwarp decoy pages never yield the ad clip as a stream', async () => {
+  // Genuine live page shape: episode title, episode poster/subs and a
+  // 1345s episode duration — yet the sole `sources` MP4 is a ~1MB ad clip
+  // (verified live: byte-identical across bare/Referer/cookie contexts).
+  // The dispatcher must fail closed WITHOUT fetching, so the ad can never
+  // be selected even though the page looks like a real episode.
   const origFetch = global.fetch;
-  global.fetch = async (url) => {
-    assert.ok(String(url).includes('bigwarp.pro/uu2vewdq9o7s'), 'must fetch the embed page only');
-    return { ok: true, text: async () => BIGWARP_FIXTURE };
-  };
+  let calls = 0;
+  global.fetch = async () => { calls++; return { ok: true, text: async () => BIGWARP_DECOY_PAGE }; };
   try {
-    const out = await extractBigwarp('https://bigwarp.pro/uu2vewdq9o7s', 'Sorozat.cc', 'Ep 1');
-    assert.strictEqual(out.length, 1);
-    assert.strictEqual(out[0].hoster, 'Bigwarp');
-    assert.ok(out[0].url.endsWith('.mp4'), 'resolves a direct mp4');
-    assert.strictEqual(out[0].isHls, false);
-  } finally {
-    global.fetch = origFetch;
-  }
-});
-checkAsync('bigwarp fails closed on errors and non-bigwarp urls', async () => {
-  const origFetch = global.fetch;
-  global.fetch = async () => ({ ok: false, status: 404, text: async () => '' });
-  try {
-    assert.deepStrictEqual(await extractBigwarp('https://bigwarp.pro/dead', 'S', 'T'), []);
-    assert.deepStrictEqual(await extractBigwarp('https://example.com/x.mp4', 'S', 'T'), []);
-    assert.deepStrictEqual(await extractBigwarp('not a url', 'S', 'T'), []);
-  } finally {
-    global.fetch = origFetch;
-  }
-  global.fetch = async () => ({ ok: true, text: async () => '<html><body>no player here</body></html>' });
-  try {
-    assert.deepStrictEqual(await extractBigwarp('https://bigwarp.pro/uu2vewdq9o7s', 'S', 'T'), []);
-  } finally {
-    global.fetch = origFetch;
-  }
-});
-checkAsync('bigwarp embeds route through the shared dispatcher', async () => {
-  const origFetch = global.fetch;
-  global.fetch = async () => ({ ok: true, text: async () => BIGWARP_FIXTURE });
-  try {
-    const viaAny = await resolveAnyEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Sorozat.cc', 'Ep 1');
-    assert.strictEqual(viaAny.length, 1);
-    assert.strictEqual(viaAny[0].hoster, 'Bigwarp');
-    const viaSorozat = await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep 1', null);
-    assert.strictEqual(viaSorozat.length, 1);
-    assert.strictEqual(viaSorozat[0].hoster, 'Bigwarp');
+    assert.deepStrictEqual(await resolveAnyEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Sorozat.cc', 'Ep 1'), []);
+    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep 1', null), []);
+    assert.strictEqual(calls, 0, 'bigwarp must fail closed without any fetch');
   } finally {
     global.fetch = origFetch;
   }
@@ -531,6 +504,14 @@ checkAsync('vidmoly not-found shells fail closed without inventing streams', asy
 });
 
 console.log('StreamRuby resolver');
+// Live-verified 2026-12-09: the embed page's first m3u8 is the episode's
+// multivariant master (code-matching urlset, VOD, H.264/AAC; HU audio is an
+// EXT-X-MEDIA default rendition, EN alternate). Media needs no special
+// headers (bare UA 200s on fresh tokens); tokens are per-page-load (each
+// load mints a new URL, older ones 403), so clients must open the URL
+// promptly. Variant/audio selection is the player's job — webOS issues
+// with demuxed alternate-audio HLS are client-side, not URL-selectable
+// (all variants share the same AUDIO group).
 checkAsync('streamruby urls route to the ruby extractor and yield HLS', async () => {
   const http = require('node:http');
   const server = http.createServer((req, res) => {

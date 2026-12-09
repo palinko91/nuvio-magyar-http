@@ -168,53 +168,6 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
   return streams;
 }
 
-/**
- * Bigwarp (bigwarp.pro) direct MP4 resolver.
- * The watch page embeds a plain JWPlayer `sources: [{file: "<mp4>"}]`
- * declaration — no packing, no CAPTCHA, no login; a single ordinary GET
- * suffices. Served MP4 URLs are stable across fetches (no per-request
- * tokens observed). Audio/subtitle language is NOT asserted here; the
- * Sorozat.cc table's Nyelv column is the only HU-dub source of truth.
- */
-async function extractBigwarp(embedUrl, sourceLabel = 'Bigwarp', customTitle = '') {
-  const streams = [];
-  try {
-    const url = String(embedUrl || '').trim();
-    let host = '';
-    try {
-      host = new URL(url).hostname.toLowerCase();
-    } catch {
-      return streams;
-    }
-    if (!host.includes('bigwarp')) return streams;
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': UA,
-        Referer: 'https://bigwarp.pro/'
-      },
-      signal: AbortSignal.timeout(6000)
-    });
-    if (!res.ok) return streams;
-    const pageHtml = await res.text();
-    const srcMatch = pageHtml.match(/sources\s*:\s*\[\s*\{\s*file\s*:\s*"([^"]+\.mp4[^"]*)"/i)
-      || pageHtml.match(/file\s*:\s*"(https?:\/\/[^"]+\.mp4[^"]*)"/i);
-    if (!srcMatch) return streams;
-    const mediaUrl = srcMatch[1].trim();
-    if (!/^https?:\/\//i.test(mediaUrl)) return streams;
-    streams.push({
-      name: `🇭🇺 ${sourceLabel}\nHD MP4`,
-      title: `🎬 ${customTitle || sourceLabel}\n📺 HD MP4 • 🌐 Bigwarp`,
-      url: mediaUrl,
-      playerUrl: url,
-      quality: 'HD',
-      isHls: false,
-      hoster: 'Bigwarp',
-      headers: { Referer: 'https://bigwarp.pro/', Origin: 'https://bigwarp.pro', 'User-Agent': UA }
-    });
-  } catch {}
-  return streams;
-}
-
 async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '', clientIp = null) {
   const streams = [];
   try {
@@ -578,11 +531,14 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     const vidmolyStreams = await extractVidmoly(url, sourceLabel, customTitle, clientIp);
     if (vidmolyStreams.length > 0) return vidmolyStreams;
   }
-  if (lower.includes('bigwarp')) {
-    const bigwarpStreams = await extractBigwarp(url, sourceLabel, customTitle);
-    if (bigwarpStreams.length > 0) return bigwarpStreams;
-    return [];
-  }
+  // Bigwarp (bigwarp.pro) is explicitly unsupported: the watch page's sole
+  // `sources` MP4 is a ~1MB ad clip (byte-identical across bare, Referer
+  // and cookie contexts) while the player declares the real episode
+  // duration — and no episode media URL is exposed anywhere server-side
+  // (single player, no iframe/AJAX/API; only thumbnail/counter endpoints).
+  // Fail closed here so bigwarp URLs never reach the VOE-guess fallback
+  // below (whose path-shape heuristic would otherwise fetch the page).
+  if (lower.includes('bigwarp')) return [];
   if (
     lower.includes('filemoon') ||
     lower.includes('kerapoxy') ||
@@ -652,7 +608,6 @@ module.exports = {
   extractPackerHoster,
   extractOkRu,
   extractDtube,
-  extractBigwarp,
   decodeDtubeId,
   parseDtubeMasterPlaylist,
   resolveAnyEmbed

@@ -700,12 +700,15 @@ function extractEmbedUrl(snapshotStr) {
 }
 
 /**
- * Hosts that must never be fetched or resolved: sbot/streambot are
+ * Hosts that must never be fetched or resolved. sbot/streambot are
  * human-gated interstitial pages (no server-side playable URL exists for
- * them). resolveAnyEmbed would already fail closed on them, but an explicit
- * skip avoids wasted requests and states the policy.
+ * them); bigwarp watch pages expose no episode media server-side either —
+ * their sole `sources` MP4 is a ~1MB ad clip while the player declares the
+ * real episode duration. resolveAnyEmbed would already fail closed on all
+ * of these, but an explicit skip avoids wasted requests and states the
+ * policy.
  */
-const UNSUPPORTED_DIRECT_HOSTS = ['sbot.cf', 'streambot.click', 'streambot.'];
+const UNSUPPORTED_DIRECT_HOSTS = ['bigwarp', 'sbot.cf', 'streambot.click', 'streambot.'];
 
 /**
  * Resolves one Sorozat.cc embed URL through the shared resolvers
