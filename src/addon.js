@@ -70,6 +70,10 @@ const VOD_STREAM_CACHE = new Map();
 const INFLIGHT_VOD_SCRAPES = new Map();
 const VOD_CACHE_TTL_MS = 60 * 60 * 1000;
 const VOD_EMPTY_CACHE_TTL_MS = 5 * 60 * 1000;
+// Short TTL for aggregates assembled while at least one fast/slow scraper
+// timed out: the missing provider gets another chance soon instead of being
+// hidden behind a full-TTL entry. Never extends any TTL, only shortens it.
+const VOD_PARTIAL_CACHE_TTL_MS = 60 * 1000;
 const MAX_VOD_CACHE = 100;
 
 // VOD cache generation: bumped every time NetMozi guest verification
@@ -230,14 +234,15 @@ function getVodCacheKey(type, id, activeScrapers, config) {
   return `${type}|${id}|${srcKey}|${qualKey}|${stageKey}|${hostScope}|g${vodCacheGeneration}`;
 }
 
-function setVodCacheEntry(key, value) {
+function setVodCacheEntry(key, value, isPartial = false) {
   if (VOD_STREAM_CACHE.size >= MAX_VOD_CACHE) {
     const oldestKey = VOD_STREAM_CACHE.keys().next().value;
     if (oldestKey !== undefined) VOD_STREAM_CACHE.delete(oldestKey);
   }
   VOD_STREAM_CACHE.set(key, {
     ts: Date.now(),
-    data: value
+    data: value,
+    ...(isPartial ? { partial: true } : {})
   });
 }
 
@@ -504,7 +509,10 @@ async function getStreams(type, rawId, config = {}) {
   console.log(`[Stream] request type=${type} id=${id} gen=${requestGeneration}`);
   const cachedEntry = VOD_STREAM_CACHE.get(vodCacheKey);
   if (cachedEntry) {
-    const ttl = (cachedEntry.data?.streams?.length || 0) > 0 ? VOD_CACHE_TTL_MS : VOD_EMPTY_CACHE_TTL_MS;
+    const baseTtl = (cachedEntry.data?.streams?.length || 0) > 0 ? VOD_CACHE_TTL_MS : VOD_EMPTY_CACHE_TTL_MS;
+    // Partial aggregates (assembled while a provider timed out) expire early
+    // so the missing provider is retried soon instead of staying hidden.
+    const ttl = cachedEntry.partial ? Math.min(baseTtl, VOD_PARTIAL_CACHE_TTL_MS) : baseTtl;
     if (Date.now() - cachedEntry.ts < ttl) {
       console.log(`[VOD Cache] hit type=${type} id=${id} streams=${cachedEntry.data.streams.length} gen=${requestGeneration}`);
       return {
@@ -541,13 +549,28 @@ async function getStreams(type, rawId, config = {}) {
     const otherScrapers = activeScrapers.filter(s => !s.fast);
     const allStreams = [];
     const fastTimeoutMs = Math.min(timeoutMs, isVercelRuntime() ? 5200 : 6000);
+    // Providers that hit the race timeout are recorded: a result assembled
+    // without them is cached with a short TTL so they are retried soon.
+    // The settled flag avoids false positives when the timer fires after a
+    // provider already answered (timers are not cancelled on a race win).
+    const timedOutFast = new Set();
+    const timedOutSlow = new Set();
 
-    const fastPromises = fastScrapers.map(scraper =>
-      Promise.race([
-        scraper.fn(meta),
-        new Promise(resolve => setTimeout(() => resolve([]), fastTimeoutMs))
-      ]).catch(() => [])
-    );
+    const fastPromises = fastScrapers.map(scraper => {
+      let finished = false;
+      return Promise.race([
+        Promise.resolve()
+          .then(() => scraper.fn(meta))
+          .then(
+            v => { finished = true; return v; },
+            e => { finished = true; throw e; }
+          ),
+        new Promise(resolve => setTimeout(() => {
+          if (!finished) timedOutFast.add(scraper.id);
+          resolve([]);
+        }, fastTimeoutMs))
+      ]).catch(() => []);
+    });
 
     const fastResults = await Promise.allSettled(fastPromises);
     fastResults.forEach(res => {
@@ -560,12 +583,21 @@ async function getStreams(type, rawId, config = {}) {
       allStreams.some(s => s.height >= 720 && s.yearVerified !== false) ||
       allStreams.filter(s => s.yearVerified !== false).length >= 3;
     if (!hasGoodStreams && otherScrapers.length > 0 && config.stage !== 'fast') {
-      const otherPromises = otherScrapers.map(scraper =>
-        Promise.race([
-          scraper.fn(meta),
-          new Promise(resolve => setTimeout(() => resolve([]), timeoutMs))
-        ]).catch(() => [])
-      );
+      const otherPromises = otherScrapers.map(scraper => {
+        let finished = false;
+        return Promise.race([
+          Promise.resolve()
+            .then(() => scraper.fn(meta))
+            .then(
+              v => { finished = true; return v; },
+              e => { finished = true; throw e; }
+            ),
+          new Promise(resolve => setTimeout(() => {
+            if (!finished) timedOutSlow.add(scraper.id);
+            resolve([]);
+          }, timeoutMs))
+        ]).catch(() => []);
+      });
       const otherResults = await Promise.allSettled(otherPromises);
       otherResults.forEach(res => {
         if (res.status === 'fulfilled' && Array.isArray(res.value)) {
@@ -690,7 +722,11 @@ async function getStreams(type, rawId, config = {}) {
     // must not repopulate the active one; drop it instead. The requester
     // still receives its own computed result below.
     if (requestGeneration === vodCacheGeneration) {
-      setVodCacheEntry(vodCacheKey, cleanResult);
+      const timedOut = timedOutFast.size > 0 || timedOutSlow.size > 0;
+      if (timedOut) {
+        console.log(`[VOD Cache] partial type=${type} id=${id} timedOut=${[...timedOutFast, ...timedOutSlow].join(',')} gen=${requestGeneration}`);
+      }
+      setVodCacheEntry(vodCacheKey, cleanResult, timedOut);
     }
     return cleanResult;
   })();
@@ -725,6 +761,9 @@ module.exports = {
   rewriteMetaMediaUrls,
   getVodCacheGeneration,
   invalidateVodCacheOnVerification,
+  VOD_CACHE_TTL_MS,
+  VOD_EMPTY_CACHE_TTL_MS,
+  VOD_PARTIAL_CACHE_TTL_MS,
   // Test-only introspection hooks (in-memory maps, no network).
   __vodCacheTestHooks: {
     cache: VOD_STREAM_CACHE,

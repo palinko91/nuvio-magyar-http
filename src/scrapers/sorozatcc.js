@@ -620,21 +620,61 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp) {
   }
 }
 
+/**
+ * Normalizes a raw resolver result into the exact stream shape Nuvio
+ * displays (same contract as the established Videa/OK.ru providers):
+ * string `quality` ("720p"), numeric `height`, `isHls` only when true,
+ * no resolver-internal fields. Host-specific extractors disagree on types
+ * (numeric quality, missing height), so every field is derived defensively
+ * from quality/name/URL instead of trusting the raw shape. Pure; never
+ * throws. Never invents audio/subtitle claims.
+ */
+function normalizeSorozatCcStream(s, epLabel) {
+  try {
+    if (!s || !s.url) return null;
+    const urlStr = String(s.url);
+    let h = Number.isFinite(s.height) ? s.height : 0;
+    if (!h && typeof s.quality === 'number' && Number.isFinite(s.quality)) h = s.quality;
+    if (!h) {
+      const qm = String(s.quality || '').match(/(\d{3,4})/);
+      if (qm) h = parseInt(qm[1], 10);
+    }
+    if (!h) {
+      const nm = String(s.name || '').match(/(\d{3,4})\s*p/i) || urlStr.match(/\/w?(\d{3,4})p[\/.?]/i);
+      if (nm) h = parseInt(nm[1], 10);
+    }
+    const qStr = h > 0 ? `${h}p` : (typeof s.quality === 'string' && s.quality ? s.quality : 'HD');
+    const isHls = s.isHls === true || /\.m3u8(\?|$)/i.test(urlStr);
+    const out = {
+      name: s.name || `🇭🇺 Sorozat.cc\n${h > 0 ? `${h}p` : 'HLS'}`,
+      title: s.title || `🎬 ${epLabel || 'Sorozat.cc'}\n🇭🇺 Sorozat.cc`,
+      url: s.url,
+      quality: qStr,
+      source: 'sorozatcc'
+    };
+    if (h > 0) out.height = h;
+    if (isHls) out.isHls = true;
+    if (typeof s.playerUrl === 'string' && s.playerUrl) out.playerUrl = s.playerUrl;
+    if (typeof s.hoster === 'string' && s.hoster) out.hoster = s.hoster;
+    if (s.yearVerified !== undefined) out.yearVerified = s.yearVerified;
+    // Only the sanctioned per-request header channel is kept (used by the
+    // DTube HLS path); top-level resolver internals never reach Nuvio.
+    const prevHints = (s.behaviorHints && typeof s.behaviorHints === 'object') ? s.behaviorHints : {};
+    const keptHints = {};
+    if (prevHints.proxyHeaders) keptHints.proxyHeaders = prevHints.proxyHeaders;
+    out.behaviorHints = {
+      notWebReady: false,
+      ...keptHints,
+      bingeGroup: `hu-sorozatcc-${String(out.hoster || 'embed').toLowerCase().replace(/[^a-z0-9_-]/g, '')}-${h}`
+    };
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 function finalizeSorozatCcStream(s, epLabel) {
-  if (!s || !s.url) return null;
-  const normalized = { ...s };
-  delete normalized.description;
-  delete normalized.externalUrl;
-  normalized.source = 'sorozatcc';
-  const h = normalized.height || 0;
-  normalized.behaviorHints = {
-    notWebReady: false,
-    ...(normalized.behaviorHints || {}),
-    bingeGroup: `hu-sorozatcc-${String(normalized.hoster || 'embed').toLowerCase().replace(/[^a-z0-9_-]/g, '')}-${h}`
-  };
-  if (!normalized.name) normalized.name = `🇭🇺 Sorozat.cc\n${normalized.quality || (h ? `${h}p` : 'HLS')}`;
-  if (!normalized.title) normalized.title = `🎬 ${epLabel}\n🇭🇺 Sorozat.cc`;
-  return normalized;
+  return normalizeSorozatCcStream(s, epLabel);
 }
 
 /**
@@ -925,6 +965,7 @@ module.exports = {
   isSorozatCcSlug,
   parseSorozatCcId,
   resolveSeriesSlug,
+  normalizeSorozatCcStream,
   normalizeTitle,
   extractLivewireState,
   parseCookieHeader,
