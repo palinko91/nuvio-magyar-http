@@ -590,6 +590,102 @@ function parseLinkButtons(html, epId) {
 }
 
 /**
+ * Parses `episode-links-{ep}` direct outbound-link tables from an expanded
+ * getLinks response into [{ ep, url, host, quality, lang }].
+ * Newer uploads list plain `<a href target=_blank>` rows
+ * (# | Megnyitás | Tárhely | Minőség | Nyelv | Jelentés) instead of
+ * `setIframeUrl` buttons; both formats may coexist in one response.
+ * The episode number comes from the table id itself, so rows can never be
+ * attributed to the wrong episode. Pure; never throws.
+ */
+function parseDirectLinkTables(html) {
+  const out = [];
+  try {
+    const h = String(html || '');
+    const tableRe = /<tr[^>]+id="episode-links-(\d+)"[^>]*>([\s\S]*?)<\/tbody>\s*<\/table>/gi;
+    let tm;
+    while ((tm = tableRe.exec(h)) !== null) {
+      const ep = parseInt(tm[1], 10);
+      if (!Number.isFinite(ep)) continue;
+      const body = tm[2] || '';
+      const rowRe = /<tr>([\s\S]*?)<\/tr>/gi;
+      let rm;
+      const seen = new Set();
+      while ((rm = rowRe.exec(body)) !== null) {
+        const row = rm[1] || '';
+        const hrefMatch = row.match(/<a[^>]+href="([^"]+)"/i);
+        if (!hrefMatch) continue;
+        const url = hrefMatch[1].trim();
+        if (!url || seen.has(url)) continue;
+        let host = '';
+        try {
+          host = new URL(url, BASE).hostname.replace(/^www\./i, '').toLowerCase();
+        } catch {
+          continue;
+        }
+        const cells = [];
+        const cellRe = /<td[^>]*>([\s\S]*?)<\/td>/gi;
+        let cm;
+        while ((cm = cellRe.exec(row)) !== null) {
+          const txt = String(cm[1] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (txt) cells.push(txt);
+        }
+        // Cells run [Megnyitás?, host, quality, lang, report?]; the link
+        // itself is authoritative for the host, cells for quality/language.
+        const rest = cells.filter(c => !/^megnyit/i.test(c) && !/^bejelent/i.test(c) && !/^jelent/i.test(c));
+        let quality = '';
+        let lang = '';
+        if (rest.length >= 3) {
+          quality = rest[1] || '';
+          lang = rest[2] || '';
+        } else if (rest.length === 2) {
+          quality = rest[1] || '';
+        }
+        seen.add(url);
+        out.push({ ep, url, host, quality, lang });
+      }
+    }
+  } catch {}
+  return out;
+}
+
+/**
+ * Merges setIframeUrl targets and direct-table links for one episode.
+ * Hungarian-dubbed rows go first; unknown-language links are kept (never
+ * dropped for missing metadata); explicitly foreign rows go last.
+ * Duplicates are removed by URL; output is capped with discovery order
+ * preserved within each tier (tables in row order, then setIframeUrl
+ * buttons in DOM order). Pure; never throws.
+ */
+function selectEpisodeLinks(iframeLinks, tableLinks, targetEpisode, maxLinks) {
+  try {
+    const rankOf = (t) => {
+      if (t && t.lang && /magyar|szinkron|hungarian/i.test(t.lang)) return 0;
+      if (t && t.lang) return 2;
+      return 1;
+    };
+    const normIframe = (Array.isArray(iframeLinks) ? iframeLinks : [])
+      .map(l => ({ kind: 'iframe', epId: l.epId, linkId: l.linkId }));
+    const normTable = (Array.isArray(tableLinks) ? tableLinks : [])
+      .filter(r => Number(r.ep) === Number(targetEpisode) && r.url)
+      .map(r => ({ kind: 'direct', url: r.url, host: r.host || '', lang: r.lang || '' }));
+    const seen = new Set();
+    const combined = [];
+    for (const t of [...normTable, ...normIframe]) {
+      const key = t.kind === 'direct' ? `u:${t.url}` : `i:${t.epId}:${t.linkId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(t);
+    }
+    // Array.prototype.sort is stable: equal ranks keep discovery order.
+    combined.sort((a, b) => rankOf(a) - rankOf(b));
+    return combined.slice(0, Math.max(1, maxLinks || 0));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Reads the playable URL from a setIframeUrl Livewire snapshot
  * (prefers iframeVideo, falls back to embedUrl). Pure; never throws.
  */
@@ -604,6 +700,14 @@ function extractEmbedUrl(snapshotStr) {
 }
 
 /**
+ * Hosts that must never be fetched or resolved: sbot/streambot are
+ * human-gated interstitial pages (no server-side playable URL), and bigwarp
+ * has no supported extractor. resolveAnyEmbed would already fail closed on
+ * these, but an explicit skip avoids wasted requests and states the policy.
+ */
+const UNSUPPORTED_DIRECT_HOSTS = ['bigwarp', 'sbot.cf', 'streambot.click', 'streambot.'];
+
+/**
  * Resolves one Sorozat.cc embed URL through the shared resolvers
  * (DTube extractor or the generic hoster dispatcher). Never throws.
  */
@@ -611,6 +715,13 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp) {
   try {
     const url = String(embedUrl || '').trim();
     if (!url) return [];
+    let host = '';
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      return [];
+    }
+    if (UNSUPPORTED_DIRECT_HOSTS.some(h => host === h || host.includes(h))) return [];
     if (/play\.d\.tube/i.test(url)) {
       return await extractDtube(url, 'Sorozat.cc', epLabel, clientIp);
     }
@@ -627,9 +738,10 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp) {
  * no resolver-internal fields. Host-specific extractors disagree on types
  * (numeric quality, missing height), so every field is derived defensively
  * from quality/name/URL instead of trusting the raw shape. Pure; never
- * throws. Never invents audio/subtitle claims.
+ * throws. A `langHint` from the site's own Nyelv column may add a
+ * Hungarian-dub tag; nothing is ever invented from a bare embed URL.
  */
-function normalizeSorozatCcStream(s, epLabel) {
+function normalizeSorozatCcStream(s, epLabel, langHint = '') {
   try {
     if (!s || !s.url) return null;
     const urlStr = String(s.url);
@@ -645,9 +757,14 @@ function normalizeSorozatCcStream(s, epLabel) {
     }
     const qStr = h > 0 ? `${h}p` : (typeof s.quality === 'string' && s.quality ? s.quality : 'HD');
     const isHls = s.isHls === true || /\.m3u8(\?|$)/i.test(urlStr);
+    const siteSaysHungarian = typeof langHint === 'string' && /magyar|szinkron|hungarian/i.test(langHint);
+    let title = s.title || `🎬 ${epLabel || 'Sorozat.cc'}\n🇭🇺 Sorozat.cc`;
+    if (siteSaysHungarian && !/magyar|szinkron|felirat|hungarian/i.test(title)) {
+      title = `${title} • 🔊 Magyar szinkron`;
+    }
     const out = {
       name: s.name || `🇭🇺 Sorozat.cc\n${h > 0 ? `${h}p` : 'HLS'}`,
-      title: s.title || `🎬 ${epLabel || 'Sorozat.cc'}\n🇭🇺 Sorozat.cc`,
+      title,
       url: s.url,
       quality: qStr,
       source: 'sorozatcc'
@@ -673,8 +790,8 @@ function normalizeSorozatCcStream(s, epLabel) {
   }
 }
 
-function finalizeSorozatCcStream(s, epLabel) {
-  return normalizeSorozatCcStream(s, epLabel);
+function finalizeSorozatCcStream(s, epLabel, langHint = '') {
+  return normalizeSorozatCcStream(s, epLabel, langHint);
 }
 
 /**
@@ -783,20 +900,31 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       params: [Number(targetEpisode), Number(target.epId), Number(seriesId)]
     });
     if (!linksRes || !linksRes.html) return [];
-    const linkTargets = parseLinkButtons(linksRes.html, target.epId).slice(0, MAX_LINKS_PER_EPISODE);
+    // Both link formats are merged: setIframeUrl buttons (older uploads) and
+    // direct outbound-link tables (newer uploads). Hungarian-dubbed rows go
+    // first; unknown-language links are kept; the cap bounds the request
+    // count either way.
+    const iframeTargets = parseLinkButtons(linksRes.html, target.epId);
+    const tableRows = parseDirectLinkTables(linksRes.html);
+    const linkTargets = selectEpisodeLinks(iframeTargets, tableRows, targetEpisode, MAX_LINKS_PER_EPISODE);
     if (linkTargets.length === 0) return [];
 
     const epLabel = `${pageTitle || cleanTitle || 'Sorozat.cc'} S${targetSeason}E${targetEpisode}`;
     const streams = [];
     const seen = new Set();
 
-    // setIframeUrl responses are independent: resolve in parallel batches,
+    // Link targets are independent: resolve in parallel batches,
     // sharing the getLinks session (read-only; never mutated).
     const linkSession = (linksRes && linksRes.session) || null;
     for (let i = 0; i < linkTargets.length; i += 2) {
       const batch = linkTargets.slice(i, i + 2);
-      const batchRes = await Promise.all(batch.map(async ({ epId, linkId }) => {
+      const batchRes = await Promise.all(batch.map(async (target) => {
         try {
+          if (target.kind === 'direct') {
+            const list = await resolveSorozatCcEmbed(target.url, epLabel, clientIp);
+            return { list, lang: target.lang || '' };
+          }
+          const { epId, linkId } = target;
           const embedRes = await livewireCall(
             seasonUrl,
             'series.episode-links',
@@ -806,19 +934,20 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
               session: linkSession
             }
           );
-          if (!embedRes) return [];
+          if (!embedRes) return { list: [], lang: '' };
           const embedUrl = extractEmbedUrl(embedRes.snapshot);
-          if (!embedUrl) return [];
-          return await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp);
+          if (!embedUrl) return { list: [], lang: '' };
+          const list = await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp);
+          return { list, lang: '' };
         } catch {
-          return [];
+          return { list: [], lang: '' };
         }
       }));
-      for (const list of batchRes) {
+      for (const { list, lang } of batchRes) {
         for (const s of list || []) {
           if (!s || !s.url || seen.has(s.url)) continue;
           seen.add(s.url);
-          const fin = finalizeSorozatCcStream(s, epLabel);
+          const fin = finalizeSorozatCcStream(s, epLabel, lang || '');
           if (fin) streams.push(fin);
         }
       }
@@ -978,5 +1107,7 @@ module.exports = {
   parseEpisodeRows,
   pickEpisode,
   parseLinkButtons,
+  parseDirectLinkTables,
+  selectEpisodeLinks,
   resolveSorozatCcEmbed
 };

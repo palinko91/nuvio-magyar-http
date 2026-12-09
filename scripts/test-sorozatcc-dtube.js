@@ -17,6 +17,9 @@ const {
   buildTitleQueries,
   isSorozatCcSlug,
   parseSorozatCcId,
+  parseDirectLinkTables,
+  selectEpisodeLinks,
+  normalizeSorozatCcStream,
   normalizeTitle,
   extractLivewireState,
   parseCookieHeader,
@@ -354,6 +357,83 @@ check('imageless search results are kept with empty poster', () => {
   assert.strictEqual(out.length, 1);
   assert.strictEqual(out[0].seriesId, '368');
   assert.strictEqual(out[0].poster, '');
+});
+
+console.log('Direct outbound-link tables');
+const TABLE_FIXTURE = `
+<tr id="episode-links-1" class=""><td colspan="9"><div class="table-responsive"><table class="table"><thead><tr><th>#</th><th>Megnyitás</th><th>Tárhely</th><th>Minőség</th><th>Nyelv</th><th>Jelentés</th></tr></thead><tbody>
+<tr><th scope="row">1</th><td class="align-middle text-start"><a target="_blank" rel="noopener nofollow" href="https://sbot.cf/?k=MjIyMDkwMw">Megnyitás</a></td><td>sbot.cf</td><td>DVD</td><td>Magyar szinkron</td><td><button>Jelentés</button></td></tr>
+<tr><th scope="row">2</th><td class="align-middle text-start"><a target="_blank" rel="noopener nofollow" href="https://vidmoly.net/embed-iuexx1v2utpb.html">Megnyitás</a></td><td>vidmoly.net</td><td>DVD</td><td>Magyar szinkron</td><td><button>Jelentés</button></td></tr>
+<tr><th scope="row">3</th><td class="align-middle text-start"><a target="_blank" rel="noopener nofollow" href="https://bigwarp.pro/uu2vewdq9o7s">Megnyitás</a></td><td>bigwarp.pro</td><td>DVD</td><td>Magyar szinkron</td><td><button>Jelentés</button></td></tr>
+<tr><th scope="row">4</th><td class="align-middle text-start"><a target="_blank" rel="noopener nofollow" href="https://streamruby.com/9fg3m0iuu1mx.html">Megnyitás</a></td><td>streamruby.com</td><td>DVD</td><td>Magyar szinkron</td><td><button>Jelentés</button></td></tr>
+</tbody></table></div></td></tr>
+<tr id="episode-links-2" class=""><td colspan="9"><div><table><tbody>
+<tr><th scope="row">1</th><td><a target="_blank" href="https://example.com/other-s2e1.mp4">Megnyitás</a></td><td>example.com</td><td>HD</td><td>Feliratos</td><td><button>x</button></td></tr>
+</tbody></table></div></td></tr>`;
+check('direct-link tables parse rows with host, quality and language', () => {
+  const out = parseDirectLinkTables(TABLE_FIXTURE);
+  assert.strictEqual(out.length, 5);
+  const ep1 = out.filter(r => r.ep === 1);
+  assert.strictEqual(ep1.length, 4);
+  assert.deepStrictEqual(ep1[1], { ep: 1, url: 'https://vidmoly.net/embed-iuexx1v2utpb.html', host: 'vidmoly.net', quality: 'DVD', lang: 'Magyar szinkron' });
+  assert.strictEqual(ep1[0].host, 'sbot.cf');
+  const ep2 = out.filter(r => r.ep === 2);
+  assert.strictEqual(ep2.length, 1);
+  assert.strictEqual(ep2[0].lang, 'Feliratos');
+});
+check('malformed table HTML yields nothing without throwing', () => {
+  assert.deepStrictEqual(parseDirectLinkTables(''), []);
+  assert.deepStrictEqual(parseDirectLinkTables(null), []);
+  assert.deepStrictEqual(parseDirectLinkTables('<tr id="episode-links-x"><td>nope</td></tr>'), []);
+  assert.deepStrictEqual(parseDirectLinkTables('<tr id="episode-links-1"><td><a>no href</a></td></tr>'), []);
+});
+check('mixed iframe and table links merge with HU-dub priority and caps', () => {
+  const iframe = [{ epId: '90598', linkId: '422652' }, { epId: '90598', linkId: '422652' }];
+  const table = parseDirectLinkTables(TABLE_FIXTURE);
+  const merged = selectEpisodeLinks(iframe, table, 1, 10);
+  // 2 iframe (1 unique) + 4 table = 5, dubbed table rows first
+  assert.deepStrictEqual(merged.map(m => m.kind), ['direct', 'direct', 'direct', 'direct', 'iframe']);
+  assert.strictEqual(merged.filter(m => m.kind === 'direct').length, 4);
+  // cap applies across both formats
+  assert.strictEqual(selectEpisodeLinks(iframe, table, 1, 2).length, 2);
+  // wrong-episode tables are never mixed in
+  assert.ok(!selectEpisodeLinks(iframe, table, 1, 10).some(m => m.kind === 'direct' && m.url.includes('example.com')));
+  assert.strictEqual(selectEpisodeLinks(iframe, table, 2, 10).filter(m => m.kind === 'direct').length, 1);
+});
+check('unknown-language links are kept, foreign ones sort last', () => {
+  const table = [
+    { ep: 1, url: 'https://a.example.com/x.mp4', host: 'a.example.com', quality: '', lang: 'English' },
+    { ep: 1, url: 'https://b.example.com/y.mp4', host: 'b.example.com', quality: '', lang: '' },
+    { ep: 1, url: 'https://c.example.com/z.mp4', host: 'c.example.com', quality: 'HD', lang: 'Magyar szinkron' }
+  ];
+  const out = selectEpisodeLinks([], table, 1, 10);
+  assert.deepStrictEqual(out.map(o => o.url), ['https://c.example.com/z.mp4', 'https://b.example.com/y.mp4', 'https://a.example.com/x.mp4']);
+  const capped = selectEpisodeLinks([], table, 1, 2);
+  assert.deepStrictEqual(capped.map(o => o.url), ['https://c.example.com/z.mp4', 'https://b.example.com/y.mp4']);
+  const dupes = selectEpisodeLinks([], [...table, table[0]], 1, 10);
+  assert.strictEqual(dupes.length, 3);
+});
+check('unsupported hosts short-circuit without any network', async () => {
+  const origFetch = global.fetch;
+  let calls = 0;
+  global.fetch = async () => { calls++; throw new Error('must not fetch'); };
+  try {
+    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://sbot.cf/?k=MjIyMDkwMw', 'Ep', null), []);
+    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep', null), []);
+    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://streambot.click/?k=x', 'Ep', null), []);
+    assert.strictEqual(calls, 0, 'unsupported hosts must not trigger fetches');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+check('Hungarian-dub labels come only from site metadata', () => {
+  const base = { url: 'https://cdn.example.com/x.mp4' };
+  const tagged = normalizeSorozatCcStream(base, 'Ep 1', 'Magyar szinkron');
+  assert.ok(tagged.title.includes('Magyar szinkron'), 'site-provided HU label is preserved');
+  const plain = normalizeSorozatCcStream(base, 'Ep 1', '');
+  assert.ok(!/magyar|szinkron/i.test(plain.title), 'no HU claim invented from a bare embed');
+  const already = normalizeSorozatCcStream({ ...base, title: 'T • 🔊 Magyar • X' }, 'Ep 1', 'Magyar szinkron');
+  assert.strictEqual((already.title.match(/magyar/gi) || []).length, 1, 'no duplicated HU tags');
 });
 check('title queries dedupe and preserve order', () => {
   assert.deepStrictEqual(buildTitleQueries('Rick és Morty', 'Rick and Morty'), ['Rick és Morty', 'Rick and Morty']);
