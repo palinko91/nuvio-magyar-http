@@ -12,6 +12,7 @@ const {
   getMediaKlikkSeriesEpisodes
 } = require('./scrapers/mediaklikk');
 const { searchNetMozi, getNetMoziMovieMeta, getNetMoziSeriesEpisodes } = require('./scrapers/netmozi');
+const { searchSorozatCcCatalog, getSorozatCcSeriesEpisodes } = require('./scrapers/sorozatcc');
 const { fetchCatalogItems, rotateWeekly } = require('./catalogs');
 const { getOnlineStreamChannels, getOnlineStreamMeta } = require('./scrapers/onlinestream');
 const { getChannelEpg, formatEpgMetaText } = require('./epg');
@@ -313,13 +314,14 @@ async function executeMultiSourceSearch(type, query) {
     } catch (e) {}
   }
 
-  // Parallel multi-source search: TMDB (HU metadata), Cinemeta (IMDb catalog), JobbMintATV, NetMozi
+  // Parallel multi-source search: TMDB (HU metadata), Cinemeta (IMDb catalog), JobbMintATV, NetMozi, Sorozat.cc
   try {
-    const [tmdbList, cinemetaList, jobbList, netmoziList] = await Promise.all([
+    const [tmdbList, cinemetaList, jobbList, netmoziList, sorozatccList] = await Promise.all([
       searchTmdb(cleanQuery, type).catch(() => []),
       searchCinemeta(cleanQuery, type).catch(() => []),
       searchJobbMintAtv(cleanQuery, type).catch(() => []),
-      searchNetMozi(cleanQuery, type).catch(() => [])
+      searchNetMozi(cleanQuery, type).catch(() => []),
+      searchSorozatCcCatalog(cleanQuery, type).catch(() => [])
     ]);
 
     for (const item of [...tmdbList, ...cinemetaList, ...jobbList]) {
@@ -333,7 +335,7 @@ async function executeMultiSourceSearch(type, query) {
       }
     }
 
-    for (const item of netmoziList) {
+    for (const item of [...netmoziList, ...sorozatccList]) {
       if (!seenIds.has(item.id)) {
         const normItemName = normalize(item.name);
         const alreadyExists = results.some(r => {
@@ -344,8 +346,8 @@ async function executeMultiSourceSearch(type, query) {
           seenIds.add(item.id);
           results.push({
             ...item,
-            background: item.poster,
-            releaseInfo: item.year
+            background: item.background || item.poster,
+            releaseInfo: item.releaseInfo || item.year
           });
         }
       }
@@ -912,6 +914,47 @@ async function fetchMetaUncached(type, id, baseHost) {
         }
       };
     }
+  }
+
+  // Handle Sorozat.cc items
+  if (id.startsWith('sorozatcc:series:')) {
+    const epData = await getSorozatCcSeriesEpisodes(id);
+    if (epData) {
+      return {
+        meta: {
+          id: epData.id,
+          type: 'series',
+          name: epData.name,
+          poster: epData.poster,
+          background: epData.background,
+          description: epData.description,
+          releaseInfo: epData.year,
+          genres: epData.genres,
+          videos: Object.values(epData.seasons || {}).flat().map(e => {
+            const sNum = Math.max(1, Number(e.season) || 1);
+            const epNum = Math.max(1, Number(e.episode) || 1);
+            return {
+              id: e.id,
+              title: String(e.name || e.title || `${epNum}. rész`),
+              season: sNum,
+              episode: epNum,
+              released: new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
+              overview: String(e.overview || ''),
+              thumbnail: String(e.thumbnail || epData.poster || '')
+            };
+          })
+        }
+      };
+    }
+    const bareParts = String(id).split(':');
+    return {
+      meta: {
+        id,
+        type: 'series',
+        name: 'Sorozat.cc Sorozat',
+        description: `Sorozat.cc sorozat (${bareParts[2] || ''})`
+      }
+    };
   }
 
   // If TMDB id format: tmdb:12345

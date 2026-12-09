@@ -17,6 +17,7 @@ const { getChannelEpg, formatEpgStreamBanner } = require('./epg');
 const { scrapeNetMozi } = require('./scrapers/netmozi');
 const { scrapeVideakid } = require('./scrapers/videakid');
 const { scrapeSorozatokNet } = require('./scrapers/sorozatok_net');
+const { scrapeSorozatCc } = require('./scrapers/sorozatcc');
 
 const FAST_SCRAPER_IDS = new Set([
   'videa',
@@ -31,6 +32,7 @@ const FAST_SCRAPER_IDS = new Set([
   'mesefilm',
   'videakid',
   'sorozatoknet',
+  'sorozatcc',
   'onlinestream'
 ]);
 
@@ -48,6 +50,7 @@ const ALL_SCRAPERS = [
   { id: 'mesefilm', name: 'MeseFilm', fn: scrapeMeseFilm, fast: true },
   { id: 'videakid', name: 'Videakid', fn: scrapeVideakid, fast: true },
   { id: 'sorozatoknet', name: 'Sorozatok.net', fn: scrapeSorozatokNet, fast: true },
+  { id: 'sorozatcc', name: 'Sorozat.cc', fn: scrapeSorozatCc, fast: true },
   { id: 'onlinestream', name: 'OnlineStream IPTV', fn: async () => [], fast: true },
 
   { id: 'onlinestream_local', name: 'OnlineStream Helyi TV-k', fn: async () => [], fast: true }

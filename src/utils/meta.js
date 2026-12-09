@@ -317,6 +317,42 @@ async function getMediaMeta(type, rawId) {
   let episode = null;
   let initialHuTitle = '';
 
+  // 0a. Handle Sorozat.cc IDs. Canonical format carries the slug at a fixed
+  // position: sorozatcc:series:SID:slug[:S[:E[:title]]].
+  // Legacy formats (numeric 4th part = season) are parsed leniently.
+  // Note: a bare series id (no season/episode parts) defaults to S01E01.
+  // Nuvio always requests fully qualified episode ids from catalog meta, so
+  // this default only applies to hand-crafted ids and never alters catalog
+  // or stream behavior for real lookups.
+  if (id.startsWith('sorozatcc:')) {
+    let parsed = null;
+    let cachedTitle = '';
+    try {
+      const { parseSorozatCcId, getSorozatCcTitle } = require('../scrapers/sorozatcc');
+      parsed = parseSorozatCcId(id);
+      cachedTitle = getSorozatCcTitle(parsed ? parsed.seriesId : String(id).split(':')[2] || '');
+    } catch (e) {}
+    const itemType = type || 'series';
+    const sorozatccTitle = (parsed && parsed.title) || cachedTitle || 'Sorozat.cc Média';
+    const sorozatccSeason = parsed && parsed.season != null ? parsed.season : 1;
+    const sorozatccEpisode = parsed && parsed.episode != null ? parsed.episode : 1;
+    const result = {
+      imdbId: id,
+      type: itemType,
+      englishTitle: sorozatccTitle,
+      hungarianTitle: sorozatccTitle,
+      year: '',
+      season: sorozatccSeason,
+      episode: sorozatccEpisode,
+      episodeTitle: ''
+    };
+    if (result.season && result.episode) {
+      result.episodeTitle = `${result.episode}. Rész`;
+    }
+    metaCache.set(cacheKey, result);
+    return result;
+  }
+
   // 0. Handle NetMozi ID format: netmozi:series:mid:season:episode[:title] or netmozi:movie:mid[:title]
   if (id.startsWith('netmozi:')) {
     const parts = id.split(':');

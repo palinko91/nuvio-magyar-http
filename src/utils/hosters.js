@@ -8,6 +8,166 @@ const { extractVideaStreams, extractIndavideoStreams } = require('./videa_indavi
  * into direct `.m3u8` / `.mp4` streams with required Referer/Origin headers.
  */
 
+/**
+ * DTube (play.d.tube) direct HLS resolver.
+ * The player page carries only an opaque `?v=` id: a base58-encoded UUID.
+ * Playback is `{gateway}/videos/{uuid}/master.m3u8` with primary
+ * `https://nas2.d.tube` and fallback `https://nas1.d.tube` (reverse-engineered
+ * from the public player bundle; no auth, cookies or login required).
+ * Variants are parsed from the master playlist instead of assumed.
+ * Audio language is not declared by DTube metadata, so no dub claim is made;
+ * Hungarian subtitles are advertised separately when the captions endpoint
+ * reports them (checked opportunistically, never fatal).
+ */
+const DTUBE_B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const DTUBE_GATEWAYS = ['https://nas2.d.tube', 'https://nas1.d.tube'];
+
+function decodeDtubeId(shortId) {
+  try {
+    const s = String(shortId || '').trim();
+    if (!s || /[^1-9A-HJ-NP-Za-km-z]/.test(s)) return null;
+    let n = 0n;
+    for (const ch of s) n = n * 58n + BigInt(DTUBE_B58.indexOf(ch));
+    // A valid id decodes to exactly 128 bits (32 hex chars); anything
+    // larger never addresses a real video, so reject it explicitly.
+    if (n >= (1n << 128n)) return null;
+    const hex = n.toString(16).padStart(32, '0');
+    if (hex.length !== 32) return null;
+    const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) return null;
+    return uuid;
+  } catch {
+    return null;
+  }
+}
+
+function parseDtubeMasterPlaylist(text, baseUrl) {
+  const out = [];
+  try {
+    const lines = String(text || '').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^#EXT-X-STREAM-INF:(.*)$/i);
+      if (!m) continue;
+      const attrs = m[1];
+      const uri = (lines[i + 1] || '').trim();
+      if (!uri || uri.startsWith('#')) continue;
+      let height = 0;
+      const resMatch = attrs.match(/RESOLUTION=\d+x(\d+)/i);
+      if (resMatch) height = parseInt(resMatch[1], 10) || 0;
+      if (!height) {
+        const qMatch = uri.match(/(\d{3,4})p/i);
+        if (qMatch) height = parseInt(qMatch[1], 10) || 0;
+      }
+      let absUrl = uri;
+      try {
+        absUrl = new URL(uri, baseUrl).href;
+      } catch {}
+      out.push({ url: absUrl, height });
+    }
+  } catch {}
+  return out;
+}
+
+async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', clientIp = null) {
+  const streams = [];
+  try {
+    let urlObj;
+    try {
+      urlObj = new URL(String(embedUrl || '').trim());
+    } catch {
+      return streams;
+    }
+    if (urlObj.hostname.toLowerCase() !== 'play.d.tube') return streams;
+    const shortId = urlObj.searchParams.get('v');
+    const uuid = decodeDtubeId(shortId);
+    if (!uuid) return streams;
+
+    const headers = { Referer: 'https://play.d.tube/', Origin: 'https://play.d.tube', 'User-Agent': UA };
+
+    // Hungarian subtitle probe runs concurrently with gateway resolution:
+    // subtitle latency never delays the master playlist, and a subtitle
+    // failure (or timeout) can never prevent valid streams. The promise is
+    // created with its own catch, so early returns below cannot leave an
+    // unhandled rejection behind.
+    const capPromise = (async () => {
+      try {
+        const capRes = await fetch(`https://api.d.tube/videos/${uuid}/captions`, {
+          headers: { 'User-Agent': UA, Referer: 'https://play.d.tube/' },
+          signal: AbortSignal.timeout(4000)
+        });
+        if (!capRes.ok) return false;
+        const capJson = await capRes.json();
+        const caps = Array.isArray(capJson?.captions) ? capJson.captions : [];
+        return caps.some(c => String(c?.lang || '').toLowerCase().startsWith('hu'));
+      } catch {
+        return false;
+      }
+    })();
+
+    let masterText = '';
+    let masterBase = '';
+    for (const gw of DTUBE_GATEWAYS) {
+      try {
+        const masterUrl = `${gw}/videos/${uuid}/master.m3u8`;
+        const res = await fetch(masterUrl, { headers, signal: AbortSignal.timeout(6000) });
+        if (res.ok) {
+          const txt = await res.text();
+          if (txt && txt.includes('#EXTM3U')) {
+            masterText = txt;
+            masterBase = masterUrl;
+            break;
+          }
+        }
+      } catch {}
+    }
+    if (!masterText) return streams;
+
+    let variants = parseDtubeMasterPlaylist(masterText, masterBase);
+    if (variants.length === 0) {
+      // Single-bitrate master with no declared variants: the master
+      // playlist itself is playable, but its resolution is unknown —
+      // label it honestly instead of assuming 720p.
+      variants = [{ url: masterBase, height: 0 }];
+    }
+    variants.sort((a, b) => (b.height || 0) - (a.height || 0));
+
+    // Prefer 720p; keep lower alternatives (e.g. 360p) as fallback streams.
+    const preferred = variants.find(v => v.height === 720)
+      || variants.find(v => v.height > 0 && v.height < 720)
+      || variants[0];
+    const ordered = [preferred, ...variants.filter(v => v !== preferred && v.height > 0 && v.height <= 720)].slice(0, 2);
+
+    // Subtitle probe already ran alongside gateway resolution; awaiting it
+    // here adds no serial latency beyond the master fetch itself.
+    const hasHuSubs = await capPromise;
+
+    const seen = new Set();
+    for (const v of ordered) {
+      if (!v || !v.url || seen.has(v.url)) continue;
+      seen.add(v.url);
+      const h = v.height || 0;
+      const resLabel = h > 0 ? `${h}p HLS` : 'HLS';
+      const qStr = h > 0 ? `${h}p` : 'HLS';
+      streams.push({
+        name: `🇭🇺 ${sourceLabel}\n${resLabel}`,
+        title: `🎬 ${customTitle || sourceLabel}\n📺 ${resLabel} • 🌐 DTube${hasHuSubs ? ' • 💬 Magyar felirat' : ''}`,
+        url: v.url,
+        playerUrl: String(embedUrl).trim(),
+        quality: qStr,
+        height: h,
+        isHls: true,
+        hoster: 'DTube',
+        headers,
+        behaviorHints: {
+          notWebReady: false,
+          proxyHeaders: { request: headers }
+        }
+      });
+    }
+  } catch {}
+  return streams;
+}
+
 async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '', clientIp = null) {
   const streams = [];
   try {
@@ -313,6 +473,11 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   if (lower.includes('indavideo.hu')) {
     return extractIndavideoStreams(url, sourceLabel, customTitle);
   }
+  if (lower.includes('play.d.tube')) {
+    const dtubeStreams = await extractDtube(url, sourceLabel, customTitle, clientIp);
+    if (dtubeStreams && dtubeStreams.length > 0) return dtubeStreams;
+    return [];
+  }
   if (lower.includes('rpmstream') || lower.includes('rpmvid') || lower.includes('rpmhub') || lower.includes('rpmshare')) {
     const rpm = await resolveRpmStream(url);
     if (rpm) {
@@ -434,5 +599,8 @@ module.exports = {
   extractVoe,
   extractPackerHoster,
   extractOkRu,
+  extractDtube,
+  decodeDtubeId,
+  parseDtubeMasterPlaylist,
   resolveAnyEmbed
 };
