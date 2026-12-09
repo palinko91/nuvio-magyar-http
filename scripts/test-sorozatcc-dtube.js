@@ -6,6 +6,8 @@ const assert = require('node:assert');
 
 const {
   extractDtube,
+  extractBigwarp,
+  extractVidmoly,
   decodeDtubeId,
   parseDtubeMasterPlaylist,
   resolveAnyEmbed
@@ -20,6 +22,7 @@ const {
   parseDirectLinkTables,
   selectEpisodeLinks,
   normalizeSorozatCcStream,
+  resolveSorozatCcEmbed,
   normalizeTitle,
   extractLivewireState,
   parseCookieHeader,
@@ -31,8 +34,7 @@ const {
   extractImdbId,
   parseEpisodeRows,
   pickEpisode,
-  parseLinkButtons,
-  resolveSorozatCcEmbed
+  parseLinkButtons
 } = require('../src/scrapers/sorozatcc');
 
 let passed = 0;
@@ -233,7 +235,7 @@ check('IMDb cross-check extraction', () => {
   assert.strictEqual(extractImdbId('<a href="https://www.imdb.com/title/tt2861424/">x</a>'), 'tt2861424');
   assert.strictEqual(extractImdbId('<html>no link</html>'), null);
 });
-check('missing episode and source inputs fail closed', async () => {
+checkAsync('missing episode and source inputs fail closed', async () => {
   assert.deepStrictEqual(await resolveSorozatCcEmbed('', 'Ep', null), []);
   assert.deepStrictEqual(await resolveSorozatCcEmbed(null, 'Ep', null), []);
   assert.strictEqual(extractEmbedUrl(''), '');
@@ -413,13 +415,14 @@ check('unknown-language links are kept, foreign ones sort last', () => {
   const dupes = selectEpisodeLinks([], [...table, table[0]], 1, 10);
   assert.strictEqual(dupes.length, 3);
 });
-check('unsupported hosts short-circuit without any network', async () => {
+checkAsync('human-gated interstitial hosts short-circuit without any network', async () => {
   const origFetch = global.fetch;
   let calls = 0;
   global.fetch = async () => { calls++; throw new Error('must not fetch'); };
   try {
+    // sbot/streambot serve ad interstitials with no server-side playable
+    // URL; bigwarp is NOT listed here — it has a real resolver (tested below).
     assert.deepStrictEqual(await resolveSorozatCcEmbed('https://sbot.cf/?k=MjIyMDkwMw', 'Ep', null), []);
-    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep', null), []);
     assert.deepStrictEqual(await resolveSorozatCcEmbed('https://streambot.click/?k=x', 'Ep', null), []);
     assert.strictEqual(calls, 0, 'unsupported hosts must not trigger fetches');
   } finally {
@@ -434,6 +437,127 @@ check('Hungarian-dub labels come only from site metadata', () => {
   assert.ok(!/magyar|szinkron/i.test(plain.title), 'no HU claim invented from a bare embed');
   const already = normalizeSorozatCcStream({ ...base, title: 'T • 🔊 Magyar • X' }, 'Ep 1', 'Magyar szinkron');
   assert.strictEqual((already.title.match(/magyar/gi) || []).length, 1, 'no duplicated HU tags');
+});
+
+console.log('Bigwarp resolver');
+const BIGWARP_FIXTURE = '<html><head><title>Watch Test S1E1 720p</title></head><body>'
+  + '<script>jwplayer("vplayer").setup({sources: [{file:"https://bigwarp.pro/player/321b.mp4",label:"HD"}]});</script>'
+  + '</body></html>';
+checkAsync('bigwarp extracts the plain JWPlayer MP4 without scripts or login', async () => {
+  const origFetch = global.fetch;
+  global.fetch = async (url) => {
+    assert.ok(String(url).includes('bigwarp.pro/uu2vewdq9o7s'), 'must fetch the embed page only');
+    return { ok: true, text: async () => BIGWARP_FIXTURE };
+  };
+  try {
+    const out = await extractBigwarp('https://bigwarp.pro/uu2vewdq9o7s', 'Sorozat.cc', 'Ep 1');
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].hoster, 'Bigwarp');
+    assert.ok(out[0].url.endsWith('.mp4'), 'resolves a direct mp4');
+    assert.strictEqual(out[0].isHls, false);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('bigwarp fails closed on errors and non-bigwarp urls', async () => {
+  const origFetch = global.fetch;
+  global.fetch = async () => ({ ok: false, status: 404, text: async () => '' });
+  try {
+    assert.deepStrictEqual(await extractBigwarp('https://bigwarp.pro/dead', 'S', 'T'), []);
+    assert.deepStrictEqual(await extractBigwarp('https://example.com/x.mp4', 'S', 'T'), []);
+    assert.deepStrictEqual(await extractBigwarp('not a url', 'S', 'T'), []);
+  } finally {
+    global.fetch = origFetch;
+  }
+  global.fetch = async () => ({ ok: true, text: async () => '<html><body>no player here</body></html>' });
+  try {
+    assert.deepStrictEqual(await extractBigwarp('https://bigwarp.pro/uu2vewdq9o7s', 'S', 'T'), []);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('bigwarp embeds route through the shared dispatcher', async () => {
+  const origFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, text: async () => BIGWARP_FIXTURE });
+  try {
+    const viaAny = await resolveAnyEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Sorozat.cc', 'Ep 1');
+    assert.strictEqual(viaAny.length, 1);
+    assert.strictEqual(viaAny[0].hoster, 'Bigwarp');
+    const viaSorozat = await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep 1', null);
+    assert.strictEqual(viaSorozat.length, 1);
+    assert.strictEqual(viaSorozat[0].hoster, 'Bigwarp');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+console.log('Vidmoly resolver');
+const VIDMOLY_DEAD_SHELL = '<html><head></head><body><h2>Sorry</h2><span>This video not found!</span></body></html>';
+const VIDMOLY_LIVE_FIXTURE = '<html><body>'
+  + '<script>jwplayer("v").setup({sources:[{file:"https://cdn.example.com/hls/abc123/master.m3u8"}]});</script>'
+  + '</body></html>';
+checkAsync('vidmoly /w/ watch urls normalize to the canonical embed host', async () => {
+  const origFetch = global.fetch;
+  let fetched = '';
+  global.fetch = async (url) => {
+    fetched = String(url);
+    return { ok: true, text: async () => VIDMOLY_LIVE_FIXTURE };
+  };
+  try {
+    const out = await extractVidmoly('https://vidmoly.net/w/iuexx1v2utpb', 'Sorozat.cc', 'Ep 1');
+    assert.strictEqual(fetched, 'https://vidmoly.biz/embed-iuexx1v2utpb.html');
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].hoster, 'Vidmoly');
+    assert.strictEqual(out[0].isHls, true);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('vidmoly not-found shells fail closed without inventing streams', async () => {
+  const origFetch = global.fetch;
+  global.fetch = async () => ({ ok: false, status: 404, text: async () => VIDMOLY_DEAD_SHELL });
+  try {
+    assert.deepStrictEqual(await extractVidmoly('https://vidmoly.biz/embed-dead123.html', 'S', 'T'), []);
+  } finally {
+    global.fetch = origFetch;
+  }
+  global.fetch = async () => ({ ok: true, text: async () => VIDMOLY_DEAD_SHELL });
+  try {
+    // A 200 shell with no media markers must still yield nothing.
+    assert.deepStrictEqual(await extractVidmoly('https://vidmoly.biz/embed-dead123.html', 'S', 'T'), []);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+console.log('StreamRuby resolver');
+checkAsync('streamruby urls route to the ruby extractor and yield HLS', async () => {
+  const http = require('node:http');
+  const server = http.createServer((req, res) => {
+    const media = `http://127.0.0.1:${server.address().port}/hls/test/master.m3u8`;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<html><head><title>Watch Test 720p</title></head><body>`
+      + `<script>jwplayer("vplayer").setup({sources: [{file:"${media}"}]});</script></body></html>`);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  try {
+    // Localhost URL carrying the streamruby host marker exercises the real
+    // dispatcher routing plus the plain-GET m3u8 extraction; no external
+    // network is touched (the fixture page is served locally).
+    const { resolveExtraNetMoziHoster } = require('../src/utils/netmozi_hosters');
+    const target = `http://127.0.0.1:${port}/streamruby./embed-abc123`;
+    const out = await resolveExtraNetMoziHoster(target, 'Sorozat.cc', 'Ep 1');
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].hoster, 'StreamRuby');
+    assert.strictEqual(out[0].isHls, true);
+    assert.ok(out[0].url.includes('/master.m3u8'), 'resolves the fixture playlist');
+    const viaAny = await resolveAnyEmbed(target, 'Sorozat.cc', 'Ep 1');
+    assert.strictEqual(viaAny.length, 1);
+    assert.strictEqual(viaAny[0].hoster, 'StreamRuby');
+  } finally {
+    server.close();
+  }
 });
 check('title queries dedupe and preserve order', () => {
   assert.deepStrictEqual(buildTitleQueries('Rick és Morty', 'Rick and Morty'), ['Rick és Morty', 'Rick and Morty']);

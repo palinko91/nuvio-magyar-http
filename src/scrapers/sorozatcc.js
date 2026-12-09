@@ -701,11 +701,11 @@ function extractEmbedUrl(snapshotStr) {
 
 /**
  * Hosts that must never be fetched or resolved: sbot/streambot are
- * human-gated interstitial pages (no server-side playable URL), and bigwarp
- * has no supported extractor. resolveAnyEmbed would already fail closed on
- * these, but an explicit skip avoids wasted requests and states the policy.
+ * human-gated interstitial pages (no server-side playable URL exists for
+ * them). resolveAnyEmbed would already fail closed on them, but an explicit
+ * skip avoids wasted requests and states the policy.
  */
-const UNSUPPORTED_DIRECT_HOSTS = ['bigwarp', 'sbot.cf', 'streambot.click', 'streambot.'];
+const UNSUPPORTED_DIRECT_HOSTS = ['sbot.cf', 'streambot.click', 'streambot.'];
 
 /**
  * Resolves one Sorozat.cc embed URL through the shared resolvers
