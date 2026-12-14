@@ -42,21 +42,41 @@ const MAX_SEARCH_CACHE = 50;
 // are retried once against a freshly fetched page (never cached blindly).
 const seasonPageCache = new Map();
 const PAGE_CACHE_TTL_MS = 10 * 60 * 1000;
-const MAX_PAGE_CACHE = 15;
+const MAX_PAGE_CACHE = 64;
 
 const sorozatccTitleCache = new Map();
 const sorozatccSlugCache = new Map();
+// Title/slug values are stored as { v, ts } with a TTL so a slug the site
+// has since changed (or a mis-parsed first sighting) expires instead of
+// poisoning the series until process restart. Plain-string values (set by
+// older code/tests) are tolerated as non-expiring.
+const SLUG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const TITLE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function timedCacheGet(map, key, ttlMs) {
+  const entry = map.get(String(key));
+  if (entry == null) return '';
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry.v === 'string') {
+    if (Date.now() - (entry.ts || 0) < ttlMs) return entry.v;
+    map.delete(String(key));
+  }
+  return '';
+}
+function timedCacheSet(map, key, value) {
+  setBoundedCache(map, String(key), { v: value, ts: Date.now() }, 5000);
+}
 
 function getSorozatCcTitle(seriesId) {
-  return sorozatccTitleCache.get(String(seriesId)) || '';
+  return timedCacheGet(sorozatccTitleCache, seriesId, TITLE_CACHE_TTL_MS);
 }
 
 function getSorozatCcSlug(seriesId) {
-  return sorozatccSlugCache.get(String(seriesId)) || '';
+  return timedCacheGet(sorozatccSlugCache, seriesId, SLUG_CACHE_TTL_MS);
 }
 
 function setBoundedSlugCache(map, key, value) {
-  setBoundedCache(map, String(key), value, 5000);
+  timedCacheSet(map, key, value);
 }
 
 /**
@@ -505,17 +525,42 @@ async function resolveSeriesSlug(seriesId, cachedTitle = '') {
  * trusted across calls: every Livewire interaction re-extracts state from
  * HTML and retries once with a fresh fetch on failure.
  */
-async function fetchSeasonPage(seriesId, slug, season, { force = false } = {}) {
+async function fetchSeasonPageRaw(seriesId, slug, season, { force = false } = {}) {
   const key = `${seriesId}:${season}`;
   if (!force) {
     const cached = seasonPageCache.get(key);
-    if (cached && Date.now() - cached.ts < PAGE_CACHE_TTL_MS) return cached.html;
+    if (cached && Date.now() - cached.ts < PAGE_CACHE_TTL_MS) return { status: 200, html: cached.html };
   }
   const url = `${BASE}/sorozat/${seriesId}/${slug}/evad/${season}`;
-  const res = await cfRequest(url, { timeoutMs: PAGE_TIMEOUT_MS });
-  const html = res && res.status === 200 && res.text ? res.text : null;
+  const res = await cfRequest(url, { timeoutMs: PAGE_TIMEOUT_MS }).catch(() => null);
+  const status = res && Number.isFinite(res.status) ? res.status : null;
+  const html = status === 200 && res && res.text ? res.text : null;
   if (html) setBoundedCache(seasonPageCache, key, { ts: Date.now(), html }, MAX_PAGE_CACHE);
-  return html;
+  return { status, html };
+}
+
+async function fetchSeasonPage(seriesId, slug, season, opts = {}) {
+  const r = await fetchSeasonPageRaw(seriesId, slug, season, opts);
+  return r.html;
+}
+
+/**
+ * Season numbers linked from a page's HTML (`/sorozat/{id}/{slug}/evad/<n>`).
+ * Scoped to this series id when such links exist (recommendation widgets
+ * link other series); falls back to all matches. Pure; never throws.
+ */
+function extractSeasonLinks(html, seriesId) {
+  const scoped = new Set();
+  const all = new Set();
+  try {
+    for (const m of String(html || '').matchAll(/\/sorozat\/(\d+)\/[^\"]*?\/evad\/(\d+)/gi)) {
+      const n = parseInt(m[2], 10);
+      if (!Number.isFinite(n)) continue;
+      all.add(n);
+      if (!seriesId || m[1] === String(seriesId)) scoped.add(n);
+    }
+  } catch {}
+  return scoped.size ? scoped : all;
 }
 
 /**
@@ -553,6 +598,44 @@ function parseEpisodeRows(html) {
     }
   } catch {}
   return out;
+}
+
+/**
+ * Secondary episode-identity parser for pages where the primary
+ * `getLinks(...)` call sites are absent (e.g. link-less placeholder rows
+ * still carry `<tr id="episode-{id}">` with an "N. rész" number cell).
+ * Extracts only real episode ids/numbers present in the markup — never
+ * invents source links. Returns [{ ep, epId, seriesId }]. Pure.
+ */
+function parseEpisodeRowsFallback(html, seriesId) {
+  const out = [];
+  try {
+    const h = String(html || '');
+    const rowRe = /<tr[^>]*\bid=["']episode-(\d+)["']/gi;
+    const starts = [];
+    let m;
+    while ((m = rowRe.exec(h)) !== null) starts.push({ epId: m[1], index: m.index, end: rowRe.lastIndex });
+    const seen = new Set();
+    for (let i = 0; i < starts.length; i++) {
+      const { epId, end } = starts[i];
+      if (seen.has(epId)) continue;
+      const chunkEnd = i + 1 < starts.length ? starts[i + 1].index : Math.min(h.length, end + 6000);
+      const chunk = h.slice(end, Math.min(chunkEnd, end + 6000));
+      const nm = chunk.match(/(\d+)\s*\.\s*(?:rész|epizód)/i);
+      if (!nm) continue;
+      seen.add(epId);
+      out.push({ ep: parseInt(nm[1], 10), epId, seriesId: String(seriesId || '') });
+    }
+  } catch {}
+  return out;
+}
+
+function hasEpisodeMarkers(html) {
+  try {
+    return /<tr[^>]*\bid=["']episode-\d+["']/i.test(String(html || ''));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -837,12 +920,12 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       directSeriesId = parsed.seriesId;
       directSlug = parsed.slug || '';
       directTitle = parsed.title || '';
-      if (!targetSeason && parsed.season) targetSeason = parsed.season;
-      if (!targetEpisode && parsed.episode) targetEpisode = parsed.episode;
+      if (targetSeason == null && parsed.season != null) targetSeason = parsed.season;
+      if (targetEpisode == null && parsed.episode != null) targetEpisode = parsed.episode;
     }
   }
 
-  if (!targetSeason || !targetEpisode) return [];
+  if (targetSeason == null || targetEpisode == null) return [];
   if (!cleanTitle && !directSeriesId) return [];
 
   const titles = [...new Set([cleanTitle, englishTitle, directTitle].filter(Boolean))];
@@ -891,8 +974,8 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
 
     const titleMatch = seasonHtml.match(/<h1[^>]*>\s*([^<]+?)\s*(?:<span|<\/h1>)/i);
     const pageTitle = titleMatch ? titleMatch[1].replace(/—.*$/, '').trim() : '';
-    if (pageTitle) sorozatccTitleCache.set(String(seriesId), pageTitle);
-    if (slug) sorozatccSlugCache.set(String(seriesId), slug);
+    if (pageTitle) timedCacheSet(sorozatccTitleCache, String(seriesId), pageTitle);
+    if (slug) timedCacheSet(sorozatccSlugCache, String(seriesId), slug);
 
     const rows = parseEpisodeRows(seasonHtml)
       .filter(r => !r.seriesId || String(r.seriesId) === String(seriesId));
@@ -974,8 +1057,8 @@ async function searchSorozatCcCatalog(query, type = null) {
     const clean = query.trim();
     const candidates = await searchSorozatCc(clean, 'series');
     return candidates.map(c => {
-      if (c.seriesId && c.title) sorozatccTitleCache.set(String(c.seriesId), c.title);
-      if (c.seriesId && c.slug) sorozatccSlugCache.set(String(c.seriesId), c.slug);
+      if (c.seriesId && c.title) timedCacheSet(sorozatccTitleCache, String(c.seriesId), c.title);
+      if (c.seriesId && c.slug) timedCacheSet(sorozatccSlugCache, String(c.seriesId), c.slug);
       return {
         id: `sorozatcc:series:${c.seriesId}:${c.slug}`,
         name: c.title,
@@ -991,11 +1074,64 @@ async function searchSorozatCcCatalog(query, type = null) {
   }
 }
 
+// IMDb id -> Sorozat.cc {seriesId, slug} mapping (6h, incl. negatives).
+// A mapping is trusted only when the candidate's own season-1 page links
+// that exact IMDb id — title similarity alone never merges.
+const imdbMappingCache = new Map();
+const IMDB_MAPPING_TTL_MS = 6 * 60 * 60 * 1000;
+async function findSorozatCcSeriesByImdb(imdbId, titleHints, opts = {}) {
+  const tt = String(imdbId || '').trim();
+  if (!/^tt\d+$/i.test(tt)) return null;
+  const cacheKey = `${tt}|${(titleHints || []).filter(Boolean).join('|')}`;
+  const hit = imdbMappingCache.get(cacheKey);
+  if (hit && Date.now() - hit.ts < IMDB_MAPPING_TTL_MS) return hit.value;
+  const searchFn = typeof opts.searchFn === 'function' ? opts.searchFn : searchSorozatCc;
+  const fetchPageFn = typeof opts.fetchPageFn === 'function' ? opts.fetchPageFn : fetchSeasonPage;
+  let result = null;
+  try {
+    const hints = [...new Set((titleHints || []).filter(Boolean))];
+    const seenCandidates = new Set();
+    let fetches = 0;
+    for (const hint of hints) {
+      if (result || fetches >= 4) break;
+      const candidates = await searchFn(hint, 'series');
+      const normHint = normalizeTitle(hint);
+      const titled = candidates.filter(c => c && normalizeTitle(c.title) === normHint);
+      const pool = titled.length ? titled : candidates.slice(0, 2);
+      for (const c of pool) {
+        if (result || fetches >= 4) break;
+        if (!c || !c.seriesId || seenCandidates.has(String(c.seriesId))) continue;
+        seenCandidates.add(String(c.seriesId));
+        const slug = c.slug || await resolveSeriesSlug(c.seriesId, hint);
+        if (!slug) continue;
+        fetches++;
+        const html = await fetchPageFn(c.seriesId, slug, 1);
+        if (html && extractImdbId(html) === tt) {
+          result = { seriesId: String(c.seriesId), slug };
+          break;
+        }
+      }
+    }
+  } catch {}
+  setBoundedCache(imdbMappingCache, cacheKey, { ts: Date.now(), value: result }, 500);
+  return result;
+}
+
 /**
  * Fetches episode structure for a Sorozat.cc series (sorozatcc:series:{id}).
  * Crawls season pages (bounded) for exact episode rows.
+ *
+ * Discovery is multi-source: season nav from the S1 page and from the
+ * series landing page, plus bounded sequential probing beyond the
+ * highest discovered season (stops at the first definitive 404). There
+ * is deliberately no fixed season ceiling. The result carries explicit
+ * completeness: `complete` is false when any expected season failed to
+ * fetch/parse or probing could not terminate definitively, and
+ * `failedSeasons` lists [{season, reason}] (fetch|not-found|parse|empty)
+ * so callers can cache partial results only briefly. `opts.fetchRaw` /
+ * `opts.fetchSeriesHtml` are injectable for offline tests.
  */
-async function getSorozatCcSeriesEpisodes(sorozatccId) {
+async function getSorozatCcSeriesEpisodes(sorozatccId, opts = {}) {
   if (!sorozatccId) return null;
   const parsed = parseSorozatCcId(sorozatccId);
   if (!parsed) return null;
@@ -1009,30 +1145,80 @@ async function getSorozatCcSeriesEpisodes(sorozatccId) {
     }
     if (!slug) return null;
 
-    const firstHtml = await fetchSeasonPage(seriesId, slug, 1);
-    if (!firstHtml) return null;
+    const crawlStart = Date.now();
+    const fetchRaw = typeof opts.fetchRaw === 'function'
+      ? opts.fetchRaw
+      : (sid, sl, s) => fetchSeasonPageRaw(sid, sl, s);
+    const fetchSeriesHtml = typeof opts.fetchSeriesHtml === 'function'
+      ? opts.fetchSeriesHtml
+      : async (sid, sl) => {
+          const r = await cfRequest(`${BASE}/sorozat/${sid}/${sl}`, { timeoutMs: PAGE_TIMEOUT_MS }).catch(() => null);
+          return r && r.status === 200 && r.text ? r.text : null;
+        };
+    const parseRows = (html) => {
+      let rows = parseEpisodeRows(html);
+      if (rows.length === 0) rows = parseEpisodeRowsFallback(html, seriesId);
+      return rows;
+    };
 
+    const s1raw = await fetchRaw(seriesId, slug, 1).catch(() => ({ status: null, html: null }));
+    const firstHtml = s1raw && s1raw.status === 200 ? s1raw.html : null;
+    let seriesHtml = null;
+    try { seriesHtml = await fetchSeriesHtml(seriesId, slug); } catch {}
+
+    const sources = [];
+    const expected = new Set();
+    if (firstHtml) { sources.push('nav-s1'); for (const n of extractSeasonLinks(firstHtml, seriesId)) expected.add(n); }
+    if (seriesHtml) { sources.push('nav-series'); for (const n of extractSeasonLinks(seriesHtml, seriesId)) expected.add(n); }
+    if (!firstHtml && !seriesHtml) return null;
+    if (firstHtml) expected.add(1);
+    let confirmedMax = expected.size ? Math.max(...[...expected].filter(n => n >= 1), 1) : 1;
+
+    // Bounded probing beyond the highest discovered season: a nav that
+    // lags the newest season must not hide it. Stops at the first
+    // definitive 404; fetch/parse trouble stops probing and is recorded
+    // as incomplete rather than treated as "season does not exist".
+    const PROBE_BUDGET = 5;
+    const failedSeasons = [];
+    let probeDefinitive404 = false;
+    let probeUsed = false;
+    for (let budget = PROBE_BUDGET; budget > 0; budget--) {
+      const probeSeason = confirmedMax + 1;
+      const pr = await fetchRaw(seriesId, slug, probeSeason).catch(() => ({ status: null, html: null }));
+      if (pr && pr.status === 404) { probeDefinitive404 = true; break; }
+      if (pr && pr.status === 200 && pr.html) {
+        const rows = parseRows(pr.html);
+        if (rows.length > 0) {
+          expected.add(probeSeason);
+          confirmedMax = probeSeason;
+          probeUsed = true;
+          continue;
+        }
+        failedSeasons.push({ season: probeSeason, reason: hasEpisodeMarkers(pr.html) ? 'parse' : 'empty' });
+        break;
+      }
+      failedSeasons.push({ season: probeSeason, reason: 'fetch' });
+      break;
+    }
+    if (probeUsed && !sources.includes('probe')) sources.push('probe');
+
+    const metaHtml = firstHtml || seriesHtml || '';
     let title = parsed.title || getSorozatCcTitle(seriesId) || '';
-    const titleMatch = firstHtml.match(/<h1[^>]*>\s*([^<]+?)\s*(?:<span|<\/h1>)/i);
+    const titleMatch = metaHtml.match(/<h1[^>]*>\s*([^<]+?)\s*(?:<span|<\/h1>)/i);
     if (titleMatch && titleMatch[1].replace(/—.*$/, '').trim()) {
       title = titleMatch[1].replace(/—.*$/, '').trim();
     }
     if (!title) title = 'Sorozat.cc Sorozat';
-    sorozatccTitleCache.set(String(seriesId), title);
-    sorozatccSlugCache.set(String(seriesId), slug);
+    timedCacheSet(sorozatccTitleCache, String(seriesId), title);
+    timedCacheSet(sorozatccSlugCache, String(seriesId), slug);
 
     let poster = '';
-    const ogMatch = firstHtml.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i);
+    const ogMatch = metaHtml.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i);
     if (ogMatch) poster = ogMatch[1];
 
-    let maxSeason = 1;
-    const seasonLinks = new Set();
-    for (const m of firstHtml.matchAll(/\/sorozat\/\d+\/[^"]*?\/evad\/(\d+)/gi)) {
-      seasonLinks.add(parseInt(m[1], 10));
-    }
-    if (seasonLinks.size > 0) maxSeason = Math.min(40, Math.max(...seasonLinks));
+    const minSeason = expected.has(0) ? 0 : 1;
     const seasonNums = [];
-    for (let s = 1; s <= maxSeason; s++) seasonNums.push(s);
+    for (let s = minSeason; s <= confirmedMax; s++) seasonNums.push(s);
 
     const seasonsMap = {};
     // Bounded parallel batches (3): preserves season order via keyed map,
@@ -1041,17 +1227,34 @@ async function getSorozatCcSeriesEpisodes(sorozatccId) {
       const batch = seasonNums.slice(i, i + 3);
       const batchRows = await Promise.all(batch.map(async (sNum) => {
         try {
-          const html = sNum === 1 && firstHtml ? firstHtml : await fetchSeasonPage(seriesId, slug, sNum);
-          if (!html) return null;
-          const rows = parseEpisodeRows(html);
-          if (rows.length === 0) return null;
+          let html = null;
+          let status = null;
+          if (sNum === 1 && firstHtml) {
+            html = firstHtml;
+            status = 200;
+          } else {
+            const raw = await fetchRaw(seriesId, slug, sNum).catch(() => ({ status: null, html: null }));
+            status = raw ? raw.status : null;
+            html = raw ? raw.html : null;
+          }
+          if (!html) {
+            return { sNum, failed: status === 404 ? 'not-found' : 'fetch' };
+          }
+          const rows = parseRows(html);
+          if (rows.length === 0) {
+            return { sNum, failed: hasEpisodeMarkers(html) ? 'parse' : 'empty' };
+          }
           return { sNum, rows };
         } catch {
-          return null;
+          return { sNum, failed: 'fetch' };
         }
       }));
       for (const entry of batchRows) {
         if (!entry) continue;
+        if (entry.failed) {
+          failedSeasons.push({ season: entry.sNum, reason: entry.failed });
+          continue;
+        }
         const encTitle = encodeURIComponent(title);
         seasonsMap[String(entry.sNum)] = [...entry.rows]
           .sort((a, b) => a.ep - b.ep)
@@ -1066,6 +1269,9 @@ async function getSorozatCcSeriesEpisodes(sorozatccId) {
       }
     }
 
+    const complete = failedSeasons.length === 0 && probeDefinitive404;
+    console.log(`[sorozatcc] crawl series=${seriesId} slug=${slug} sources=${sources.join('+') || 'none'} expected=${minSeason}..${confirmedMax} okSeasons=${Object.keys(seasonsMap).length} failed=${JSON.stringify(failedSeasons)} complete=${complete} ms=${Date.now() - crawlStart}`);
+
     if (Object.keys(seasonsMap).length === 0) return null;
 
     return {
@@ -1077,7 +1283,11 @@ async function getSorozatCcSeriesEpisodes(sorozatccId) {
       background: poster,
       description: `Sorozat.cc sorozat: ${title}`,
       genres: ['Sorozat'],
-      seasons: seasonsMap
+      seasons: seasonsMap,
+      complete,
+      expectedSeasons: [...expected].sort((a, b) => a - b),
+      failedSeasons,
+      discoverySources: sources
     };
   } catch {
     return null;
@@ -1109,7 +1319,11 @@ module.exports = {
   parseSeriesSearchResults,
   pickSeriesCandidate,
   extractImdbId,
+  fetchSeasonPageRaw,
+  extractSeasonLinks,
   parseEpisodeRows,
+  parseEpisodeRowsFallback,
+  findSorozatCcSeriesByImdb,
   pickEpisode,
   parseLinkButtons,
   parseDirectLinkTables,

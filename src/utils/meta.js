@@ -903,6 +903,21 @@ async function getSeriesEpisodes(imdbId) {
     }
   }
 
+  // Handle Sorozat.cc series (keyed by series id — never the shared
+  // split(':')[0] prefix, which would collide every sorozatcc series).
+  if (imdbId.startsWith('sorozatcc:')) {
+    try {
+      const { getSorozatCcSeriesEpisodes } = require('../scrapers/sorozatcc');
+      const seriesKey = `sorozatcc:${String(imdbId).split(':')[2] || imdbId}`;
+      if (seriesEpisodesCache.has(seriesKey)) return seriesEpisodesCache.get(seriesKey);
+      const res = await getSorozatCcSeriesEpisodes(imdbId);
+      if (res) seriesEpisodesCache.set(seriesKey, res);
+      return res || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   const cleanId = imdbId.split(':')[0];
   if (seriesEpisodesCache.has(cleanId)) {
     return seriesEpisodesCache.get(cleanId);
@@ -990,10 +1005,11 @@ async function getSeriesEpisodes(imdbId) {
   }
 
   // 1. If ID starts with tmdb:, directly resolve via TMDB
-  if (cleanId.startsWith('tmdb:')) {
-    const tmdbRes = await fetchTmdbSeriesEpisodes(cleanId);
+  // (full id required — cleanId here is only the prefix before ':')
+  if (imdbId.startsWith('tmdb:')) {
+    const tmdbRes = await fetchTmdbSeriesEpisodes(imdbId);
     if (tmdbRes) {
-      seriesEpisodesCache.set(cleanId, tmdbRes);
+      seriesEpisodesCache.set(imdbId, tmdbRes);
       return tmdbRes;
     }
   }
@@ -1009,12 +1025,8 @@ async function getSeriesEpisodes(imdbId) {
       if (res.ok) {
         const data = await res.json();
         if (data && data.meta && Array.isArray(data.meta.videos) && data.meta.videos.length > 0) {
-          const rawVideos = data.meta.videos;
-          const hasNonZeroSeasons = rawVideos.some(v => (v.season != null ? v.season : 1) > 0);
-          const validVideos = rawVideos.filter(v => {
-            const s = v.season != null ? v.season : 1;
-            return !hasNonZeroSeasons || s > 0;
-          });
+          // Preserve season 0 (specials) exactly as the source provides it.
+          const validVideos = data.meta.videos;
 
           if (validVideos.length > 0) {
             const huTitle = await resolveHungarianTitle(data.meta.name, cleanId);

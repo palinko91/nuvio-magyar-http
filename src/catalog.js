@@ -12,7 +12,7 @@ const {
   getMediaKlikkSeriesEpisodes
 } = require('./scrapers/mediaklikk');
 const { searchNetMozi, getNetMoziMovieMeta, getNetMoziSeriesEpisodes } = require('./scrapers/netmozi');
-const { searchSorozatCcCatalog, getSorozatCcSeriesEpisodes } = require('./scrapers/sorozatcc');
+const { searchSorozatCcCatalog, getSorozatCcSeriesEpisodes, findSorozatCcSeriesByImdb } = require('./scrapers/sorozatcc');
 const { fetchCatalogItems, rotateWeekly } = require('./catalogs');
 const { getOnlineStreamChannels, getOnlineStreamMeta } = require('./scrapers/onlinestream');
 const { getChannelEpg, formatEpgMetaText } = require('./epg');
@@ -717,7 +717,71 @@ function scoreItemRelevance(itemTitle, query, itemId = '') {
 
 const VOD_META_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const VOD_META_EMPTY_TTL_MS = 2 * 60 * 1000;
+const VOD_META_INCOMPLETE_TTL_MS = 10 * 60 * 1000;
 const LIVE_META_CACHE_TTL_MS = 3 * 60 * 1000;
+
+// Completeness-aware VOD meta TTL: a bare (videos-less) series meta or an
+// incomplete crawl must never freeze for 6h just because a meta object
+// exists — that is how a pre-S29/partial season list outlived the site.
+function vodMetaTtlMs(res) {
+  const m = res && res.meta;
+  if (!m) return VOD_META_EMPTY_TTL_MS;
+  if (m._complete === false) return VOD_META_INCOMPLETE_TTL_MS;
+  if (m.type === 'series' && (!Array.isArray(m.videos) || m.videos.length === 0)) return VOD_META_EMPTY_TTL_MS;
+  return VOD_META_CACHE_TTL_MS;
+}
+
+// Non-enumerable completeness flag: JSON serialization (HTTP/Stremio)
+// never sees it, in-process cache/HTTP-header logic can.
+function attachCompleteness(meta, complete) {
+  try {
+    Object.defineProperty(meta, '_complete', { value: complete !== false, enumerable: false, configurable: true });
+  } catch {}
+  return meta;
+}
+
+// Unions Sorozat.cc episodes into a Cinemeta series meta. Cinemeta wins
+// on (season,episode) ties (canonical tt ids preserved for stream
+// routing); Sorozat.cc-only episodes are appended with their sorozatcc
+// ids so later stream resolution keeps working. Nothing is invented:
+// Cinemeta-only episodes keep tt ids, sorozatcc-only ones carry real
+// sorozatcc ids. Pure w.r.t. inputs except the meta's own videos array.
+function mergeSorozatCcEpisodes(cinemetaMeta, epData) {
+  if (!cinemetaMeta || !epData || !epData.seasons) return cinemetaMeta;
+  const videos = Array.isArray(cinemetaMeta.videos) ? [...cinemetaMeta.videos] : [];
+  const have = new Set();
+  for (const v of videos) {
+    if (v && v.season != null && v.episode != null) have.add(`${Number(v.season)}:${Number(v.episode)}`);
+  }
+  let added = 0;
+  for (const eps of Object.values(epData.seasons)) {
+    for (const e of eps || []) {
+      const sNum = Number(e.season);
+      const epNum = Number(e.episode);
+      if (!Number.isFinite(sNum) || !Number.isFinite(epNum)) continue;
+      const k = `${sNum}:${epNum}`;
+      if (have.has(k)) continue;
+      have.add(k);
+      videos.push({
+        id: e.id,
+        title: String(e.name || e.title || `${epNum}. rész`),
+        season: sNum,
+        episode: epNum,
+        released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString(),
+        overview: String(e.overview || ''),
+        thumbnail: String(e.thumbnail || '')
+      });
+      added++;
+    }
+  }
+  if (!added) return cinemetaMeta;
+  videos.sort((a, b) => ((Number(a.season) || 0) - (Number(b.season) || 0)) || ((Number(a.episode) || 0) - (Number(b.episode) || 0)));
+  cinemetaMeta.videos = videos;
+  try {
+    Object.defineProperty(cinemetaMeta, '_sorozatccMerged', { value: true, enumerable: false, configurable: true });
+  } catch {}
+  return cinemetaMeta;
+}
 const VOD_META_CACHE = createBoundedCache({ maxEntries: 120, ttlMs: VOD_META_CACHE_TTL_MS });
 const LIVE_META_CACHE = createBoundedCache({ maxEntries: 180, ttlMs: LIVE_META_CACHE_TTL_MS });
 
@@ -743,7 +807,7 @@ async function getMeta(type, id, hostUrl = null) {
     vodKey,
     () => fetchMetaUncached(type, id, baseHost),
     {
-      ttlMs: (res) => (res?.meta ? VOD_META_CACHE_TTL_MS : VOD_META_EMPTY_TTL_MS),
+      ttlMs: (res) => vodMetaTtlMs(res),
       shouldCache: (res) => res === null || Boolean(res?.meta)
     }
   );
@@ -920,8 +984,21 @@ async function fetchMetaUncached(type, id, baseHost) {
   if (id.startsWith('sorozatcc:series:')) {
     const epData = await getSorozatCcSeriesEpisodes(id);
     if (epData) {
+      const videos = Object.values(epData.seasons || {}).flat().map(e => {
+        const sNum = e.season != null && Number.isFinite(Number(e.season)) ? Number(e.season) : 1;
+        const epNum = e.episode != null && Number.isFinite(Number(e.episode)) ? Number(e.episode) : 1;
+        return {
+          id: e.id,
+          title: String(e.name || e.title || `${epNum}. rész`),
+          season: sNum,
+          episode: epNum,
+          released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString(),
+          overview: String(e.overview || ''),
+          thumbnail: String(e.thumbnail || epData.poster || '')
+        };
+      });
       return {
-        meta: {
+        meta: attachCompleteness({
           id: epData.id,
           type: 'series',
           name: epData.name,
@@ -930,20 +1007,8 @@ async function fetchMetaUncached(type, id, baseHost) {
           description: epData.description,
           releaseInfo: epData.year,
           genres: epData.genres,
-          videos: Object.values(epData.seasons || {}).flat().map(e => {
-            const sNum = Math.max(1, Number(e.season) || 1);
-            const epNum = Math.max(1, Number(e.episode) || 1);
-            return {
-              id: e.id,
-              title: String(e.name || e.title || `${epNum}. rész`),
-              season: sNum,
-              episode: epNum,
-              released: new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
-              overview: String(e.overview || ''),
-              thumbnail: String(e.thumbnail || epData.poster || '')
-            };
-          })
-        }
+          videos
+        }, epData.complete !== false)
       };
     }
     const bareParts = String(id).split(':');
@@ -1042,8 +1107,27 @@ async function fetchMetaUncached(type, id, baseHost) {
         data.meta.id = data.meta.id || id;
         data.meta.type = data.meta.type || type;
         const huMeta = await getMediaMeta(data.meta.type, id);
+        const englishName = data.meta.name;
         if (huMeta && huMeta.hungarianTitle && huMeta.hungarianTitle !== data.meta.name) {
           data.meta.name = `${huMeta.hungarianTitle} (${data.meta.name})`;
+        }
+        // Merge Sorozat.cc availability into the IMDb meta when the
+        // mapping is verified by the IMDb id linked on the Sorozat.cc
+        // series page itself (findSorozatCcSeriesByImdb). Cinemeta stays
+        // canonical for shared episodes (tt ids); Sorozat.cc-only
+        // seasons/episodes are appended with sorozatcc ids. Unmapped or
+        // unresolved series keep the plain Cinemeta result untouched.
+        if (data.meta.type === 'series') {
+          try {
+            const mapping = await findSorozatCcSeriesByImdb(id, [englishName, huMeta && huMeta.hungarianTitle]);
+            if (mapping) {
+              const epData = await getSorozatCcSeriesEpisodes(`sorozatcc:series:${mapping.seriesId}:${mapping.slug}`);
+              if (epData) {
+                mergeSorozatCcEpisodes(data.meta, epData);
+                attachCompleteness(data.meta, epData.complete !== false);
+              }
+            }
+          } catch {}
         }
         return data;
       }
@@ -1081,10 +1165,10 @@ async function fetchMetaUncached(type, id, baseHost) {
             try {
               const tvDetails = await fetch(`https://api.themoviedb.org/3/tv/${hit.id}?api_key=${tmdbKey}&language=hu-HU`, { signal: AbortSignal.timeout(3000) }).then(r => r.ok ? r.json() : null);
               if (tvDetails && Array.isArray(tvDetails.seasons)) {
-                const seasons = tvDetails.seasons.filter(s => s.season_number >= 1).slice(0, 8);
+                const seasons = tvDetails.seasons.filter(s => Number.isFinite(Number(s.season_number)) && Number(s.season_number) >= 0);
                 const vids = [];
                 for (const s of seasons) {
-                  const epTotal = Math.min(30, Number(s.episode_count) || 0);
+                  const epTotal = Number(s.episode_count) || 0;
                   for (let ep = 1; ep <= epTotal; ep++) {
                     vids.push({
                       id: `${id}:${s.season_number}:${ep}`,
@@ -1146,5 +1230,7 @@ async function fetchMetaUncached(type, id, baseHost) {
 module.exports = {
   searchCatalog,
   getMeta,
-  HUNGARIAN_CLASSIC_SERIES_IDS
+  HUNGARIAN_CLASSIC_SERIES_IDS,
+  mergeSorozatCcEpisodes,
+  vodMetaTtlMs
 };

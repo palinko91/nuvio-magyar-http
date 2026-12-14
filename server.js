@@ -507,17 +507,30 @@ async function handleMeta(req, res) {
     rawId = decodeURIComponent(rawId);
   } catch (e) {}
 
-  // Offload standard IMDb tt... metadata directly to Cinemeta (0 bytes JSON + 0 outbound scraper traffic)
+  // Offload standard IMDb tt... metadata directly to Cinemeta, except
+  // series whose meta this addon merged with Sorozat.cc availability
+  // (getMeta flags those _sorozatccMerged): sorozatcc-only seasons must
+  // survive the tt route instead of being lost behind Cinemeta lag.
   const imdbBaseMatch = rawId.match(/^(tt\d+)(?::\d+:\d+)?$/i);
   if (imdbBaseMatch && !HUNGARIAN_CLASSIC_SERIES_IDS.has(imdbBaseMatch[1])) {
     const cinemetaType = type === 'series' ? 'series' : 'movie';
-    res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800');
-    return res.redirect(302, `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbBaseMatch[1]}.json`);
+    let merged = false;
+    if (cinemetaType === 'series') {
+      try {
+        const probe = await getMeta(type, imdbBaseMatch[1], getHostUrl(req));
+        merged = Boolean(probe && probe.meta && probe.meta._sorozatccMerged);
+      } catch {}
+    }
+    if (!merged) {
+      res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800');
+      return res.redirect(302, `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbBaseMatch[1]}.json`);
+    }
   }
 
   try {
     const metaObj = await getMeta(type, rawId, getHostUrl(req));
     if (metaObj) {
+      const metaComplete = metaObj.meta ? metaObj.meta._complete : undefined;
       const m = metaObj.meta ? { ...metaObj.meta } : { ...metaObj };
       if (!m.id) m.id = rawId;
       if (!m.type) m.type = type;
@@ -534,22 +547,35 @@ async function handleMeta(req, res) {
           // Having both `title` and `name` causes serde to fail with `duplicate field 'title'`!
           delete cleanV.name;
           delete cleanV.number;
-          if (cleanV.season !== undefined) cleanV.season = Math.max(1, Number(cleanV.season) || 1);
-          if (cleanV.episode !== undefined) cleanV.episode = Math.max(1, Number(cleanV.episode) || 1);
+          if (cleanV.season !== undefined && cleanV.season !== null) {
+            const n = Number(cleanV.season);
+            cleanV.season = Number.isFinite(n) ? n : 1;
+          }
+          if (cleanV.episode !== undefined && cleanV.episode !== null) {
+            const n = Number(cleanV.episode);
+            cleanV.episode = Number.isFinite(n) ? n : 1;
+          }
           if (!cleanV.released) {
-            const sNum = cleanV.season || 1;
-            const epNum = cleanV.episode || 1;
-            cleanV.released = new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString();
+            const sNum = cleanV.season != null ? cleanV.season : 1;
+            const epNum = cleanV.episode != null ? cleanV.episode : 1;
+            cleanV.released = new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString();
           }
           return cleanV;
         });
       }
       const isLiveChannelMeta = type === 'tv' || type === 'channel' || rawId.startsWith('onlinestream-live-') || rawId.startsWith('mediaklikk-live-');
+      // Completeness-aware HTTP caching: incomplete crawls revalidate
+      // within minutes, bare series meta within minutes — never a week.
+      const isBareSeriesMeta = m.type === 'series' && (!Array.isArray(m.videos) || m.videos.length === 0);
       res.setHeader(
         'Cache-Control',
         isLiveChannelMeta
           ? 'public, max-age=60, s-maxage=180, stale-while-revalidate=300'
-          : 'public, max-age=7200, s-maxage=86400, stale-while-revalidate=604800'
+          : metaComplete === false
+            ? 'public, max-age=60, s-maxage=600, stale-while-revalidate=600'
+            : isBareSeriesMeta
+              ? 'public, max-age=60, s-maxage=120, stale-while-revalidate=300'
+              : 'public, max-age=7200, s-maxage=86400, stale-while-revalidate=604800'
       );
       return res.json({ meta: rewriteMetaMediaUrls(m, getCdnPublicBaseUrl()) });
     }

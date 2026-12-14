@@ -379,6 +379,7 @@ function getManifest(config = {}) {
     'mediaklikk-live-',
     'mediaklikk:',
     'netmozi:',
+    'sorozatcc:',
     'title:'
   ];
 
@@ -391,7 +392,7 @@ function getManifest(config = {}) {
     {
       name: 'meta',
       types: ['movie', 'series', 'tv', 'channel'],
-      idPrefixes: ['onlinestream-live-', 'mediaklikk-live-', 'mediaklikk:', 'netmozi:', 'tmdb:', ...HUNGARIAN_CLASSIC_SERIES_IDS]
+      idPrefixes: ['onlinestream-live-', 'mediaklikk-live-', 'mediaklikk:', 'netmozi:', 'sorozatcc:', 'tmdb:', ...HUNGARIAN_CLASSIC_SERIES_IDS]
     }
   ];
 
