@@ -714,7 +714,7 @@ const UNSUPPORTED_DIRECT_HOSTS = ['bigwarp', 'sbot.cf', 'streambot.click', 'stre
  * Resolves one Sorozat.cc embed URL through the shared resolvers
  * (DTube extractor or the generic hoster dispatcher). Never throws.
  */
-async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp) {
+async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl = null) {
   try {
     const url = String(embedUrl || '').trim();
     if (!url) return [];
@@ -728,7 +728,7 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp) {
     if (/play\.d\.tube/i.test(url)) {
       return await extractDtube(url, 'Sorozat.cc', epLabel, clientIp);
     }
-    return await resolveAnyEmbed(url, 'Sorozat.cc', epLabel, clientIp);
+    return await resolveAnyEmbed(url, 'Sorozat.cc', epLabel, clientIp, hostUrl);
   } catch {
     return [];
   }
@@ -809,6 +809,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
   let targetEpisode = episode;
   let englishTitle = '';
   let clientIp = null;
+  let hostUrl = null;
   let imdbId = '';
 
   if (typeof metaOrTitle === 'object' && metaOrTitle !== null) {
@@ -818,6 +819,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     targetSeason = metaOrTitle.season ?? null;
     targetEpisode = metaOrTitle.episode ?? null;
     clientIp = metaOrTitle.clientIp || null;
+    hostUrl = metaOrTitle.hostUrl || null;
     imdbId = metaOrTitle.imdbId || metaOrTitle.id || '';
   } else {
     cleanTitle = String(metaOrTitle || '').trim();
@@ -924,7 +926,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       const batchRes = await Promise.all(batch.map(async (target) => {
         try {
           if (target.kind === 'direct') {
-            const list = await resolveSorozatCcEmbed(target.url, epLabel, clientIp);
+            const list = await resolveSorozatCcEmbed(target.url, epLabel, clientIp, hostUrl);
             return { list, lang: target.lang || '' };
           }
           const { epId, linkId } = target;
@@ -940,7 +942,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
           if (!embedRes) return { list: [], lang: '' };
           const embedUrl = extractEmbedUrl(embedRes.snapshot);
           if (!embedUrl) return { list: [], lang: '' };
-          const list = await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp);
+          const list = await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl);
           return { list, lang: '' };
         } catch {
           return { list: [], lang: '' };

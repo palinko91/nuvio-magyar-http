@@ -459,7 +459,7 @@ async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '') {
  * Main dispatcher: Given any embed URL found on a Hungarian streaming site,
  * attempts to resolve direct HTTP streams (`.m3u8` / `.mp4`).
  */
-async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '', clientIp = null) {
+async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '', clientIp = null, hostUrl = null) {
   if (!rawUrl || typeof rawUrl !== 'string') return [];
   let url = rawUrl.trim();
   if (url.startsWith('//')) url = 'https:' + url;
@@ -567,7 +567,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     }];
   }
   const { resolveExtraNetMoziHoster } = require('./netmozi_hosters');
-  const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle);
+  const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle, hostUrl);
   if (extraStreams !== null) {
     return extraStreams;
   }

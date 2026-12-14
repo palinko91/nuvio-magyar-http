@@ -22,6 +22,7 @@ const { searchCatalog, getMeta, HUNGARIAN_CLASSIC_SERIES_IDS } = require('./src/
 const { getWeeklyRotationSeed } = require('./src/catalogs');
 const { getMediaMeta, getSeriesEpisodes } = require('./src/utils/meta');
 const { getLiveHlsStream, getRewrittenMasterPlaylist } = require('./src/scrapers/mediaklikk');
+const { handleRubyProxy } = require('./src/utils/streamruby');
 const { runWithScraperStatus } = require('./src/utils/scraper_status');
 const { getNetMoziStatus } = require('./src/scrapers/netmozi');
 const { getHdmoziStatus } = require('./src/scrapers/hdmozi');
@@ -705,6 +706,23 @@ app.all(['/proxy/hls.m3u8', '/proxy/hls'], (req, res) => {
   }
 
   return res.redirect(302, targetUrl);
+});
+
+// 7c. StreamRuby session proxy (verified-Hungarian variants + HU remux).
+// Signed upstream URLs stay server-side; the handler enforces the exact
+// mint (User-Agent, Accept-Language) pair for every upstream fetch.
+app.all(['/proxy-ruby/:sid.m3u8', '/proxy-ruby-seg/:sid/:n'], async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('Method Not Allowed');
+  try {
+    const handled = await handleRubyProxy(req, res);
+    if (!handled) return res.status(404).send('Unknown ruby proxy path');
+  } catch {
+    if (!res.headersSent) res.status(502).send('ruby proxy failed');
+  }
 });
 
 // 7b2. XSPF Playlist Endpoint for VLC Media Player and Kodi

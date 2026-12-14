@@ -3,6 +3,7 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const { prepareStreamRuby, registerRubySession, resolveProxyBase, RUBY_HEADERS } = require('./streamruby');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
@@ -174,34 +175,39 @@ function decryptBysePlayback(playback) {
   return null;
 }
 
-async function extractStreamRuby(url, sourceLabel, customTitle) {
-  const res = await httpRequest(url, { headers: { Referer: 'https://mindjart.megnezed.com/' } });
-  let html = res.body || '';
-  let refUrl = res.finalUrl || url;
-  let m3u8 = html.match(/https?:\/\/[^\s"'`<>]+\.m3u8[^\s"'`<>]*/i)?.[0];
-
-  if (!m3u8) {
-    const code = new URL(refUrl).pathname.replace(/^\/+/, '').replace(/\.html$/i, '').replace(/^embed-/, '');
-    if (code) {
-      const embedUrl = `${new URL(refUrl).origin}/embed-${code}.html`;
-      const er = await httpRequest(embedUrl, { headers: { Referer: refUrl } });
-      html = er.body || html;
-      refUrl = er.finalUrl || embedUrl;
-      m3u8 = html.match(/https?:\/\/[^\s"'`<>]+\.m3u8[^\s"'`<>]*/i)?.[0];
-    }
+async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null) {
+  const decision = await prepareStreamRuby(url);
+  if (!decision || !decision.masterUrl) return [];
+  const origin = (() => { try { return new URL(decision.refUrl || url).origin; } catch { return ''; } })();
+  const proxyBase = resolveProxyBase(hostUrl);
+  if ((decision.mode === 'muxed-hu' || decision.mode === 'remux') && proxyBase) {
+    const sid = registerRubySession({
+      mode: decision.mode,
+      variantUrl: decision.variantUrl,
+      variantSegs: decision.variantSegs,
+      huUrl: decision.mode === 'remux' ? decision.huUrl : null,
+      huSegs: decision.mode === 'remux' ? decision.huSegs : null
+    });
+    return [buildStreamObject({
+      url: `${proxyBase}/proxy-ruby/${sid}.m3u8`,
+      playerUrl: decision.refUrl || url,
+      sourceLabel,
+      customTitle,
+      hosterName: 'StreamRuby',
+      height: decision.height || inferHeight(decision.pageTitle, 720),
+      isHls: true,
+      headers: {}
+    })];
   }
-  if (!m3u8) return [];
-  const origin = new URL(refUrl).origin;
-  const pageTitle = html.match(/<title>([^<]+)<\/title>/i)?.[1] || '';
   return [buildStreamObject({
-    url: m3u8,
-    playerUrl: refUrl,
+    url: decision.masterUrl,
+    playerUrl: decision.refUrl || url,
     sourceLabel,
     customTitle,
     hosterName: 'StreamRuby',
-    height: inferHeight(pageTitle, 720),
+    height: decision.height || inferHeight(decision.pageTitle, 720),
     isHls: true,
-    headers: { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA }
+    headers: { Referer: `${origin}/`, Origin: origin, ...RUBY_HEADERS }
   })];
 }
 
@@ -341,14 +347,14 @@ async function extractByse(url, sourceLabel, customTitle) {
  * Resolves additional modern NetMozi hosters not handled in legacy hosters.js.
  * Returns null if URL hoster is not recognized here (caller can fall back to generic handlers).
  */
-async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTitle = '') {
+async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTitle = '', hostUrl = null) {
   if (!url || typeof url !== 'string') return [];
   const lower = url.toLowerCase();
 
   if (isDownloadOnlyHost(lower)) return [];
 
   if (/rubystm\.|streamruby\.|nuvorel\.|rubyvid\./.test(lower)) {
-    return await extractStreamRuby(url, sourceLabel, customTitle);
+    return await extractStreamRuby(url, sourceLabel, customTitle, hostUrl);
   }
   if (/vtbe\.to/.test(lower)) {
     return await extractVtube(url, sourceLabel, customTitle);
