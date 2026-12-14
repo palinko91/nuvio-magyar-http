@@ -16,6 +16,10 @@ const {
   remuxSegment,
   validateRemuxedSegment,
   tsAudioPts,
+  tsHasAv,
+  classifyAudioPts,
+  segmentSequenceAligned,
+  finalSegmentTailAllowance,
   handleRubyProxy
 } = require('../src/utils/streamruby');
 const { resolveExtraNetMoziHoster } = require('../src/utils/netmozi_hosters');
@@ -92,31 +96,36 @@ function makeVariantSeg(audioPtsList) {
   const b = new SegBuilder();
   b.packet(0, true, Buffer.alloc(184, 0));
   b.packet(0xfff, true, Buffer.alloc(184, 0));
-  const videoPts = [12090, 15844, 19598];
-  for (let i = 0; i < 3; i++) {
-    b.pesPacket(0x100, 0xe0, videoPts[i], { pcr: true });
+  for (let i = 0; i < audioPtsList.length; i++) {
+    b.pesPacket(0x100, 0xe0, 12090 + i * 3754, { pcr: true });
     b.pesPacket(0x101, 0xc0, audioPtsList[i]);
     fillerPacket(b, 0x100);
   }
   return b.build();
 }
-function makeHuSeg() {
+function makeHuSeg(ptsList = HU_PTS) {
   const b = new SegBuilder();
   b.packet(0, true, Buffer.alloc(184, 0));
   b.packet(0xfff, true, Buffer.alloc(184, 0));
-  for (let i = 0; i < 3; i++) {
-    b.pesPacket(0x100, 0xc0, HU_PTS[i], { pcr: true }); // PCR on audio: remux must strip
+  for (let i = 0; i < ptsList.length; i++) {
+    b.pesPacket(0x100, 0xc0, ptsList[i], { pcr: true }); // PCR on audio: remux must strip
     fillerPacket(b, 0x100);
   }
   return b.build();
 }
-function makeEnSeg() {
+function makeEnSeg(ptsList = EN_PTS) {
   const b = new SegBuilder();
   b.packet(0, true, Buffer.alloc(184, 0));
   b.packet(0xfff, true, Buffer.alloc(184, 0));
-  for (let i = 0; i < 3; i++) b.pesPacket(0x100, 0xc0, EN_PTS[i]);
+  for (let i = 0; i < ptsList.length; i++) b.pesPacket(0x100, 0xc0, ptsList[i]);
   return b.build();
 }
+// Real S28E05 segment-0 PTS grids (ticks at 90kHz), measured live:
+// variant matches English at indices 0,1,3 (index 2 deviates ~70ms),
+// Hungarian only at the common index 0.
+const E05_VARIANT_PTS = [9090, 69694, 132388, 197172, 264045, 328829, 395702];
+const E05_EN_PTS = [9090, 69694, 138657, 197172, 261955, 326739, 393612];
+const E05_HU_PTS = [9090, 71708, 138612, 203366, 268149, 332963, 397717];
 function videoPtsList(buf) {
   const out = [];
   for (let i = 0; i + 188 <= buf.length; i += 188) {
@@ -146,6 +155,41 @@ check('remux transplants HU audio, preserves video, strips PCR, renumbers CC', (
 check('remux rejects segments without audio pid', () => {
   assert.throws(() => remuxSegment(makeVariantSeg(EN_PTS), Buffer.alloc(188 * 4, 0x47)));
 });
+check('video-only remux (null HU) drops variant audio, keeps video/PAT, validates', () => {
+  const out = remuxSegment(makeVariantSeg(EN_PTS), null);
+  assert.deepStrictEqual(tsAudioPts(out), [], 'no audio retained (no EN substitution)');
+  assert.strictEqual(tsHasAv(out).v, true, 'video PES present');
+  assert.deepStrictEqual(videoPtsList(out), [12090, 15844, 19598], 'video PTS unchanged');
+  assert.strictEqual(validateRemuxedSegment(out, null), true, 'sync/CC/single-PCR + video-only validation passes');
+  let hasPat = false;
+  for (let i = 0; i + 188 <= out.length; i += 188) {
+    if (out[i] === 0x47 && (((out[i + 1] & 0x1f) << 8) | out[i + 2]) === 0) hasPat = true;
+  }
+  assert.ok(hasPat, 'PAT packet preserved');
+  assert.ok(out.length % 188 === 0, 'packet aligned');
+});
+check('PTS scoring: S28E05-like deviation still classifies EN (margin rule)', () => {
+  assert.strictEqual(classifyAudioPts(E05_VARIANT_PTS, E05_HU_PTS, E05_EN_PTS), 'en');
+});
+check('PTS scoring: clear HU / clear EN classification', () => {
+  assert.strictEqual(classifyAudioPts(HU_PTS, HU_PTS, EN_PTS), 'hu');
+  assert.strictEqual(classifyAudioPts(EN_PTS, HU_PTS, EN_PTS), 'en');
+});
+check('PTS scoring: tied/ambiguous and thin-margin evidence -> null (fallback)', () => {
+  assert.strictEqual(classifyAudioPts([0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]), null, 'exact tie');
+  assert.strictEqual(classifyAudioPts([0, 1, 2, 3], [0, 1, 8, 9], [0, 1, 2, 9]), null, 'margin 1 (EN 3 vs HU 2)');
+});
+check('PTS scoring: insufficient PES samples -> null (fallback)', () => {
+  assert.strictEqual(classifyAudioPts([9090, 69694], [9090, 71708], [9090, 69694]), null);
+  assert.strictEqual(classifyAudioPts([], [], []), null);
+});
+check('segment alignment + tail allowance helpers', () => {
+  assert.strictEqual(segmentSequenceAligned(['a/seg-1-v.ts?t=1', 'a/seg-2-v.ts?t=1'], ['a/seg-1-a.ts?t=2']), true);
+  assert.strictEqual(segmentSequenceAligned(['a/seg-1-v.ts', 'a/seg-2-v.ts', 'a/seg-3-v.ts'], ['a/seg-1-a.ts', 'a/seg-3-a.ts']), false, 'middle gap shifts numbers');
+  assert.strictEqual(segmentSequenceAligned(['v0.ts', 'v1.ts'], ['h0.ts']), true, 'no seg-number shape: unverifiable, count rules govern');
+  assert.strictEqual(finalSegmentTailAllowance('#EXTINF:5.000,\na.ts\n#EXTINF:1.031,\nb.ts\n'), true, 'S28E05-shape tail');
+  assert.strictEqual(finalSegmentTailAllowance('#EXTINF:5.000,\na.ts\n#EXTINF:0.050,\nb.ts\n'), false, 'S27E01-shape sub-0.5s tail');
+});
 
 // --- Fixture server mimicking StreamRuby structure ---
 let MODE = 'remux';
@@ -158,10 +202,38 @@ function masterText(base, withHu) {
   return '#EXTM3U\n#EXT-X-VERSION:3\n' + media +
     '#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1600x900,FRAME-RATE=23.974,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio0"\n' + base + '/variant.m3u8\n';
 }
-function mediaPlaylist(segNames) {
+function mediaPlaylist(segNames, durs) {
   let s = '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-PLAYLIST-TYPE:VOD\n';
-  for (const n of segNames) s += '#EXTINF:5.000,\n' + n + '\n';
+  segNames.forEach((n, i) => { s += `#EXTINF:${(durs && durs[i] !== undefined ? durs[i] : 5).toFixed(3)},\n` + n + '\n'; });
   return s + '#EXT-X-ENDLIST\n';
+}
+function fixture() {
+  const base = {
+    vNames: ['v0.ts', 'v1.ts'], hNames: ['h0.ts', 'h1.ts'], eNames: ['e0.ts', 'e1.ts'],
+    vDurs: [5, 5], hDurs: [5, 5], eDurs: [5, 5],
+    vPts: EN_PTS, hPts: HU_PTS, ePts: EN_PTS
+  };
+  switch (MODE) {
+    case 'muxed': return { ...base, vPts: HU_PTS };
+    case 'e05like': return { ...base, vPts: E05_VARIANT_PTS, hPts: E05_HU_PTS, ePts: E05_EN_PTS };
+    case 'tie': return { ...base, vPts: [9090, 71708, 138612, 203366], hPts: [9090, 71708, 138612, 203366], ePts: [9090, 71708, 138612, 203366] };
+    case 'fewpes': return { ...base, vPts: EN_PTS.slice(0, 2), hPts: HU_PTS.slice(0, 2), ePts: EN_PTS.slice(0, 2) };
+    case 'hushort': return {
+      vNames: ['seg-1-v.ts', 'seg-2-v.ts'], hNames: ['seg-1-a.ts'], eNames: ['seg-1-a2.ts', 'seg-2-a2.ts'],
+      vDurs: [5, 1.031], hDurs: [5], eDurs: [5, 1.031], vPts: EN_PTS, hPts: HU_PTS, ePts: EN_PTS
+    };
+    case 'humid': return {
+      vNames: ['seg-1-v.ts', 'seg-2-v.ts', 'seg-3-v.ts'], hNames: ['seg-1-a.ts', 'seg-3-a.ts'],
+      eNames: ['seg-1-a2.ts', 'seg-2-a2.ts', 'seg-3-a2.ts'],
+      vDurs: [5, 5, 1.031], hDurs: [5, 5], eDurs: [5, 5, 1.031], vPts: EN_PTS, hPts: HU_PTS, ePts: EN_PTS
+    };
+    case 'hushort2': return {
+      vNames: ['seg-1-v.ts', 'seg-2-v.ts', 'seg-3-v.ts'], hNames: ['seg-1-a.ts'],
+      eNames: ['seg-1-a2.ts', 'seg-2-a2.ts', 'seg-3-a2.ts'],
+      vDurs: [5, 5, 1.031], hDurs: [5], eDurs: [5, 5, 1.031], vPts: EN_PTS, hPts: HU_PTS, ePts: EN_PTS
+    };
+    default: return base; // remux / nohu / invalid
+  }
 }
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
@@ -173,15 +245,17 @@ const server = http.createServer(async (req, res) => {
     return send(200, `<html><head><title>Watch Test EP</title></head><body><script>var m="${base}/master.m3u8";</script></body></html>`, 'text/html');
   }
   if (u.pathname === '/master.m3u8') return send(200, masterText(base, MODE !== 'nohu'));
-  if (u.pathname === '/variant.m3u8') return send(200, mediaPlaylist(['v0.ts', 'v1.ts']));
-  if (u.pathname === '/hu.m3u8') return send(200, mediaPlaylist(['h0.ts', 'h1.ts']));
-  if (u.pathname === '/en.m3u8') return send(200, mediaPlaylist(['e0.ts', 'e1.ts']));
-  if (u.pathname === '/v0.ts' || u.pathname === '/v1.ts') {
+  const fx = fixture();
+  if (u.pathname === '/variant.m3u8') return send(200, mediaPlaylist(fx.vNames, fx.vDurs));
+  if (u.pathname === '/hu.m3u8') return send(200, mediaPlaylist(fx.hNames, fx.hDurs));
+  if (u.pathname === '/en.m3u8') return send(200, mediaPlaylist(fx.eNames, fx.eDurs));
+  const segName = u.pathname.split('/').pop();
+  if (fx.vNames.includes(segName)) {
     if (MODE === 'invalid') return send(200, Buffer.alloc(188 * 4, 0x11));
-    return send(200, makeVariantSeg(MODE === 'muxed' ? HU_PTS : EN_PTS), 'video/MP2T');
+    return send(200, makeVariantSeg(fx.vPts), 'video/MP2T');
   }
-  if (u.pathname === '/h0.ts' || u.pathname === '/h1.ts') return send(200, makeHuSeg(), 'video/MP2T');
-  if (u.pathname === '/e0.ts' || u.pathname === '/e1.ts') return send(200, makeEnSeg(), 'video/MP2T');
+  if (fx.hNames.includes(segName)) return send(200, makeHuSeg(fx.hPts), 'video/MP2T');
+  if (fx.eNames.includes(segName)) return send(200, makeEnSeg(fx.ePts), 'video/MP2T');
   return send(404, 'nf');
 });
 
@@ -230,6 +304,58 @@ checkAsync('missing HU rendition -> legacy master fallback (no proxy, no HU clai
 });
 checkAsync('invalid TS segments -> fallback, never remux', async (ctx) => {
   MODE = 'invalid';
+  const decision = await prepareStreamRuby(ctx.watchUrl);
+  assert.strictEqual(decision.mode, 'fallback');
+});
+checkAsync('S28E05-like PTS deviation -> remux, proxied seg0 carries HU audio', async (ctx) => {
+  MODE = 'e05like';
+  const decision = await prepareStreamRuby(ctx.watchUrl);
+  assert.strictEqual(decision.mode, 'remux');
+  const streams = await resolveExtraNetMoziHoster(ctx.watchUrl, 'Test', 'Ep 5', ctx.base);
+  assert.strictEqual(streams.length, 1);
+  assert.ok(streams[0].url.startsWith(ctx.base + '/proxy-ruby/'));
+  const pl = await (await fetch(streams[0].url)).text();
+  const segUrl = new URL(pl.split(/\r?\n/).filter((l) => l && !l.startsWith('#'))[0], streams[0].url).href;
+  const seg = Buffer.from(await (await fetch(segUrl)).arrayBuffer());
+  assert.deepStrictEqual(tsAudioPts(seg), E05_HU_PTS, 'remuxed audio PTS == HU rendition');
+});
+checkAsync('ambiguous tied PTS evidence -> fallback', async (ctx) => {
+  MODE = 'tie';
+  const decision = await prepareStreamRuby(ctx.watchUrl);
+  assert.strictEqual(decision.mode, 'fallback');
+});
+checkAsync('insufficient PES samples -> fallback', async (ctx) => {
+  MODE = 'fewpes';
+  const decision = await prepareStreamRuby(ctx.watchUrl);
+  assert.strictEqual(decision.mode, 'fallback');
+});
+checkAsync('HU one segment shorter (tail) -> remux; final segment served video-only', async (ctx) => {
+  MODE = 'hushort';
+  const decision = await prepareStreamRuby(ctx.watchUrl);
+  assert.strictEqual(decision.mode, 'remux');
+  assert.strictEqual(decision.huSegs.length, decision.variantSegs.length - 1);
+  const streams = await resolveExtraNetMoziHoster(ctx.watchUrl, 'Test', 'Ep 5', ctx.base);
+  assert.strictEqual(streams.length, 1);
+  const pl = await (await fetch(streams[0].url)).text();
+  const segLines = pl.split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
+  assert.strictEqual(segLines.length, 2, 'variant segment count preserved in proxy playlist');
+  const seg0 = Buffer.from(await (await fetch(new URL(segLines[0], streams[0].url).href)).arrayBuffer());
+  assert.deepStrictEqual(tsAudioPts(seg0), HU_PTS, 'seg0 remuxed with HU audio');
+  const tailRes = await fetch(new URL(segLines[1], streams[0].url).href);
+  assert.strictEqual(tailRes.status, 200, 'final segment served');
+  const tail = Buffer.from(await tailRes.arrayBuffer());
+  assert.deepStrictEqual(tsAudioPts(tail), [], 'final segment: audio dropped, no EN substitution');
+  assert.strictEqual(tsHasAv(tail).v, true, 'final segment: video present');
+  assert.strictEqual(validateRemuxedSegment(tail, null), true, 'final segment: sync/CC/single-PCR valid');
+  assert.ok(videoPtsList(tail).length > 0, 'final segment: video PTS present');
+});
+checkAsync('HU missing a middle segment -> fallback', async (ctx) => {
+  MODE = 'humid';
+  const decision = await prepareStreamRuby(ctx.watchUrl);
+  assert.strictEqual(decision.mode, 'fallback');
+});
+checkAsync('HU more than one segment missing -> fallback', async (ctx) => {
+  MODE = 'hushort2';
   const decision = await prepareStreamRuby(ctx.watchUrl);
   assert.strictEqual(decision.mode, 'fallback');
 });

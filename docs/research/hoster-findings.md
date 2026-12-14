@@ -513,6 +513,174 @@ the diag server on 7131 is unchanged by this work.
 
 ---
 
+## 2026-12-14 — South Park S28E05 production regression: black video, HU audio works
+
+Production Docker (commit 77ba989) on LG TV: S28E01–E04 play
+video+Hungarian; **S28E05 plays Hungarian audio with black video**.
+Investigation only — no production code changed in this pass.
+
+- **Production classification for S28E05: `fallback`** (fresh
+  `prepareStreamRuby` reconfirmed). Two independent strict checks fail:
+  1. EN-muxed PTS gate: variant seg0 audio PTS
+     `9090,69694,132388` vs English rendition `9090,69694,138657` —
+     exact-match only 2/3 sampled PES (third differs by 6269 ticks
+     ≈70ms; PES #4 matches again at 197172). HU score at seg0 is 1/3.
+  2. Segment-count gate: variant 307 segs vs HU rendition 306 segs
+     (HU tail shortfall, no seg306 counterpart).
+  Neither `muxed-hu` nor `remux` is reached, so the legacy master URL
+  is returned directly.
+- **TV consequence (user-reported):** master → demuxed HU rendition is
+  engaged (audible Hungarian) but video is black — the same webOS
+  demuxed-rendition mishandling seen diagnostically on S27/S28 masters,
+  manifesting as audio-without-picture here instead of the reverse.
+- **Remux itself is valid for E05 (CONFIRMED standalone):** transplanting
+  HU seg0/seg100 into variant segments yields sync-clean TS, sequential
+  CC per pid, PCR only on the video pid, output audio PTS exactly equal
+  to HU rendition. First PTS (9090) aligns across variant/HU/EN.
+  Last variant segment (306) has a 1-PES audio stub and no HU
+  counterpart — audio must be dropped there, not substituted with EN.
+- **Comparison with working cases:** E01 (remux: PTS exact EN, 269=269),
+  E02/E04 (remux: PTS exact EN, counts equal), E03 (muxed-hu passthrough).
+  E05 is the only episode failing both strict gates.
+- **Proposed minimal fix (NOT implemented, pending approval):**
+  scored PTS classification on seg0 (sample ≥8 PES; classify by strict
+  majority of exact matches with common first PTS — E05: EN 3 vs HU 1
+  over first 4, EN-probable becomes EN), allow
+  `huSegs == variantSegs || huSegs == variantSegs - 1`, and in the remux
+  proxy drop audio (never substitute EN) for a missing HU tail segment.
+  Regression tests: 2-of-3-style PTS deviation fixture → remux; tail
+  missing-HU segment → audio-dropped valid TS; >1 segment mismatch →
+  fallback; tied scores → fallback.
+- **Diagnostic server status:** the 7131 diag server did not survive the
+  machine shutdown/reboot (`/tmp/diag-server.js` and its log are gone;
+  nothing listening). It was **not** recreated in this pass (no new
+  port/addon per constraints); isolation/verification used the
+  production modules directly. Recreating Diag-1…9 on 7131 remains
+  possible but is not required to validate this fix — the production
+  Docker TV test is the deciding check.
+- **NOT TESTED:** E05 TV playback after the proposed fix; lip-sync of
+  remuxed E05 on TV (HU PTS vs video PTS offsets measured server-side
+  only); Minochinos E05 equivalent (EN-muxed, PNG-wrapped — same
+  classifier issue would apply there).
+
+---
+
+## 2026-12-14 — South Park S28E05 production fix: scored PTS classification + one-segment tail allowance
+
+Implemented (not committed, pending review): `src/utils/streamruby.js` +
+`scripts/test-streamruby-production.js` only. No other hoster, container,
+or diagnostic port touched.
+
+### Live PTS evidence (fresh Sorozat.cc → StreamRuby resolution, segment 0)
+
+Segment-0 audio PES grids (ticks @90kHz), variant vs HU vs EN renditions,
+exact-match scores over the common index-corresponding pairs (n = min
+count; all renditions share first PTS 9090):
+
+- **S28E01**: EN 3 vs HU 1 (n=7) — EN exact at 0,1,2; later PES deviate
+  ~2090 ticks from EN and land near HU.
+- **S28E02**: EN 7 vs HU 1 (n=7) — HU/EN grids differ by only 30–76 ticks.
+- **S28E03**: HU 7 vs EN 1 (n=7).
+- **S28E04**: EN 7 vs HU 1 (n=7) — same sub-ms HU/EN grid difference.
+- **S28E05**: EN 3 vs HU 1 (n=7) — index 2 deviates 6269 ticks (~70ms)
+  from EN; indices 4–6 deviate ~2090 from EN. Counts: variant 307,
+  HU 306, EN 307. Final variant segment EXTINF 1.031s (one-PES stub,
+  6392 B); HU last segment 4.089s.
+- **S27E01**: EN 7 vs HU 1 (n=8) — but counts variant 270 / HU 269 and
+  the final variant segment EXTINF is only **0.050s**.
+
+Key measurement: HU/EN grids in E02/E04/S27 differ by 15–76 ticks
+(<1ms), so *any* tolerance window ≥1ms makes Hungarian score as well
+as English and destroys discrimination (a 20ms tolerance would even
+flip E01 to Hungarian). Exact equality + margin is the only sound
+statistic on this data; deviating PES simply don't score, they don't
+veto. Later segments are not pooled: rendition boundaries drift
+(index correspondence there compares unrelated times — pooling seg1
+added zero exact matches for E01/E03/E05).
+
+### Classification rule implemented (`classifyAudioPts`)
+
+- Sample up to 32 audio PES PTS per rendition from segment 0 (real
+  encodes carry 7–10; the old cap of 3 discarded most evidence);
+  compare index-corresponding pairs over n = min(lenV, lenH, lenE).
+- Winner needs ≥3 exact matches **and** a margin ≥2 over the loser,
+  over ≥3 common pairs. Ties / margin <2 / <3 pairs → fallback.
+  The loser's single exact match in every verified EN-muxed case is
+  the common index-0 PTS, so margin ≥2 means ≥2 discriminating PES.
+- Language is never inferred from filenames, URLs, episode numbers, or
+  metadata — PTS only.
+
+### Segment alignment rules
+
+- Equal counts: remux allowed (unchanged from before).
+- HU exactly one segment shorter: allowed **only** when the variant's
+  final segment is a genuine tail (final EXTINF ≥ 0.5s; E05 = 1.031s)
+  **and** the `seg-<n>-` sequence numbers align 1:1 up to the HU end
+  (structural check only; a middle gap shifts the numbers → fallback).
+  >1 missing → fallback. The ≥0.5s tail guard is what preserves
+  S27E01 (final EXTINF 0.050s, 270-vs-269) as legacy fallback: its
+  shortfall is a differently-segmented (60fps multi-rung) family
+  artefact, not the E05 tail-truncation shape. *Judgment call flagged
+  for review:* a literal unconditional one-shorter rule would also
+  flip S27E01 to remux (its seg0 remux validates and alignment is
+  excellent), contradicting the preserve-S27 constraint — the guard
+  keeps the verified S27 behaviour.
+- Missing final HU segment in the proxy: the variant segment is served
+  video-only (audio packets dropped via `remuxSegment(buf, null)`,
+  CC renumbered, PAT/PMT/video/PCR untouched, validated sync/CC/
+  single-PCR/video-present/no-audio). English audio is never
+  substituted.
+
+### Live verification (fresh resolution, production code)
+
+- S28E01 → `remux` (269=269), S28E02 → `remux` (268=268),
+  S28E03 → `muxed-hu`, S28E04 → `remux` (268=268),
+  **S28E05 → `remux` (307 vs 306)**, S27E01 → `fallback` (legacy).
+- E05 through the real proxy handler: seg0 audio PTS == HU rendition
+  exactly; seg305 remux valid; **seg306 (missing HU tail) → 200,
+  3384 B / 18 packets, PAT present, video PES present, zero audio PES,
+  single PCR pid (video), CC sequential, Range 206 works.**
+
+### Tests
+
+`test-streamruby-production` now 21 checks (was 9): scored-classifier
+units (E05-like deviation → EN, clear HU/EN, tie & margin-1 → null,
+<3 samples → null), video-only remux unit (sync/CC/PCR/PAT/video,
+no audio), alignment/tail helpers, and fixture-server modes for
+E05-like remux, tie→fallback, few-PES→fallback, HU-one-shorter→remux
+with video-only final segment through the proxy, HU-middle-gap→
+fallback, HU-two-short→fallback. All pre-existing checks unchanged.
+
+Full suites: sorozatcc-dtube 48✓, scraper-fixes 69✓, sorozatcc-timeout
+7✓, vod-cache-generation 8✓, stream-resolver ✓, streamruby-production
+21✓; verify.js green except the single pre-existing unrelated
+GradeTV RTL assertion (unchanged; GradeTV code untouched by this fix).
+
+### LG TV verification (DIAG-10, CONFIRMED)
+
+The lost 7131 diagnostic server was reconstructed (minimum server at
+`/home/palinko/diag-server.js`, port 7131, same manifest URL) running
+the production `prepareStreamRuby`/`handleRubyProxy` code directly.
+**DIAG-10 S28E05 plays correctly on the LG TV** (user-confirmed
+2026-12-14): picture + Hungarian audio through the remux, including
+the video-only final segment. This validates the scored classifier,
+the one-shorter tail allowance, and the tail handling end-to-end on
+the target player. Production Docker deployment from the pushed
+commit was **not** part of this test (diagnostic ≠ deployment).
+
+### NOT TESTED / remaining risks
+
+- Production (Docker) playback of S28E05 after rebuild from GitHub —
+  expected to match DIAG-10 (identical code path), not yet observed.
+- The ≥0.5s tail guard is fitted to the E05 (1.031s) vs S27 (0.050s)
+  separation; a future encode with a ≥0.5s tail but structurally
+  different HU segmentation, or a <0.5s genuine tail, would
+  mis-band. Fail-closed direction is fallback (legacy master).
+- Lip-sync of remuxed E05 beyond PTS equality (HU vs video offsets
+  measured server-side only).
+
+---
+
 ## Cross-provider engineering opportunities
 
 Reusable ideas for Nuvio beyond Sorozat.cc. **None of these are claimed

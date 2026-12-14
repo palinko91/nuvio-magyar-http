@@ -10,17 +10,23 @@
  * those are served through the /proxy-ruby/ session proxy in server.js.
  *
  * Classification (performed fresh on every resolution, never cached
- * across requests by this module):
- *  - "muxed-hu": the selected variant's in-segment audio PES timestamps
- *    exactly match the Hungarian rendition (and differ from English).
- *  - "remux": variant audio matches English, a Hungarian rendition
- *    exists with an equal segment count, and a trial segment-0 remux
+ * across requests by this module) is evidence-scored from segment-0
+ * audio PES timestamps (see classifyAudioPts): all renditions start
+ * segment 0 at a common presentation origin, so index-corresponding
+ * PES timestamps are compared across the variant and both renditions.
+ *  - "muxed-hu": the variant is a clear Hungarian PTS winner.
+ *  - "remux": the variant is a clear English PTS winner, a Hungarian
+ *    rendition exists aligned segment-for-segment (equal count, or
+ *    exactly one segment shorter ending at a genuine tail segment —
+ *    see finalSegmentTailAllowance), and a trial segment-0 remux
  *    validates (sync, continuity, single PCR pid, HU audio PTS).
  *  - "fallback": anything else — legacy master-playlist behaviour.
  * The remux transplants Hungarian audio PES packets into variant TS
  * segments (PCR stripped on the transplanted pid, continuity counters
- * renumbered, video/PAT/PMT untouched). It fails closed: on any doubt
- * the caller falls back to the plain master, never a mislabeled stream.
+ * renumbered, video/PAT/PMT untouched). For a missing final Hungarian
+ * segment the variant audio is dropped for that segment (never
+ * substituted with English). It fails closed: on any doubt the caller
+ * falls back to the plain master, never a mislabeled stream.
  */
 const { Readable } = require('node:stream');
 
@@ -80,7 +86,7 @@ function packetPts(p) {
   if ((p[off + 7] & 0xc0) === 0) return null;
   return ((p[off + 9] & 0x0e) * 2 ** 29) + (p[off + 10] * 2 ** 22) + (((p[off + 11] & 0xfe) >> 1) * 2 ** 15) + (p[off + 12] * 2 ** 7) + ((p[off + 13] & 0xfe) >> 1);
 }
-function tsAudioPts(buf) {
+function tsAudioPts(buf, limit = 32) {
   const out = [];
   let audioPid = null;
   for (const p of tsPackets(buf)) {
@@ -89,7 +95,7 @@ function tsAudioPts(buf) {
     if (audioPid === null) audioPid = packetPid(p);
     if (packetPid(p) !== audioPid) continue;
     const pts = packetPts(p);
-    if (pts !== null) { out.push(pts); if (out.length >= 3) break; }
+    if (pts !== null) { out.push(pts); if (out.length >= limit) break; }
   }
   return out;
 }
@@ -104,13 +110,16 @@ function tsHasAv(buf) {
   }
   return { v, a };
 }
+// With huBuf === null there is no Hungarian audio to transplant: the
+// variant's own audio packets are dropped instead (video-only tail
+// segment). English audio is never substituted for missing Hungarian.
 function remuxSegment(variantBuf, huBuf) {
   const vPk = tsPackets(variantBuf);
-  const hPk = tsPackets(huBuf);
+  const hPk = huBuf ? tsPackets(huBuf) : [];
   let vAudio = null, hAudio = null;
   for (const p of vPk) { const s = packetSid(p); if (s !== null && s >= 0xc0 && s <= 0xdf) { vAudio = packetPid(p); break; } }
   for (const p of hPk) { const s = packetSid(p); if (s !== null && s >= 0xc0 && s <= 0xdf) { hAudio = packetPid(p); break; } }
-  if (vAudio === null || hAudio === null) throw new Error('remux-audio-pid-not-found');
+  if (vAudio === null || (huBuf && hAudio === null)) throw new Error('remux-audio-pid-not-found');
   const groups = [];
   for (const p of hPk) {
     if (packetPid(p) !== hAudio) continue;
@@ -168,11 +177,103 @@ function validateRemuxedSegment(buf, huBuf) {
   }
   if (syncOk !== Math.floor(buf.length / 188)) return false;
   if (pcrPids.size !== 1) return false;
+  if (!huBuf) {
+    // Video-only tail segment: video PES present, no audio PES retained.
+    const av = tsHasAv(buf);
+    return av.v && !av.a && tsAudioPts(buf).length === 0;
+  }
   const a = tsAudioPts(buf), b = tsAudioPts(huBuf);
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
-function ptsEqual(a, b) {
-  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.length > 0 && a.every((v, i) => v === b[i]);
+
+// --- Scored audio-language classification ---------------------------------
+// Segment 0 of every variant/rendition starts at the same presentation
+// origin (the first audio PTS is identical across all three in every
+// verified episode), so PES index i is the corresponding timestamp in
+// each list. Later segments are NOT used: rendition segment boundaries
+// drift apart, so index correspondence there compares unrelated times.
+//
+// Scoring is by exact PTS equality plus a winning margin, deliberately
+// with no tolerance window: in E02/E04/S27 the HU and EN rendition grids
+// differ by only 15–76 ticks (<1ms) at most samples, so any tolerance
+// >=1ms would make the Hungarian track score as well as the English one
+// and destroy discrimination. Deviating PES (e.g. S28E05's third PES,
+// ~6269 ticks / 70ms from English; E01/E05 later PES, ~2090 ticks) do
+// not veto classification — they simply do not score — which is how
+// small deviations are tolerated without treating tracks as identical.
+//
+// Thresholds (validated against the six live episodes, segment-0 exact
+// scores HU/EN): a winner needs >=3 exact matches and a margin of >=2
+// over the loser, over at least 3 common corresponding pairs.
+//  - S28E01 EN 3 vs HU 1 (margin 2) -> remux (works on LG today)
+//  - S28E02 EN 7 vs HU 1 -> remux (works today)
+//  - S28E03 HU 7 vs EN 1 -> muxed-hu (works today)
+//  - S28E04 EN 7 vs HU 1 -> remux (works today)
+//  - S28E05 EN 3 vs HU 1 (margin 2) -> remux (the fixed case; the
+//    loser's single exact match is the common first PTS at index 0,
+//    shared by all renditions, so the margin counts the discriminating
+//    PES: EN matches at indices 1 and 3, HU at none beyond index 0)
+//  - S27E01 EN 7 vs HU 1 -> EN verdict, but held to fallback by the
+//    segment-alignment rules in prepareStreamRuby (see below).
+// Ties, near-ties (margin <2) and <3 common pairs are ambiguous or
+// insufficient evidence and never classify. Segment 0 carries 7–10
+// usable PES per rendition in the verified encodes (cap 32 above), so
+// >=8 are sampled whenever the encode provides them.
+const PTS_MIN_SAMPLES = 3;
+const PTS_WIN_EXACT_MIN = 3;
+const PTS_WIN_MARGIN = 2;
+const PTS_NEAR_TICKS = 900; // 10ms at 90kHz; diagnostic only, never decisive
+function ptsScore(vPts, rPts, n) {
+  let exact = 0, near = 0;
+  for (let i = 0; i < n; i++) {
+    if (vPts[i] === rPts[i]) exact++;
+    else if (Math.abs(vPts[i] - rPts[i]) <= PTS_NEAR_TICKS) near++;
+  }
+  return { exact, near };
+}
+function classifyAudioPts(vPts, hPts, ePts) {
+  if (!Array.isArray(vPts) || !Array.isArray(hPts) || !Array.isArray(ePts)) return null;
+  const n = Math.min(vPts.length, hPts.length, ePts.length);
+  if (n < PTS_MIN_SAMPLES) return null;
+  const hs = ptsScore(vPts, hPts, n);
+  const es = ptsScore(vPts, ePts, n);
+  if (hs.exact >= PTS_WIN_EXACT_MIN && hs.exact - es.exact >= PTS_WIN_MARGIN) return 'hu';
+  if (es.exact >= PTS_WIN_EXACT_MIN && es.exact - hs.exact >= PTS_WIN_MARGIN) return 'en';
+  return null;
+}
+
+// Segment-count alignment for remux. A one-segment Hungarian shortfall
+// is tolerated only when the variant's final segment is a genuine tail
+// segment carrying at least 0.5s of programme (S28E05: final EXTINF
+// 1.031s, no Hungarian counterpart — the tail-truncation shape this
+// allowance exists for). Sub-0.5s final entries (S27E01: 0.05s) mark a
+// differently-segmented rendition family, not a tail truncation, and
+// keep the legacy fallback; this guard is what preserves S27 behaviour.
+const TAIL_MIN_DURATION_S = 0.5;
+function finalSegmentTailAllowance(playlistText) {
+  const durs = [...String(playlistText || '').matchAll(/#EXTINF:([\d.]+)/g)].map((m) => parseFloat(m[1]));
+  if (!durs.length) return false;
+  return durs[durs.length - 1] >= TAIL_MIN_DURATION_S;
+}
+
+// StreamRuby segment URIs carry their sequence number (seg-<n>-…).
+// When both playlists use that shape, Hungarian segment i must carry
+// the same number as variant segment i; a missing middle segment
+// shifts every later number and is rejected here. The numbers are used
+// only as a structural alignment check — never to infer language. When
+// the shape is absent the check is unverifiable and passes, leaving
+// the segment-count rules above to govern.
+function segmentSequenceNumber(uri) {
+  const base = String(uri || '').split(/[?#]/)[0].split('/').pop() || '';
+  const m = base.match(/^seg-(\d+)(?:-|$)/);
+  return m ? parseInt(m[1], 10) : null;
+}
+function segmentSequenceAligned(variantSegs, huSegs) {
+  const vn = variantSegs.map(segmentSequenceNumber);
+  const hn = huSegs.map(segmentSequenceNumber);
+  if (vn.some((x) => x === null) || hn.some((x) => x === null)) return true;
+  for (let i = 0; i < hn.length; i++) if (hn[i] !== vn[i]) return false;
+  return true;
 }
 
 // --- Proxy sessions (server-side; signed URLs never leave the server) ---
@@ -238,7 +339,13 @@ async function handleRubyProxy(req, res) {
   const n = Number(sm[2]);
   const vRel = sess && sess.variantSegs[n];
   const hRel = sess && sess.mode === 'remux' ? sess.huSegs[n] : null;
-  if (!sess || !vRel || (sess.mode === 'remux' && !hRel) || Date.now() - sess.created > 2 * 60 * 60 * 1000) {
+  // Missing final Hungarian segment (remux classified with a one-segment
+  // Hungarian shortfall): serve the variant segment video-only — its
+  // audio is dropped, never replaced with English audio.
+  const huTailMissing = !!sess && sess.mode === 'remux' && !hRel && !!vRel &&
+    Array.isArray(sess.huSegs) && n === sess.huSegs.length &&
+    sess.variantSegs.length === sess.huSegs.length + 1;
+  if (!sess || !vRel || (sess.mode === 'remux' && !hRel && !huTailMissing) || Date.now() - sess.created > 2 * 60 * 60 * 1000) {
     sendText(410, 'diag session expired - refresh stream list'); return true;
   }
   sess.created = Date.now();
@@ -250,16 +357,24 @@ async function handleRubyProxy(req, res) {
     let out;
     let upstreamType = null;
     if (sess.mode === 'remux') {
-      const hUrl = new URL(hRel, sess.huUrl).href;
-      const [vr, hr] = await Promise.all([
-        fetch(vUrl, { headers: sess.headers, signal: ctrl.signal }),
-        fetch(hUrl, { headers: sess.headers, signal: ctrl.signal })
-      ]);
-      if (vr.status !== 200 || hr.status !== 200) throw new Error(`upstream-${vr.status}/${hr.status}`);
-      const vBuf = Buffer.from(await vr.arrayBuffer());
-      const hBuf = Buffer.from(await hr.arrayBuffer());
-      out = remuxSegment(vBuf, hBuf);
-      if (!validateRemuxedSegment(out, hBuf)) throw new Error('remux-validation-failed');
+      if (huTailMissing) {
+        const vr = await fetch(vUrl, { headers: sess.headers, signal: ctrl.signal });
+        if (vr.status !== 200) throw new Error(`upstream-${vr.status}`);
+        const vBuf = Buffer.from(await vr.arrayBuffer());
+        out = remuxSegment(vBuf, null);
+        if (!validateRemuxedSegment(out, null)) throw new Error('remux-validation-failed');
+      } else {
+        const hUrl = new URL(hRel, sess.huUrl).href;
+        const [vr, hr] = await Promise.all([
+          fetch(vUrl, { headers: sess.headers, signal: ctrl.signal }),
+          fetch(hUrl, { headers: sess.headers, signal: ctrl.signal })
+        ]);
+        if (vr.status !== 200 || hr.status !== 200) throw new Error(`upstream-${vr.status}/${hr.status}`);
+        const vBuf = Buffer.from(await vr.arrayBuffer());
+        const hBuf = Buffer.from(await hr.arrayBuffer());
+        out = remuxSegment(vBuf, hBuf);
+        if (!validateRemuxedSegment(out, hBuf)) throw new Error('remux-validation-failed');
+      }
     } else {
       // muxed-hu passthrough: stream segment without buffering it whole.
       const hh = { ...sess.headers };
@@ -373,16 +488,23 @@ async function prepareStreamRuby(embedUrl) {
     const vPts = tsAudioPts(vseg.buf);
     const hPts = tsAudioPts(hseg.buf);
     const ePts = tsAudioPts(eseg.buf);
-    if (ptsEqual(vPts, hPts) && !ptsEqual(vPts, ePts)) {
+    const verdict = classifyAudioPts(vPts, hPts, ePts);
+    if (verdict === 'hu') {
       return { mode: 'muxed-hu', ...base, variantUrl, variantSegs: vseg.segs };
     }
-    if (ptsEqual(vPts, ePts) && vseg.segs.length === hseg.segs.length && vseg.segs.length > 0) {
-      try {
-        const remux0 = remuxSegment(vseg.buf, hseg.buf);
-        if (validateRemuxedSegment(remux0, hseg.buf)) {
-          return { mode: 'remux', ...base, variantUrl, variantSegs: vseg.segs, huUrl, huSegs: hseg.segs };
-        }
-      } catch {}
+    if (verdict === 'en') {
+      const vCount = vseg.segs.length;
+      const hCount = hseg.segs.length;
+      const countOk = vCount > 0 && (hCount === vCount ||
+        (hCount === vCount - 1 && finalSegmentTailAllowance(vseg.playlistText)));
+      if (countOk && segmentSequenceAligned(vseg.segs, hseg.segs)) {
+        try {
+          const remux0 = remuxSegment(vseg.buf, hseg.buf);
+          if (validateRemuxedSegment(remux0, hseg.buf)) {
+            return { mode: 'remux', ...base, variantUrl, variantSegs: vseg.segs, huUrl, huSegs: hseg.segs };
+          }
+        } catch {}
+      }
     }
     return { mode: 'fallback', ...base };
   } catch {
@@ -398,6 +520,9 @@ module.exports = {
   tsHasAv,
   remuxSegment,
   validateRemuxedSegment,
+  classifyAudioPts,
+  segmentSequenceAligned,
+  finalSegmentTailAllowance,
   registerRubySession,
   handleRubyProxy,
   resolveProxyBase,
