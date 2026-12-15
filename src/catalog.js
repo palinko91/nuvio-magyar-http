@@ -18,6 +18,7 @@ const { fetchCatalogItems, rotateWeekly } = require('./catalogs');
 const { getOnlineStreamChannels, getOnlineStreamMeta } = require('./scrapers/onlinestream');
 const { getChannelEpg, formatEpgMetaText } = require('./epg');
 const { createBoundedCache } = require('./cache');
+const { safeFetchText, safeFetchBytes } = require('./utils/safeFetch');
 
 const HUNGARIAN_CLASSIC_SERIES_IDS = new Set([
   'tt0154077', 'tt0861751', 'tt0129719', 'tt0056789', 'tt0136650',
@@ -316,13 +317,18 @@ async function executeMultiSourceSearch(type, query) {
   }
 
   // Parallel multi-source search: TMDB (HU metadata), Cinemeta (IMDb catalog), JobbMintATV, NetMozi, Sorozat.cc
+  // Phase 11K (Agent A): track per-source failure so a partially-failed
+  // aggregate is flagged (_partialSearch) and cached at the short TTL
+  // instead of hiding a transiently-dead source for a full hour.
+  let anySourceFailed = false;
+  const trackSource = (p) => Promise.resolve(p).then(v => (Array.isArray(v) ? v : [])).catch(() => { anySourceFailed = true; return []; });
   try {
     const [tmdbList, cinemetaList, jobbList, netmoziList, sorozatccList] = await Promise.all([
-      searchTmdb(cleanQuery, type).catch(() => []),
-      searchCinemeta(cleanQuery, type).catch(() => []),
-      searchJobbMintAtv(cleanQuery, type).catch(() => []),
-      searchNetMozi(cleanQuery, type).catch(() => []),
-      searchSorozatCcCatalog(cleanQuery, type).catch(() => [])
+      trackSource(searchTmdb(cleanQuery, type)),
+      trackSource(searchCinemeta(cleanQuery, type)),
+      trackSource(searchJobbMintAtv(cleanQuery, type)),
+      trackSource(searchNetMozi(cleanQuery, type)),
+      trackSource(searchSorozatCcCatalog(cleanQuery, type))
     ]);
 
     for (const item of [...tmdbList, ...cinemetaList, ...jobbList]) {
@@ -363,6 +369,9 @@ async function executeMultiSourceSearch(type, query) {
     });
   }
 
+  if (anySourceFailed && results.length > 0) {
+    try { Object.defineProperty(results, '_partialSearch', { value: true, enumerable: false }); } catch {}
+  }
   return results;
 }
 
@@ -472,7 +481,10 @@ async function searchCatalog(type, query, catalogId = null, extra = {}) {
       cacheKey,
       () => catalogLimiter.run(runUncachedCatalog),
       {
-        ttlMs: (arr) => (Array.isArray(arr) && arr.length > 0 ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_CACHE_TTL_MS),
+        // Phase 11K: partially-failed aggregates get the short TTL so
+        // a transiently-dead source is retried soon (mirrors the VOD
+        // partial-TTL policy in addon.js).
+        ttlMs: (arr) => (Array.isArray(arr) && arr.length > 0 && !arr._partialSearch ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_CACHE_TTL_MS),
         shouldCache: (arr) => Array.isArray(arr)
       }
     );
@@ -594,9 +606,11 @@ async function searchCinemeta(cleanQuery, type) {
 async function searchJobbMintAtv(cleanQuery, type) {
   try {
     const jobbUrl = `https://jobbmintatv.org/ajax.php?keres=${encodeURIComponent(normalize(cleanQuery))}`;
-    const jRes = await fetch(jobbUrl, {
+    // Phase 11H: migrated to safeFetch (pinned, capped), site-host allowlist.
+    const jRes = await safeFetchBytes(jobbUrl, {
       headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(2500)
+      timeoutMs: 2500, maxBytes: 4 * 1024 * 1024,
+      allowedHosts: ['jobbmintatv.org']
     });
     if (!jRes.ok) return [];
     const buf = await jRes.arrayBuffer();
@@ -614,7 +628,14 @@ async function searchJobbMintAtv(cleanQuery, type) {
 
     const items = await Promise.all(links.slice(0, 4).map(async (item) => {
       try {
-        const pageRes = await fetch(item.url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(2000) });
+        // Phase 11H: candidate hrefs are upstream HTML — safeFetch pinned
+        // + JobbMintATV host allowlist (mirrors the scraper migration;
+        // off-host candidates fail closed instead of being fetched).
+        const pageRes = await safeFetchText(item.url, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          timeoutMs: 2000, maxBytes: 4 * 1024 * 1024,
+          allowedHosts: ['jobbmintatv.org', 'jobbmintatv.pro']
+        });
         if (!pageRes.ok) return null;
         const pHtml = await pageRes.text();
         const imdbMatch = pHtml.match(/imdb\.com\/title\/(tt\d+)/i) || pHtml.match(/\[imdb:(tt\d+)\]/i);
@@ -757,8 +778,8 @@ function mergeSorozatCcEpisodes(cinemetaMeta, epData) {
   let added = 0;
   for (const eps of Object.values(epData.seasons)) {
     for (const e of eps || []) {
-      const sNum = Number(e.season);
-      const epNum = Number(e.episode);
+      const sNum = e.season != null && e.season !== '' ? Number(e.season) : NaN;
+      const epNum = e.episode != null && e.episode !== '' ? Number(e.episode) : NaN;
       if (!Number.isFinite(sNum) || !Number.isFinite(epNum)) continue;
       const k = `${sNum}:${epNum}`;
       if (have.has(k)) continue;
@@ -768,7 +789,7 @@ function mergeSorozatCcEpisodes(cinemetaMeta, epData) {
         title: String(e.name || e.title || `${epNum}. rész`),
         season: sNum,
         episode: epNum,
-        released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString(),
+        released: new Date(Date.UTC(2020, (((((sNum - 1) % 12) + 12) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString(),
         overview: String(e.overview || ''),
         thumbnail: String(e.thumbnail || '')
       });
@@ -870,9 +891,9 @@ async function fetchMetaUncached(type, id, baseHost) {
 
     if (progData && progData.seasons && Object.keys(progData.seasons).length > 0) {
       const allVideos = Object.values(progData.seasons || {}).flat().map(e => {
-        const sNum = Math.max(1, Number(e.season) || 1);
+        const sNum = (e.season != null && Number.isFinite(Number(e.season)) ? Number(e.season) : 1);
         const epNum = Math.max(1, Number(e.episode) || 1);
-        const relDate = new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString();
+        const relDate = new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString();
         return {
           id: `${cleanProgramId}:${sNum}:${epNum}`,
           title: String(e.name || e.title || `${epNum}. rész`),
@@ -950,14 +971,14 @@ async function fetchMetaUncached(type, id, baseHost) {
             releaseInfo: epData.year,
             genres: epData.genres,
             videos: Object.values(epData.seasons || {}).flat().map(e => {
-              const sNum = Math.max(1, Number(e.season) || 1);
+              const sNum = (e.season != null && Number.isFinite(Number(e.season)) ? Number(e.season) : 1);
               const epNum = Math.max(1, Number(e.episode) || 1);
               return {
                 id: e.id,
                 title: String(e.name || e.title || `${epNum}. rész`),
                 season: sNum,
                 episode: epNum,
-                released: new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
+                released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
                 overview: String(e.overview || ''),
                 thumbnail: String(e.thumbnail || epData.poster || '')
               };
@@ -993,7 +1014,7 @@ async function fetchMetaUncached(type, id, baseHost) {
           title: String(e.name || e.title || `${epNum}. rész`),
           season: sNum,
           episode: epNum,
-          released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString(),
+          released: new Date(Date.UTC(2020, (((((sNum - 1) % 12) + 12) % 12) + 12) % 12, Math.min(28, Math.max(1, epNum)), 12, 0, 0)).toISOString(),
           overview: String(e.overview || ''),
           thumbnail: String(e.thumbnail || epData.poster || '')
         };
@@ -1062,14 +1083,14 @@ async function fetchMetaUncached(type, id, baseHost) {
         const seriesData = await getSeriesEpisodes(id);
         if (seriesData && seriesData.seasons) {
           const allVids = Object.values(seriesData.seasons || {}).flat().map(e => {
-            const sNum = Math.max(1, Number(e.season) || 1);
+            const sNum = (e.season != null && Number.isFinite(Number(e.season)) ? Number(e.season) : 1);
             const epNum = Math.max(1, Number(e.episode) || 1);
             return {
               id: e.id,
               title: String(e.name || e.title || `${epNum}. rész`),
               season: sNum,
               episode: epNum,
-              released: new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
+              released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
               overview: String(e.overview || ''),
               thumbnail: String(e.thumbnail || seriesData.poster || '')
             };
@@ -1184,7 +1205,7 @@ async function fetchMetaUncached(type, id, baseHost) {
                       title: `${s.season_number}. évad ${ep}. rész`,
                       season: s.season_number,
                       episode: ep,
-                      released: new Date(Date.UTC(2020, (s.season_number - 1) % 12, Math.min(28, ep), 12, 0, 0)).toISOString(),
+                      released: new Date(Date.UTC(2020, (((s.season_number - 1) % 12) + 12) % 12, Math.min(28, ep), 12, 0, 0)).toISOString(),
                       thumbnail: background
                     });
                   }
@@ -1204,14 +1225,14 @@ async function fetchMetaUncached(type, id, baseHost) {
       const seriesData = await getSeriesEpisodes(id);
       if (seriesData) {
         const allVids = Object.values(seriesData.seasons || {}).flat().map(e => {
-          const sNum = Math.max(1, Number(e.season) || 1);
+          const sNum = (e.season != null && Number.isFinite(Number(e.season)) ? Number(e.season) : 1);
           const epNum = Math.max(1, Number(e.episode) || 1);
           return {
             id: e.id,
             title: String(e.name || e.title || `${epNum}. rész`),
             season: sNum,
             episode: epNum,
-            released: new Date(Date.UTC(2020, (sNum - 1) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
+            released: new Date(Date.UTC(2020, (((sNum - 1) % 12) + 12) % 12, Math.min(28, epNum), 12, 0, 0)).toISOString(),
             overview: String(e.overview || ''),
             thumbnail: String(e.thumbnail || seriesData.poster || '')
           };
@@ -1236,10 +1257,24 @@ async function fetchMetaUncached(type, id, baseHost) {
   return null;
 }
 
+// Phase 11K (Agent A): NetMozi-verification generation rolls (addon.js)
+// must also drop meta/search caches assembled while the session was
+// unverified — otherwise a stub/empty meta can sit for 6 h. The cache
+// epoch guard prevents in-flight pre-roll loads from repopulating.
+function invalidateCatalogCaches() {
+  try { CATALOG_SEARCH_CACHE.clear(); } catch {}
+  try { VOD_META_CACHE.clear(); } catch {}
+  // Phase 11M (Agent F D1): identity caches too — a guessed/pre-roll
+  // title must not survive the verification roll for 6 h.
+  try { require('./utils/meta').clearMetaCaches(); } catch {}
+}
+
 module.exports = {
   searchCatalog,
   getMeta,
   HUNGARIAN_CLASSIC_SERIES_IDS,
   mergeSorozatCcEpisodes,
-  vodMetaTtlMs
+  vodMetaTtlMs,
+  invalidateCatalogCaches,
+  _partialSearchTtlMs: SEARCH_EMPTY_CACHE_TTL_MS
 };

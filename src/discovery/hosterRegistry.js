@@ -10,7 +10,7 @@
  * Statuses: impl_verified | impl_unverified | dead_suspected |
  * intentionally_unsupported | unimplemented | probe_required | absent
  */
-const { canonicalHost } = require('./canonical');
+const { canonicalHost, registrableDomain } = require('./canonical');
 
 function entry(o) {
   return Object.assign({
@@ -284,11 +284,13 @@ function hostMatches(hoster, host) {
     const pat = String(d).toLowerCase();
     if (!pat) continue;
     if (pat.includes('*')) {
-      const base = pat.replace(/\.\*$/, '').replace('*', '');
-      if (h === base || h.endsWith('.' + base) || h.startsWith(base + '.') || h.includes(base)) {
-        // wildcard entries like rpmstream.live are exact-ish; substrings handled below
-        if (h === base || h.endsWith('.' + base) || h.startsWith(base + '.')) return true;
-      }
+      // Phase 11I (2E parity): wildcard `<name>.*` entries match on the
+      // registrable SLD only. Previously `h.startsWith(base + '.')`
+      // accepted suffix hosts like `filemoon.attacker.example`.
+      const base = pat.replace(/\.?\*$/, '').replace('*', '');
+      const reg = registrableDomain(h);
+      const sld = reg.split('.')[0];
+      if (sld === base) return true;
       continue;
     }
     if (h === pat || h.endsWith('.' + pat)) return true;
@@ -315,13 +317,25 @@ function classifyHosterUrl(rawUrl) {
   let u;
   try { u = new URL(rawUrl.startsWith('//') ? 'https:' + rawUrl : rawUrl); } catch { return { hosterId: null, kind: 'unknown', canonicalHost: null, via: 'unparseable' }; }
   const host = canonicalHost(u.href);
-  const lower = u.href.toLowerCase();
-  if (DOWNLOAD_ONLY.some(p => lower.includes(p.replace(/\.$/, '.')) || host.includes(p.replace(/\.$/, '')))) {
+  // Phase 11H (Agent D W7/W9): download-only and media-extension checks
+  // use PARSED parts only — hostname for the download list, pathname
+  // for media extensions. Previously whole-href substrings meant
+  // `?file=x.mp4` counted as an MP4 and a hoster name in a query param
+  // counted as that hoster.
+  const hostLabels = host.split('.').filter(Boolean);
+  const isDownloadOnlyHostName = DOWNLOAD_ONLY.some(p => {
+    const pat = p.replace(/\.$/, '').toLowerCase();
+    if (pat.includes('.')) return host === pat || host.endsWith('.' + pat);
+    return hostLabels.includes(pat);
+  });
+  if (isDownloadOnlyHostName) {
     return { hosterId: null, kind: 'download-only', canonicalHost: host, via: 'download-only list' };
   }
-  if (/\.mpd(\?|$)/i.test(lower)) return { hosterId: null, kind: 'media-endpoint', mediaFormat: 'dash', canonicalHost: host, via: 'path .mpd (no prod handling)' };
-  if (/\.m3u8(\?|$)/i.test(lower)) return { hosterId: 'direct-media', kind: 'media-endpoint', mediaFormat: 'hls', canonicalHost: host, via: 'path .m3u8' };
-  if (/\.mp4(\?|$)/i.test(lower)) return { hosterId: 'direct-media', kind: 'media-endpoint', mediaFormat: 'mp4', canonicalHost: host, via: 'path .mp4' };
+  let pathDec = u.pathname || '';
+  try { pathDec = decodeURIComponent(pathDec); } catch {}
+  if (/\.mpd$/i.test(pathDec)) return { hosterId: null, kind: 'media-endpoint', mediaFormat: 'dash', canonicalHost: host, via: 'path .mpd (no prod handling)' };
+  if (/\.m3u8$/i.test(pathDec)) return { hosterId: 'direct-media', kind: 'media-endpoint', mediaFormat: 'hls', canonicalHost: host, via: 'path .m3u8' };
+  if (/\.mp4$/i.test(pathDec)) return { hosterId: 'direct-media', kind: 'media-endpoint', mediaFormat: 'mp4', canonicalHost: host, via: 'path .mp4' };
   const matched = HOSTERS.filter(h => hostMatches(h, host));
   if (!matched.length) return { hosterId: null, kind: 'unknown', canonicalHost: host, via: 'no registry match' };
   // production priority wins (lowest priority number = first in dispatcher);

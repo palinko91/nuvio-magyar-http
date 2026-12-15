@@ -157,3 +157,28 @@ No live requests were sent in 11E.
 > paths for other hosters (StreamRuby seg0, Vidmoly probe, RPM master
 > probe) remain unmigrated — see [scraper-security-matrix.md](./scraper-security-matrix.md).
 > No hoster support status changed in 11F.
+
+## Phase 11H security update (2026-12-15, offline-first)
+
+No hoster support status changed in 11H; no live verification performed.
+Security-relevant changes only:
+
+- **OK.ru (filmezek copy):** embed fetch pinned to ok.ru; `ondemandHls`
+  + `hlsManifestUrl` manifest fetches migrated to pinned safeFetch
+  (no allowlist — manifest CDN hosts not enumerable offline);
+  caller-IP XFF forwarding to embed/manifest hosts **deleted**.
+  IP-locked/heavy-throttle behavior documented in code is unchanged;
+  whether OK.ru still resolves without XFF needs live re-verification
+  (forbidden this phase) — treat OK.ru rows as offline-only until then.
+- **httpRequest consumers (vTube/Byse/Vidara/MixDrop/LuluVid via
+  netmozi_hosters):** transport DNS-pinned in place (SNI/Host
+  preserved, any-port/http semantics and POST-redirect body-resend
+  unchanged); abort listener leak fixed. Payload URLs remain
+  emitted-not-fetched.
+- **cfRequest consumers (sorozatcc/sorozatok_net):** DNS pinning with
+  ordered-address fallback; fingerprint unchanged.
+- Discovery-side only (no production claim): DASH/HLS validation now
+  flags unsafe manifest refs; static player pipeline added under
+  `src/discovery/` (not wired into production dispatch).
+  Hungarian-audio evidence unchanged everywhere (`pts` StreamRuby only;
+  no new `inband`/`rendition` producers).

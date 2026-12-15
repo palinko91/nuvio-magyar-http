@@ -31,15 +31,23 @@
 const { Readable } = require('node:stream');
 const { combineSignal } = require('./deadline');
 const { safeFetchText, safeFetchBytes, getSafeFetcher } = require('./safeFetch');
+const { noteReason, reasonForHttpStatus, diagFromErr } = require('./scraper_status');
 
 const RUBY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const RUBY_HEADERS = { 'User-Agent': RUBY_UA, 'Accept-Language': '*' };
-const FETCH_TIMEOUT_MS = 8000;
+// Phase 11K consolidation: `let` + test setter so the muxed-passthrough
+// timeout semantics (connect budget vs streaming stall budget) can be
+// exercised deterministically offline. Production never calls the setter.
+let FETCH_TIMEOUT_MS = 8000;
+function _setFetchTimeoutMsForTests(ms) {
+  if (Number.isFinite(ms) && ms > 0) FETCH_TIMEOUT_MS = ms;
+}
 
 function parseMasterPlaylists(text) {
   const lines = String(text || '').split(/\r?\n/);
   const variants = [];
   const renditions = {};
+  const audioRenditions = [];
   for (let i = 0; i < lines.length; i++) {
     const sm = lines[i].match(/^#EXT-X-STREAM-INF:(.*)$/);
     if (sm && lines[i + 1] && !lines[i + 1].startsWith('#')) {
@@ -49,23 +57,32 @@ function parseMasterPlaylists(text) {
         uri: lines[i + 1].trim(),
         width: parseInt(res[1], 10) || 0,
         height: parseInt(res[2], 10) || 0,
-        bandwidth: parseInt((sm[1].match(/BANDWIDTH=(\d+)/) || [])[1], 10) || 0
+        bandwidth: parseInt((sm[1].match(/BANDWIDTH=(\d+)/) || [])[1], 10) || 0,
+        audioGroup: (sm[1].match(/AUDIO="([^"]+)"/) || [])[1] || ''
       });
     }
     if (lines[i].startsWith('#EXT-X-MEDIA:')) {
       const type = (lines[i].match(/TYPE=([A-Z]+)/) || [])[1] || '';
       const lang = ((lines[i].match(/LANGUAGE="([^"]+)"/) || [])[1] || '').toLowerCase();
       const name = ((lines[i].match(/NAME="([^"]+)"/) || [])[1] || '').toLowerCase();
+      const group = (lines[i].match(/GROUP-ID="([^"]+)"/) || [])[1] || '';
       const uri = (lines[i].match(/URI="([^"]+)"/) || [])[1] || '';
       if (type === 'AUDIO' && uri) {
-        // Phase 9 (B10): ISO-639-2 codes hun/eng are valid LANGUAGE values.
-        const key = (lang === 'hu' || lang === 'hun' || name === 'magyar' || name === 'hungarian') ? 'hu'
-          : (lang === 'en' || lang === 'eng' || name === 'english') ? 'en' : null;
-        if (key && !renditions[key]) renditions[key] = { uri, lang, name };
+        // Phase 11K (Agents B/C): candidate identity is keyed on the
+        // LANGUAGE attribute ONLY. A NAME="magyar" rendition without
+        // LANGUAGE is not evidence of Hungarian audio — keying on it
+        // could invert the HU/EN candidates before PTS ever runs and
+        // mint a false 'pts' label. ISO-639-2 hun/eng remain valid.
+        const key = (lang === 'hu' || lang === 'hun') ? 'hu'
+          : (lang === 'en' || lang === 'eng') ? 'en' : null;
+        if (key) {
+          audioRenditions.push({ uri, lang, name, group, langKey: key });
+          if (!renditions[key]) renditions[key] = { uri, lang, name, group };
+        }
       }
     }
   }
-  return { variants, renditions };
+  return { variants, renditions, audioRenditions };
 }
 
 function tsPackets(buf) {
@@ -283,29 +300,198 @@ function segmentSequenceAligned(variantSegs, huSegs) {
 const rubySessions = new Map();
 function pruneRubySessions() {
   const now = Date.now();
-  for (const [k, s] of rubySessions) if (now - s.created > 2 * 60 * 60 * 1000) rubySessions.delete(k);
+  for (const [k, s] of rubySessions) if (now - s.created > 2 * 60 * 60 * 1000 && !s._remintPromise) rubySessions.delete(k);
   // Phase 9 (soak): prune runs before insert, so bound at >=cap to
   // never exceed 100 sessions (previously stabilized at 101).
-  while (rubySessions.size >= 100) rubySessions.delete(rubySessions.keys().next().value);
+  // Phase 11N: bounded single pass — evict the first session without
+  // a re-mint in flight. (11M rotated candidates in a while loop that
+  // never terminated when ALL sessions had remints in flight.)
+  if (rubySessions.size >= 100) {
+    for (const k of [...rubySessions.keys()]) {
+      if (rubySessions.size < 100) break;
+      const s = rubySessions.get(k);
+      if (s && s._remintPromise) continue;
+      rubySessions.delete(k);
+    }
+  }
 }
 function registerRubySession(session) {
+  // Phase 11O Batch D: post-prepare dedup. Reuse an existing live
+  // session only when mode AND refUrl (post-redirect finalUrl from
+  // prepare, verbatim — never normalized by stripping query) match.
+  // Lookup runs BEFORE prune so cap-eviction cannot delete the very
+  // session about to be reused. A hit returns the SAME session
+  // object (remint single-flight identity preserved) and touches
+  // LRU order without refreshing `created` (no resurrection).
+  if (session && session.refUrl) {
+    const now = Date.now();
+    const segSig = (segs) => (Array.isArray(segs) ? segs.map(x => segmentSequenceNumber(String(x || ''))).join(',') : '');
+    for (const [sid, s] of rubySessions) {
+      if (s.refUrl === session.refUrl && s.mode === session.mode && now - s.created <= 2 * 60 * 60 * 1000) {
+        // Phase 11P: verified-mode reuse requires identical segment
+        // sequence signature; re-segmentation under the same embed
+        // must mint a new sid instead of swapping positional arrays
+        // under a player holding index-based segment URLs.
+        if (s.mode !== 'fallback'
+          && (segSig(s.variantSegs) !== segSig(session.variantSegs) || segSig(s.huSegs) !== segSig(session.huSegs))) {
+          continue;
+        }
+        // Refresh signed-URL fields from the just-prepared decision
+        // (same object identity: remint single-flight state survives;
+        // fallback fbUrls/_fbIndex intentionally kept so held indices
+        // stay valid via URL dedupe). Without this, reuse would serve
+        // the old session's stale URLs and burn the remint throttle
+        // on the next playlist fetch.
+        if (s.mode === 'fallback') {
+          if (session.masterUrl) s.masterUrl = session.masterUrl;
+        } else {
+          s.variantUrl = session.variantUrl;
+          s.variantSegs = session.variantSegs;
+          s.huUrl = session.huUrl || null;
+          s.huSegs = session.huSegs || null;
+          if (session.masterUrl) s.masterUrl = session.masterUrl;
+        }
+        rubySessions.delete(sid); rubySessions.set(sid, s);
+        return sid;
+      }
+    }
+  }
   pruneRubySessions();
-  const sid = cryptoRandomHex(6);
+  const sid = cryptoRandomHex(12);
   rubySessions.set(sid, { ...session, headers: { ...RUBY_HEADERS }, created: Date.now() });
   return sid;
 }
 function cryptoRandomHex(bytes) {
   return require('node:crypto').randomBytes(bytes).toString('hex');
 }
+// Phase 11K (Agent D): re-mint a proxy session in place when upstream
+// signed URLs expire. One attempt per 30 s per session; the session id
+// (already held by the player) stays valid. Verified sessions adopt
+// only verified verdicts (never silently downgrade). Phase 11M:
+// fallback sessions adopt fallback verdicts (fresh masterUrl) or an
+// upgrade to a verified mode; the shared promise runs signal-free
+// (one caller's disconnect must not abort the re-mint for all
+// waiters) and the 30 s throttle is stamped on settle, not before.
+const REMINT_MIN_INTERVAL_MS = 30000;
+async function tryRemintRubySession(sess, signal) {
+  try {
+    if (!sess || !sess.refUrl) return false;
+    if (sess._remintPromise) return sess._remintPromise;
+    const now = Date.now();
+    if (sess.lastRemintAt && now - sess.lastRemintAt < REMINT_MIN_INTERVAL_MS) return false;
+    sess._remintPromise = (async () => {
+      try {
+        const dec = await prepareStreamRuby(sess.refUrl, null);
+        if (!dec || !dec.masterUrl) return false;
+        if (sess.mode === 'fallback') {
+          // Phase 11N: adopt ONLY the fresh masterUrl. Switching a
+          // live fallback session to a verified mode strands every
+          // /proxy-ruby-fb index the player already holds (410s) and
+          // changes master->media playlist shape mid-playback.
+          sess.masterUrl = dec.masterUrl;
+          sess.fbUrls = [];
+          sess._fbIndex = new Map();
+          return true;
+        }
+        if (dec.mode !== 'muxed-hu' && dec.mode !== 'remux') {
+          return false;
+        }
+        sess.mode = dec.mode;
+        sess.masterUrl = dec.masterUrl;
+        sess.variantUrl = dec.variantUrl;
+        sess.variantSegs = dec.variantSegs;
+        sess.huUrl = dec.mode === 'remux' ? dec.huUrl : null;
+        sess.huSegs = dec.mode === 'remux' ? dec.huSegs : null;
+        sess.fbUrls = [];
+        sess._fbIndex = new Map();
+        return true;
+      } catch {
+        return false;
+      } finally {
+        sess._remintPromise = null;
+        sess.lastRemintAt = Date.now();
+      }
+    })();
+    return sess._remintPromise;
+  } catch {
+    return false;
+  }
+}
+// Phase 11K consolidation (Agent D §A): muxed-HU passthrough fetch with
+// SEPARATED budgets — FETCH_TIMEOUT_MS bounds connection+headers only
+// (cleared once response headers arrive); body streaming is bounded by
+// the caller's stall watchdog in the segment handler, not by a total
+// lifetime deadline that aborted legitimate slow segments at 8 s.
+function fetchMuxedSegment(url, headers, method, ctrlSignal) {
+  return new Promise((resolve, reject) => {
+    const ac = new AbortController();
+    let settled = false;
+    const timer = setTimeout(() => { try { ac.abort(); } catch {} }, FETCH_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+    const onAbort = () => { try { ac.abort(); } catch {} };
+    if (ctrlSignal) {
+      if (ctrlSignal.aborted) ac.abort();
+      else ctrlSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (ctrlSignal) { try { ctrlSignal.removeEventListener('abort', onAbort); } catch {} }
+      fn(v);
+    };
+    fetch(url, { method, headers, signal: ac.signal }).then(
+      up => done(resolve, up),
+      e => done(reject, e)
+    );
+  });
+}
 function resolveProxyBase(hostUrl) {
   const clean = (v) => String(v || '').trim().replace(/\/+$/, '');
   return clean(hostUrl) || clean(process.env.EXTERNAL_PROXY_URL) || clean(process.env.HOST_URL) || '';
 }
+// Phase 11M (Batch 2): fallback-mode sessions. The signed master is
+// fetched server-side with the exact mint pair; every URI line and
+// URI="…" attribute is rewritten to an indexed backend URL whose
+// target is stored in the session (append-only; cleared on re-mint).
+// Nested playlists served through those URLs are re-rewritten the
+// same way, so no segment ever needs client-side hoster headers.
+function rewriteFallbackPlaylist(body, baseUrl, sess, sid) {
+  if (!Array.isArray(sess.fbUrls)) sess.fbUrls = [];
+  if (!(sess._fbIndex instanceof Map)) sess._fbIndex = new Map();
+  const push = (uri) => {
+    const abs = new URL(uri, baseUrl);
+    if (abs.protocol !== 'http:' && abs.protocol !== 'https:') throw new Error('scheme');
+    const href = abs.href;
+    // Phase 11N: dedupe identical URLs so repeated playlist fetches
+    // do not grow fbUrls without bound; indices stay stable.
+    if (sess._fbIndex.has(href)) return `/proxy-ruby-fb/${sid}/${sess._fbIndex.get(href)}`;
+    if (sess.fbUrls.length >= 20000) throw new Error('fb-cap');
+    sess.fbUrls.push(href);
+    const idx = sess.fbUrls.length - 1;
+    sess._fbIndex.set(href, idx);
+    return `/proxy-ruby-fb/${sid}/${idx}`;
+  };
+  return body.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith('#')) {
+      try { return push(trimmed); } catch { return ''; }
+    }
+    if (line.startsWith('#') && /URI="[^"]+"/.test(line)) {
+      return line.replace(/URI="([^"]+)"/g, (m, uri) => {
+        try { return `URI="${push(uri)}"`; } catch { return 'URI=""'; }
+      });
+    }
+    return line;
+  }).join('\n');
+}
+
 async function handleRubyProxy(req, res) {
   const u = new URL(req.url, 'http://x');
   const pm = u.pathname.match(/^\/proxy-ruby\/([0-9a-f]+)\.m3u8$/);
   const sm = u.pathname.match(/^\/proxy-ruby-seg\/([0-9a-f]+)\/(\d+)$/);
-  if (!pm && !sm) return false;
+  const fm = u.pathname.match(/^\/proxy-ruby-fb\/([0-9a-f]+)\/(\d+)$/);
+  if (!pm && !sm && !fm) return false;
   const sendText = (code, text) => {
     // Phase 10 (D2): never write after the client is gone.
     if (res.writableEnded || res.destroyed) return;
@@ -322,7 +508,47 @@ async function handleRubyProxy(req, res) {
     const ctrl = new AbortController();
     res.on('close', () => { try { ctrl.abort(); } catch {} });
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
-    const up = await safeFetchText(sess.variantUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+    // Phase 11M: fallback-mode session — proxy the signed master
+    // itself (mint pair server-side), rewrite all child URIs.
+    if (sess.mode === 'fallback') {
+      let up = await safeFetchText(sess.masterUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+      if ((!up || (up.status !== 200 && up.status !== 206)) && method === 'GET' && await tryRemintRubySession(sess, ctrl.signal) && sess.mode === 'fallback') {
+        up = await safeFetchText(sess.masterUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+      }
+      if (!up || (up.status !== 200 && up.status !== 206)) { sendText(502, 'upstream playlist failed - refresh stream list'); return true; }
+      if (method === 'HEAD') {
+        const oh = { 'Content-Type': up.headers.get('content-type') || 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' };
+        if (up.headers.get('content-length')) oh['Content-Length'] = up.headers.get('content-length');
+        res.writeHead(up.status, oh); res.end(); return true;
+      }
+      let body = await up.text();
+      if (!body.trimStart().startsWith('#EXTM3U')) {
+        // Phase 11N: HTTP-200 error page (token expiry over 200) must
+        // not be rewritten and served as a playlist. Remint once.
+        if (method === 'GET' && await tryRemintRubySession(sess, ctrl.signal)) {
+          const up2 = await safeFetchText(sess.masterUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+          if (up2 && (up2.status === 200 || up2.status === 206)) {
+            const body2 = await up2.text();
+            if (body2.trimStart().startsWith('#EXTM3U')) {
+              const rewritten2 = rewriteFallbackPlaylist(body2, up2.url || sess.masterUrl, sess, pm[1]);
+              res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+              res.end(rewritten2);
+              return true;
+            }
+          }
+        }
+        sendText(502, 'upstream playlist failed - refresh stream list');
+        return true;
+      }
+      const rewritten = rewriteFallbackPlaylist(body, up.url || sess.masterUrl, sess, pm[1]);
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+      res.end(rewritten);
+      return true;
+    }
+    let up = await safeFetchText(sess.variantUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+    if ((!up || (up.status !== 200 && up.status !== 206)) && method === 'GET' && await tryRemintRubySession(sess, ctrl.signal)) {
+      up = await safeFetchText(sess.variantUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+    }
     if (!up || (up.status !== 200 && up.status !== 206)) { sendText(502, 'upstream playlist failed - refresh stream list'); return true; }
     if (method === 'HEAD') {
       const oh = { 'Content-Type': up.headers.get('content-type') || 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' };
@@ -330,20 +556,98 @@ async function handleRubyProxy(req, res) {
       res.writeHead(up.status, oh); res.end(); return true;
     }
     const body = await up.text();
+    // Phase 11K (Agent D): rewrite by POSITION, not exact-string match
+    // against the prepare-time snapshot (rotated signed query strings
+    // previously failed the match and leaked the upstream URL to the
+    // client with the wrong headers). The fetched playlist is also
+    // the freshest segment snapshot, so refresh variantSegs from it.
+    const segLines = [];
+    let segPos = 0;
     const rewritten = body.split(/\r?\n/).map((line) => {
-      if (line && !line.startsWith('#')) {
-        const idx = sess.variantSegs.indexOf(line.trim());
-        if (idx >= 0) return `/proxy-ruby-seg/${pm[1]}/${idx}`;
+      const trimmed = line.trim();
+      if (trimmed && !trimmed.startsWith('#')) {
+        segLines.push(trimmed);
+        return `/proxy-ruby-seg/${pm[1]}/${segPos++}`;
       }
-      if (/^#(EXT-X-MAP|EXT-X-KEY)/.test(line)) {
-        // Never leak a signed upstream URI from playlist tags.
-        return line.replace(/URI="[^"]+"/, 'URI=""');
+      if (line.startsWith('#') && /URI="[^"]+"/.test(line)) {
+        // Never leak a signed upstream URI from any playlist tag
+        // (MAP/KEY blanking already failed closed for fMP4/encrypted;
+        // EXT-X-MEDIA/PART/etc. now fail closed the same way).
+        return line.replace(/URI="[^"]+"/g, 'URI=""');
       }
       return line;
     }).join('\n');
+    if (segLines.length) sess.variantSegs = segLines;
     res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
     res.end(rewritten);
     return true;
+  }
+  if (fm) {
+    const sess = rubySessions.get(fm[1]);
+    const idx = Number(fm[2]);
+    if (!sess || sess.mode !== 'fallback' || !Array.isArray(sess.fbUrls) || !sess.fbUrls[idx]
+      || Date.now() - sess.created > 2 * 60 * 60 * 1000) {
+      sendText(410, 'diag session expired - refresh stream list'); return true;
+    }
+    sess.created = Date.now();
+    rubySessions.delete(fm[1]); rubySessions.set(fm[1], sess);
+    const ctrl = new AbortController();
+    res.on('close', () => { try { ctrl.abort(); } catch {} });
+    req.on('aborted', () => { try { ctrl.abort(); } catch {} });
+    try {
+      let r = await safeFetchBytes(sess.fbUrls[idx], { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
+      if (r.status !== 200 && r.status !== 206) {
+        // Renew the session in place so the player's next playlist
+        // fetch gets fresh signed URLs; this segment index is stale.
+        await tryRemintRubySession(sess, ctrl.signal);
+        sendText(502, 'upstream segment failed - refresh stream list');
+        return true;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      const head = buf.subarray(0, Math.min(buf.length, 64)).toString('utf8').trimStart();
+      if (head.startsWith('#EXTM3U')) {
+        // Nested variant/rendition playlist: rewrite recursively.
+        const text = buf.toString('utf8');
+        const rewritten = rewriteFallbackPlaylist(text, r.url || sess.fbUrls[idx], sess, fm[1]);
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+        if (req.method === 'HEAD') { res.end(); return true; }
+        res.end(rewritten);
+        return true;
+      }
+      // Media segment: serve buffered with strict single-Range slicing.
+      const range = req.headers.range;
+      let start = 0, end = buf.length - 1, partial = false;
+      if (range) {
+        const rm = String(range).match(/^bytes=(\d*)-(\d*)$/);
+        if (rm && (rm[1] !== '' || rm[2] !== '')) {
+          partial = true;
+          if (rm[1] === '' && rm[2] !== '') start = Math.max(0, buf.length - parseInt(rm[2], 10));
+          else { start = parseInt(rm[1], 10); if (rm[2] !== '') end = Math.min(buf.length - 1, parseInt(rm[2], 10)); }
+          if (!Number.isFinite(start) || !Number.isFinite(end)) { start = 0; end = buf.length - 1; partial = false; }
+        }
+      }
+      if (buf.length === 0 || start > end || start >= buf.length) {
+        if (buf.length === 0) { res.writeHead(200, { 'Content-Length': '0', 'Cache-Control': 'no-store' }); res.end(); return true; }
+        res.writeHead(416, { 'Content-Range': `bytes */${buf.length}`, 'Cache-Control': 'no-store' });
+        res.end(); return true;
+      }
+      const slice = partial ? buf.subarray(start, end + 1) : buf;
+      const ct = r.headers.get('content-type');
+      const outH = {
+        'Content-Type': ct || 'video/MP2T',
+        'Content-Length': String(slice.length),
+        'Cache-Control': 'no-store',
+        'Accept-Ranges': 'bytes'
+      };
+      if (partial) outH['Content-Range'] = `bytes ${start}-${end}/${buf.length}`;
+      res.writeHead(partial ? 206 : 200, outH);
+      if (req.method === 'HEAD') { res.end(); return true; }
+      res.end(slice);
+      return true;
+    } catch {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) sendText(502, 'upstream segment failed');
+      return true;
+    }
   }
   const sess = rubySessions.get(sm[1]);
   const n = Number(sm[2]);
@@ -369,17 +673,29 @@ async function handleRubyProxy(req, res) {
     let upstreamType = null;
     if (sess.mode === 'remux') {
       if (huTailMissing) {
-        const vr = await safeFetchBytes(vUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
+        let vr = await safeFetchBytes(vUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
+        if (vr.status !== 200 && await tryRemintRubySession(sess, ctrl.signal)) {
+          const vUrl2 = new URL(sess.variantSegs[n], sess.variantUrl).href;
+          vr = await safeFetchBytes(vUrl2, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
+        }
         if (vr.status !== 200) throw new Error(`upstream-${vr.status}`);
         const vBuf = Buffer.from(await vr.arrayBuffer());
         out = remuxSegment(vBuf, null);
         if (!validateRemuxedSegment(out, null)) throw new Error('remux-validation-failed');
       } else {
         const hUrl = new URL(hRel, sess.huUrl).href;
-        const [vr, hr] = await Promise.all([
+        let [vr, hr] = await Promise.all([
           safeFetchBytes(vUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 }),
           safeFetchBytes(hUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 })
         ]);
+        if ((vr.status !== 200 || hr.status !== 200) && await tryRemintRubySession(sess, ctrl.signal)) {
+          const vUrl2 = new URL(sess.variantSegs[n], sess.variantUrl).href;
+          const hUrl2 = new URL(sess.huSegs[n], sess.huUrl).href;
+          [vr, hr] = await Promise.all([
+            safeFetchBytes(vUrl2, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 }),
+            safeFetchBytes(hUrl2, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 })
+          ]);
+        }
         if (vr.status !== 200 || hr.status !== 200) throw new Error(`upstream-${vr.status}/${hr.status}`);
         const vBuf = Buffer.from(await vr.arrayBuffer());
         const hBuf = Buffer.from(await hr.arrayBuffer());
@@ -395,7 +711,12 @@ async function handleRubyProxy(req, res) {
       const hh = { ...sess.headers };
       if (req.headers.range) hh.Range = req.headers.range;
       const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
-      const up = await fetch(vUrl, { method, headers: hh, signal: combineSignal(ctrl.signal, FETCH_TIMEOUT_MS) });
+      let up = await fetchMuxedSegment(vUrl, hh, method, ctrl.signal);
+      if ((up.status !== 200 && up.status !== 206) && method === 'GET' && await tryRemintRubySession(sess, ctrl.signal)) {
+        const vUrl2 = new URL(sess.variantSegs[n], sess.variantUrl).href;
+        await getSafeFetcher().validateUrlAndDns(vUrl2, { signal: ctrl.signal });
+        up = await fetchMuxedSegment(vUrl2, hh, method, ctrl.signal);
+      }
       if (up.status !== 200 && up.status !== 206) { sendText(502, 'upstream segment failed'); return true; }
       const outH = { 'Cache-Control': 'no-store' };
       const ct = up.headers.get('content-type'); if (ct) outH['Content-Type'] = ct;
@@ -405,7 +726,20 @@ async function handleRubyProxy(req, res) {
       res.writeHead(up.status, outH);
       if (method === 'HEAD' || !up.body) { res.end(); return true; }
       const nodeStream = Readable.fromWeb(up.body);
-      nodeStream.on('error', () => { try { res.destroy(); } catch {} });
+      // Phase 11K consolidation: stall watchdog — while bytes keep
+      // flowing the segment may live arbitrarily long; silence for
+      // FETCH_TIMEOUT_MS destroys the stream (stalled connection
+      // protection without a total-lifetime deadline).
+      let stallTimer = null;
+      const armStall = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => { try { nodeStream.destroy(); } catch {} try { res.destroy(); } catch {} }, FETCH_TIMEOUT_MS);
+        if (stallTimer.unref) stallTimer.unref();
+      };
+      nodeStream.on('data', armStall);
+      nodeStream.on('end', () => { if (stallTimer) clearTimeout(stallTimer); });
+      armStall();
+      nodeStream.on('error', () => { if (stallTimer) clearTimeout(stallTimer); try { res.destroy(); } catch {} });
       // Phase 10 (D2): downstream disconnect destroys the upstream
       // stream explicitly (ctrl.abort above also cancels the fetch).
       res.once('close', () => { try { nodeStream.destroy(); } catch {} });
@@ -417,10 +751,14 @@ async function handleRubyProxy(req, res) {
     let start = 0, end = out.length - 1, partial = false;
     if (range) {
       const rm = String(range).match(/^bytes=(\d*)-(\d*)$/);
-      if (rm) {
+      // Phase 11K (Agent D): malformed ranges (bytes=-, bytes=) must
+      // not produce NaN slices/Content-Range — ignore the header and
+      // serve the full body (multi-range likewise falls back to 200).
+      if (rm && (rm[1] !== '' || rm[2] !== '')) {
         partial = true;
         if (rm[1] === '' && rm[2] !== '') start = Math.max(0, out.length - parseInt(rm[2], 10));
         else { start = parseInt(rm[1], 10); if (rm[2] !== '') end = Math.min(out.length - 1, parseInt(rm[2], 10)); }
+        if (!Number.isFinite(start) || !Number.isFinite(end)) { start = 0; end = out.length - 1; partial = false; }
       }
     }
     if (start > end || start >= out.length) {
@@ -482,25 +820,39 @@ async function prepareStreamRuby(embedUrl, signal) {
       try {
         const code = new URL(refUrl).pathname.replace(/^\/+/, '').replace(/\.html$/i, '').replace(/^embed-/, '');
         if (code) {
-          const embedPageUrl = `${new URL(refUrl).origin}/embed-${code}.html`;
+          // Phase 11P: preserve the original query — it may select
+          // the content; dropping it fused distinct embeds (and
+          // made dedup merge them).
+          const embedPageUrl = `${new URL(refUrl).origin}/embed-${code}.html${new URL(refUrl).search}`;
           const ep = await rubyFetchText(embedPageUrl, signal);
           const m2 = (ep.text.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/i) || [])[0];
           if (m2) { masterUrl = m2; page = ep; refUrl = ep.finalUrl || embedPageUrl; }
         }
       } catch {}
     }
-    if (!masterUrl) return null;
+    if (!masterUrl) { noteReason('extraction_failed', 'embed'); return null; }
     const pageTitle = (page.text.match(/<title>([^<]+)<\/title>/i) || [])[1] || '';
     const mr = await rubyFetchText(masterUrl, signal);
-    if (mr.status !== 200) return { mode: 'fallback', masterUrl, height: 0, pageTitle, refUrl };
-    const { variants, renditions } = parseMasterPlaylists(mr.text);
-    if (!variants.length) return { mode: 'fallback', masterUrl, height: 0, pageTitle, refUrl };
+    if (mr.status !== 200) { noteReason(reasonForHttpStatus(mr.status), 'media'); return { mode: 'fallback', masterUrl, height: 0, pageTitle, refUrl }; }
+    const { variants, renditions, audioRenditions } = parseMasterPlaylists(mr.text);
+    if (!variants.length) { noteReason('unsupported_playlist', 'media'); return { mode: 'fallback', masterUrl, height: 0, pageTitle, refUrl }; }
     const top = [...variants].sort((a, b) => b.bandwidth - a.bandwidth)[0];
     const base = { masterUrl, height: top.height || 0, pageTitle, refUrl };
-    if (!renditions.hu || !renditions.en) return { mode: 'fallback', ...base };
+    // Phase 11K: prefer renditions in the top variant's AUDIO group
+    // (the group the player actually binds to that variant); fall
+    // back to the global first LANGUAGE-matched rendition.
+    let huRend = renditions.hu;
+    let enRend = renditions.en;
+    if (top.audioGroup && Array.isArray(audioRenditions)) {
+      const gh = audioRenditions.find(r => r.group === top.audioGroup && r.langKey === 'hu');
+      const ge = audioRenditions.find(r => r.group === top.audioGroup && r.langKey === 'en');
+      if (gh) huRend = gh;
+      if (ge) enRend = ge;
+    }
+    if (!huRend || !enRend) return { mode: 'fallback', ...base };
     const variantUrl = new URL(top.uri, masterUrl).href;
-    const huUrl = new URL(renditions.hu.uri, masterUrl).href;
-    const enUrl = new URL(renditions.en.uri, masterUrl).href;
+    const huUrl = new URL(huRend.uri, masterUrl).href;
+    const enUrl = new URL(enRend.uri, masterUrl).href;
     // Phase 9 (C-F4): a seg0 fetch failure must degrade to the honest
     // master fallback, not lose the stream entirely via the outer catch.
     let vseg, hseg, eseg;
@@ -538,7 +890,8 @@ async function prepareStreamRuby(embedUrl, signal) {
       }
     }
     return { mode: 'fallback', ...base };
-  } catch {
+  } catch (e) {
+    try { noteReason(diagFromErr(e, signal), 'embed'); } catch {}
     return null;
   }
 }
@@ -556,6 +909,10 @@ module.exports = {
   finalSegmentTailAllowance,
   registerRubySession,
   handleRubyProxy,
+  rewriteFallbackPlaylist,
+  tryRemintRubySession,
+  pruneRubySessions,
+  _setFetchTimeoutMsForTests,
   resolveProxyBase,
   prepareStreamRuby,
   _sessions: rubySessions

@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { UA } = require('./meta');
+const { noteReason, diagFromErr } = require('./scraper_status');
 const { combineSignal } = require('./deadline');
 // NOTE: the NetMozi linkpayload decoder lives only in ./linkpayload (live copy);
 // a duplicate copy previously here had zero callers and was removed (Phase 7).
@@ -29,13 +30,22 @@ async function resolveRpmStream(rpmUrlOrId, referer = 'https://hdmozi.hu/', sign
   for (const host of hosts) {
     try {
       const apiUrl = `${host}/api/v1/video?id=${encodeURIComponent(videoId)}&w=1920&h=1080&r=${encodeURIComponent(new URL(referer).hostname)}`;
-      const r = await fetch(apiUrl, {
+      // Phase 11K consolidation (Agent C): was plain fetch() following
+      // up to 20 auto-redirects to arbitrary hosts with an uncapped
+      // body. The three API hosts are fixed constants, so the pinned
+      // safeFetch transport with an exact allowlist + 1 MiB cap
+      // preserves the request (UA/Referer/Origin pass the strip set)
+      // while removing the redirect/body gaps. Hex is still validated
+      // before decrypt.
+      const { safeFetchText } = require('./safeFetch');
+      const r = await safeFetchText(apiUrl, {
         headers: {
-          'User-Agent': UA,
+          'User-Agent': UA === undefined ? 'undefined' : UA,
           Referer: `${host}/#${videoId}`,
           Origin: host
         },
-        signal: combineSignal(signal, 5500)
+        signal, timeoutMs: 5500, maxBytes: 1024 * 1024,
+        allowedHosts: ['rpmstream.live', 'rpmvid.com', 'rpmhub.site']
       });
       if (!r.ok) continue;
       const hexCipher = (await r.text()).trim();
@@ -76,6 +86,10 @@ function unpackPacker(str) {
   let [_, p, aStr, cStr, kRaw] = m;
   const a = parseInt(aStr, 10);
   let c = parseInt(cStr, 10);
+  // Phase 11K (Agent B): page-controlled a/c must be bounded — a=0/1
+  // recursed forever in encodeBase and a huge c looped over the whole
+  // payload. Mirrors the unpackPackerAll bounds.
+  if (!Number.isFinite(a) || a < 2 || !Number.isFinite(c) || c <= 0 || c > 10000) return null;
   const k = kRaw.split('|');
 
   const encodeBase = (num) => {
@@ -240,14 +254,151 @@ function extinfDrift(videoText, audioText) {
 async function probeHlsHeight(url, headers = {}, timeoutMs = 2500, signal = null) {
   try {
     if (!url) return 0;
-    const res = await fetch(url, {
+    // Phase 11I (2C): internal safeFetch (pinned, capped) — this one
+    // function hardens every VOE height-probe caller. Tier-2: payload-
+    // derived master URLs, no allowlist; http/non-default-port masters
+    // now yield height 0 (same accepted tradeoff as Vidmoly probes).
+    const { safeFetchText } = require('./safeFetch');
+    const res = await safeFetchText(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', ...headers },
-      signal: combineSignal(signal, timeoutMs)
+      signal, timeoutMs, maxBytes: 1024 * 1024
     });
     if (!res.ok) return 0;
     return parseHlsHeight(await res.text());
   } catch {
     return 0;
+  }
+}
+
+/**
+ * Phase 11K (Agent C): full master probe — declared height PLUS the
+ * CMAF EXTINF-drift check between the top variant's media playlist and
+ * its AUDIO-group rendition. driftMistimed is true only on a strict
+ * VOD comparison that exceeds the threshold; null = unknown (no
+ * separate audio rendition, live window, fetch failure) and must
+ * never be treated as proven-good. Bounded: master + 2 playlists,
+ * 1 MiB each, via the pinned safeFetch transport.
+ */
+async function probeHlsMaster(url, headers = {}, timeoutMs = 2500, signal = null) {
+  const out = { height: 0, driftMistimed: null };
+  try {
+    if (!url) return out;
+    const { safeFetchText } = require('./safeFetch');
+    const fetchText = async (u) => {
+      try {
+        const res = await safeFetchText(u, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', ...headers },
+          signal, timeoutMs, maxBytes: 1024 * 1024
+        });
+        return res.ok ? await res.text() : null;
+      } catch { return null; }
+    };
+    const master = await fetchText(url);
+    if (!master) return out;
+    out.height = parseHlsHeight(master);
+    const lines = master.split(/\r?\n/);
+    let topUri = null; let topHeight = -1; let topAudioGroup = '';
+    const audioRenditions = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (/^#EXT-X-STREAM-INF:/i.test(line) && lines[i + 1] && !lines[i + 1].trim().startsWith('#')) {
+        const h = parseInt((line.match(/RESOLUTION=\d+x(\d+)/i) || [])[1], 10) || 0;
+        if (h > topHeight) {
+          topHeight = h;
+          topUri = lines[i + 1].trim();
+          topAudioGroup = (line.match(/AUDIO="([^"]+)"/i) || [])[1] || '';
+        }
+      } else if (/^#EXT-X-MEDIA:/i.test(line) && /TYPE=AUDIO/i.test(line)) {
+        const uri = (line.match(/URI="([^"]+)"/i) || [])[1] || '';
+        const group = (line.match(/GROUP-ID="([^"]+)"/i) || [])[1] || '';
+        if (uri) audioRenditions.push({ uri, group });
+      }
+    }
+    if (!topUri || !audioRenditions.length) return out;
+    const rend = (topAudioGroup && audioRenditions.find(r => r.group === topAudioGroup)) || audioRenditions[0];
+    const videoUrl = new URL(topUri, url).href;
+    const audioUrl = new URL(rend.uri, url).href;
+    const [vText, aText] = await Promise.all([fetchText(videoUrl), fetchText(audioUrl)]);
+    if (!vText || !aText) return out;
+    const drift = extinfDrift(vText, aText);
+    if (drift) out.driftMistimed = drift.mistimed;
+    return out;
+  } catch {
+    return out;
+  }
+}
+
+/**
+ * Phase 11M (Batch 3): bounded MP4 container-signature probe.
+ * Fetches at most the first 64 KiB (Range) via the pinned safeFetch
+ * transport and scans top-level ISO-BMFF boxes for `ftyp`.
+ * verdict: 'valid' (ftyp signature present — container signature
+ * only, never decode/probe verified), 'invalid' (HTTP error status,
+ * HTML/playlist body, or an init/fragment segment masquerading as a
+ * file), 'unverified' (timeout/transport/no signature either way).
+ * Callers must keep 'unverified' streams demoted, never trusted.
+ */
+async function probeMp4Signature(url, headers = {}, timeoutMs = 2500, signal = null) {
+  const analyzePrefix = (buf) => {
+    if (!buf || buf.length < 8) return 'unverified';
+    const headText = buf.subarray(0, 64).toString('utf8');
+    if (headText.trimStart().startsWith('<') || headText.trimStart().startsWith('#EXTM3U')) {
+      return 'invalid';
+    }
+    let offset = 0;
+    let firstType = null;
+    while (offset + 8 <= buf.length) {
+      const size = buf.readUInt32BE(offset);
+      const type = buf.subarray(offset + 4, offset + 8).toString('latin1');
+      if (!firstType) firstType = type;
+      if (type === 'ftyp') return 'valid';
+      if (size === 1 || size === 0) break;
+      if (size < 8) break;
+      offset += size;
+      if (offset > 64 * 1024) break;
+    }
+    if (firstType === 'styp' || firstType === 'moof') return 'invalid';
+    return 'unverified';
+  };
+  let ownTimeout = false;
+  try {
+    if (!url) return { verdict: 'unverified', reason: 'provider_request_failed' };
+    const { safeFetchBytes } = require('./safeFetch');
+    const { diagFromErr } = require('./scraper_status');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { ownTimeout = true; try { ctrl.abort(); } catch {} }, Math.max(1, timeoutMs));
+    if (timer.unref) timer.unref();
+    const onAbort = () => { try { ctrl.abort(); } catch {} };
+    if (signal) {
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      // Phase 11P: pinned-transport prefix read (safeFetch prefixBytes
+      // mode): validated+pinned DNS, cleaned headers, re-validated
+      // redirects, hard 64KiB read cap — no manual fetch TOCTOU.
+      const res = await safeFetchBytes(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', ...headers, Range: 'bytes=0-65535' },
+        signal: ctrl.signal, timeoutMs, maxBytes: 128 * 1024, prefixBytes: 65536
+      });
+      if (res.status !== 200 && res.status !== 206) {
+        const reason = res.status === 401 || res.status === 403 ? 'blocked_or_auth'
+          : res.status === 404 || res.status === 410 ? 'expired_token' : 'invalid_media';
+        return { verdict: 'invalid', reason };
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      const verdict = analyzePrefix(buf);
+      return { verdict, reason: verdict === 'valid' ? undefined : verdict === 'invalid' ? 'invalid_media' : 'provider_request_failed' };
+    } finally {
+      clearTimeout(timer);
+      if (signal) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+    }
+  } catch (e) {
+    if (signal && signal.aborted) return { verdict: 'unverified', reason: 'cancelled' };
+    if (ownTimeout) return { verdict: 'unverified', reason: 'media_validation_timeout' };
+    let reason = 'provider_request_failed';
+    try { reason = diagFromErr(e, signal); } catch {}
+    return { verdict: 'unverified', reason };
   }
 }
 
@@ -264,16 +415,58 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
       if (m) currentUrl = `https://voe.sx/e/${m[1]}`;
     }
 
+    // Phase 11K consolidation (Agent C): was plain fetch() auto-following
+    // up to 20 HTTP redirects to arbitrary hosts with an uncapped body.
+    // Manual redirects now apply the SAME mirror policy as JS-redirect
+    // targets below (https/no-creds/443/no-private/same-host|voe-family|
+    // susanexpectcare) to HTTP hops, and the body read is capped at 2 MiB.
+    // Mirrors the hosters.js voeFetchValidated pattern; wire headers
+    // and hop budget unchanged.
+    const VOE_MAX_BODY = 2 * 1024 * 1024;
+    const fetchCappedManual = async (startUrl) => {
+      let u = startUrl;
+      for (let rh = 0; rh <= 3; rh++) {
+        const res = await fetch(u, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Referer': 'https://voe.sx/'
+          },
+          redirect: 'manual',
+          signal: combineSignal(signal, 4500)
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location');
+          try { if (res.body) await res.body.cancel(); } catch {}
+          if (!loc) return null;
+          let nu; try { nu = new URL(loc, u); } catch { return null; }
+          const nh = nu.hostname.toLowerCase();
+          let ch = null; try { ch = new URL(u).hostname.toLowerCase(); } catch {}
+          const isPrivate = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(nh);
+          if (nu.protocol !== 'https:' || nu.username || nu.password || (nu.port && nu.port !== '443') || isPrivate
+            || !(nh === ch || nh === 'susanexpectcare.com' || /(^|\.)voe\./.test(nh) || /(^|\.)voe-/.test(nh))) return null;
+          u = nu.href;
+          continue;
+        }
+        if (!res.ok) return null;
+        if (!res.body) return { status: res.status, text: await res.text() };
+        const reader = res.body.getReader();
+        const chunks = []; let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > VOE_MAX_BODY) { try { await reader.cancel(); } catch {} return null; }
+          chunks.push(Buffer.from(value));
+        }
+        return { status: res.status, text: Buffer.concat(chunks).toString('utf8') };
+      }
+      return null;
+    };
+
     for (let hop = 0; hop < 3; hop++) {
-      const res = await fetch(currentUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Referer': 'https://voe.sx/'
-        },
-        signal: combineSignal(signal, 4500)
-      });
-      if (!res.ok) break;
-      const html = await res.text();
+      const fetched = await fetchCappedManual(currentUrl);
+      if (!fetched) break;
+      const html = fetched.text;
       const redirectMatch = html.match(/window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
       if (redirectMatch) {
         // Phase 11E mirror policy (parity with hosters.js extractVoe):
@@ -315,8 +508,12 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
             const ph = pu.hostname.toLowerCase();
             if (pu.protocol === 'https:' && !pu.username && !pu.password && !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(ph)) probeUrl = pu.href;
           } catch {}
+          let driftMistimed = null;
           if (probeUrl && mp4Url) {
-            hlsHeight = await probeHlsHeight(probeUrl);
+            // Phase 11K: height + EXTINF-drift probe (see probeHlsMaster).
+            const pr = await probeHlsMaster(probeUrl, {}, 2500, signal);
+            hlsHeight = pr.height;
+            driftMistimed = pr.driftMistimed;
           }
           if (hlsUrl && hlsUrl.startsWith('http')) {
             const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
@@ -328,13 +525,19 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
               height: hlsHeight,
               heightSource: hlsHeight > 0 ? 'probe' : 'none',
               huEvidence: 'none',
-              hlsVerified: hlsHeight > 0,
+              hlsVerified: hlsHeight > 0 && driftMistimed !== true,
+              hlsDriftMistimed: driftMistimed === true,
               source: sourceId || providerName.toLowerCase(),
               yearVerified: false,
               behaviorHints: { bingeGroup: `hu-${sourceId || providerName.toLowerCase()}-voe-hls` }
             });
           }
           if (mp4Url) {
+            // Phase 11M: signature probe + no borrowed-'probe' height
+            // (sibling HLS height is at most 'declared' for the MP4).
+            const sig = await probeMp4Signature(mp4Url, {}, 2500, signal);
+            if (sig.verdict === 'invalid') { try { noteReason(sig.reason || 'invalid_media', 'media'); } catch {} }
+            if (sig.verdict !== 'invalid') {
             const mp4Height = hlsHeight;
             const mp4Label = mp4Height > 0 ? `${mp4Height}p` : 'MP4';
             streams.push({
@@ -343,29 +546,66 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
               url: mp4Url,
               quality: mp4Label,
               height: mp4Height,
-              heightSource: mp4Height > 0 ? 'probe' : 'none',
+              heightSource: mp4Height > 0 ? 'declared' : 'none',
+              mp4Verified: sig.verdict === 'valid' ? true : false,
               huEvidence: 'none',
               source: sourceId || providerName.toLowerCase(),
               yearVerified: false,
               behaviorHints: { bingeGroup: `hu-${sourceId || providerName.toLowerCase()}-voe-mp4` }
             });
+            }
           }
         }
       }
       break;
     }
-  } catch {}
+  } catch (e) {
+    try { noteReason(diagFromErr(e, signal), 'embed'); } catch {}
+  }
   return streams;
+}
+
+/**
+ * Phase 11H: multi-block Dean-Edwards unpacker (all blocks, quote
+ * variants). Consolidates the logic previously duplicated as
+ * generalUnpack in netmozi_hosters.js so the discovery player pipeline
+ * can reuse it without importing production fetch helpers. The
+ * production copy is unchanged (parity is pinned by tests).
+ */
+function unpackPackerAll(str) {
+  const results = [];
+  const body = String(str || '');
+  const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\((['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\((['"])\|\7\)/g;
+  for (const m of body.matchAll(re)) {
+    let p = m[2];
+    const a = parseInt(m[3], 10);
+    let c = parseInt(m[4], 10);
+    const k = m[6].split('|');
+    if (!Number.isFinite(a) || a < 2 || !Number.isFinite(c) || c <= 0 || c > 10000) continue;
+    const encode = (n) => {
+      const prefix = n < a ? '' : encode(Math.floor(n / a));
+      const rem = n % a;
+      return prefix + (rem > 35 ? String.fromCharCode(rem + 29) : rem.toString(36));
+    };
+    while (c--) {
+      if (k[c]) p = p.replace(new RegExp('\\b' + encode(c) + '\\b', 'g'), k[c]);
+    }
+    results.push(p);
+  }
+  return results;
 }
 
 module.exports = {
   extractVoeDirectStreams,
   resolveRpmStream,
   unpackPacker,
+  unpackPackerAll,
   decodeHunter,
   decodeVoePayload,
   parseHlsHeight,
   probeHlsHeight,
+  probeHlsMaster,
+  probeMp4Signature,
   sumExtinf,
   extinfDrift,
   parseMediaPlaylistStrict

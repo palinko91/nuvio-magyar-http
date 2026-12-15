@@ -14,6 +14,7 @@ const {
 } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
 const { netmoziTlsRequest } = require('./netmozi');
+const { safeFetchText } = require('../utils/safeFetch');
 
 function normalize(str) {
   return (str || '')
@@ -42,16 +43,19 @@ async function dmdaRequest(targetUrl, options = {}, clientIp = null, signal = nu
     }
   } catch (e) {}
 
-  // Standard fetch fallback
+  // Standard fallback — Phase 11I: pinned safeFetch on the fixed host
+  // (fallback leg only; the TLS primary above is unchanged).
   try {
-    const fRes = await fetch(targetUrl, {
+    const fRes = await safeFetchText(targetUrl, {
       method: options.method || 'GET',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         ...(options.headers || {})
       },
-      body: options.body,
-      signal: combineSignal(signal, 5000)
+      body: options.body || null,
+      signal: options.signal || signal || null,
+      timeoutMs: 5000, maxBytes: 4 * 1024 * 1024,
+      allowedHosts: ['dmdamedia.hu']
     });
     if (fRes.ok) return await fRes.text();
   } catch (e) {}
@@ -109,7 +113,7 @@ async function scrapeDMDAMedia(meta) {
 
       // Prefer links containing _film or _sorozat, or matching target title + ±1 year
       const normTarget = normalize(hu);
-      const isSeries = Boolean(meta.season && meta.episode);
+      const isSeries = meta.season != null && meta.episode != null;
       const targetYear = meta.year ? parseInt(meta.year, 10) : null;
 
       const scored = [];
@@ -151,7 +155,7 @@ async function scrapeDMDAMedia(meta) {
         let targetUrl = `https://dmdamedia.hu${item.url}`;
 
         // If series, navigate to specific season & episode
-        if (meta.season && meta.episode) {
+        if (meta.season != null && meta.episode != null) {
           const s = meta.season;
           const e = meta.episode;
           targetUrl = `https://dmdamedia.hu${item.url}/${s}.evad/${e}.resz`;
@@ -162,7 +166,8 @@ async function scrapeDMDAMedia(meta) {
           if (!pageHtml) return;
 
           let pageVerified = false;
-          if (!isSeries) {
+          // Phase 11M: series pages get the IMDb-mismatch reject too.
+          {
             const pageCheck = checkPageMetadata(pageHtml, meta);
             if (!pageCheck.match) return;
             pageVerified = pageCheck.verified === true;

@@ -13,6 +13,28 @@
  */
 const { parseHlsHeight, parseMediaPlaylistStrict, sumExtinf, extinfDrift } = require('../utils/crypto_decoders');
 const { expiryShape } = require('./canonical');
+const net = require('node:net');
+const { isProhibitedIp } = require('../utils/safeFetch');
+
+/**
+ * Phase 11H (Agent F #6/#7): a manifest ref is unsafe when it is not a
+ * plain http(s) reference, or an absolute URL to a prohibited literal
+ * IP. Relative refs are same-origin by construction (the manifest's own
+ * origin, validated at fetch time by safeFetch) and are not flagged.
+ * Returns a problem id or null. Values are never echoed into problems.
+ */
+function unsafeMediaRef(ref) {
+  const r = String(ref || '').trim();
+  if (!r) return null;
+  const clean = r.replace(/\$\w+\$/g, '');
+  if (/^(data|javascript|vbscript|file):/i.test(clean)) return 'unsafe-ref-scheme';
+  let u;
+  try { u = new URL(clean, 'https://placeholder.invalid/'); } catch { return 'unsafe-ref-unparseable'; }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return 'unsafe-ref-scheme';
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(h) && isProhibitedIp(h)) return 'unsafe-ref-prohibited-ip';
+  return null;
+}
 
 const HU_TAGS = new Set(['hu', 'hun', 'magyar', 'hungarian']);
 const EN_TAGS = new Set(['en', 'eng', 'english']);
@@ -36,7 +58,7 @@ function parseHlsFull(text) {
   const hasHeader = !!first && first.trim() === '#EXTM3U';
   const variants = [];
   const renditions = []; // {type, language, langClass, name, groupId, uri, isDefault, autoselect}
-  let hasMap = false, mapUri = '';
+  let hasMap = false, mapUri = '', keyUri = '';
   let streamInfCount = 0, extinfCount = 0;
   const segExts = new Set();
   for (let i = 0; i < lines.length; i++) {
@@ -63,6 +85,8 @@ function parseHlsFull(text) {
       });
     } else if (line.startsWith('#EXT-X-MAP:')) {
       hasMap = true; mapUri = attr(line, 'URI');
+    } else if (line.startsWith('#EXT-X-KEY:')) {
+      if (!keyUri) keyUri = attr(line, 'URI');
     } else if (line.startsWith('#EXTINF:')) {
       extinfCount++;
     } else if (line && !line.startsWith('#')) {
@@ -79,7 +103,8 @@ function parseHlsFull(text) {
     maxHeightDeclared: parseHlsHeight(body),
     extinf: sumExtinf(body),
     strictMedia: isMedia ? parseMediaPlaylistStrict(body) : null,
-    hasMap, mapUri, segmentExts: segTypes, suspectedFormat: format,
+    hasMap, mapUri, keyUri, streamInfCount, segmentExtCount: extinfCount,
+    segmentExts: segTypes, suspectedFormat: format,
     // Hungarian AUDIO evidence (rendition tier at most; PTS/inband need segment bytes elsewhere)
     audioHu: renditions.filter(r => r.type === 'AUDIO' && r.langClass === 'hu'),
     audioEn: renditions.filter(r => r.type === 'AUDIO' && r.langClass === 'en'),
@@ -97,6 +122,22 @@ function validateHls(text) {
   if (!p.isMaster && !p.isMedia) problems.push('neither-master-nor-media-playlist');
   if (p.isMedia && !p.strictMedia) problems.push('media-playlist-not-strict-vod');
   if (p.isMaster && !p.variants.some(v => v.uri)) problems.push('master-without-variant-uri');
+  // Phase 11H: master/media confusion is a tested verdict, not silent
+  // tolerance — a body with both STREAM-INF variants and EXTINF
+  // segments is neither a clean master nor a clean media playlist.
+  if (p.streamInfCount > 0 && p.segmentExtCount > 0) problems.push('mixed-master-media-playlist');
+  if (p.isMaster && p.variants.some(v => !v.uri)) problems.push('variant-without-uri');
+  // Unsafe external refs (MEDIA/MAP/KEY/variant URIs) — classification
+  // only; nothing is fetched here. A future fetcher must not follow these.
+  {
+    const refs = [
+      ...p.renditions.map(r => r.uri), p.mapUri, p.keyUri,
+      ...p.variants.map(v => v.uri),
+    ];
+    const bad = new Set();
+    for (const r of refs) { const b = unsafeMediaRef(r); if (b) bad.add(b); }
+    for (const b of bad) problems.push(`unsafe-hls-ref:${b}`);
+  }
   const verdict = problems.length ? 'invalid' : (p.isMaster || p.isMedia ? 'plausible-playlist' : 'invalid');
   return {
     stage2: verdict, problems, parsed: p,
@@ -125,6 +166,24 @@ function validateDash(text) {
   const hasSegmentList = /<SegmentList\b/i.test(body);
   if (!/<MPD[\s>]/i.test(body)) return { stage2: 'invalid', problems, representations: 0 };
   if (!representations.length) problems.push('no-Representation');
+  // Phase 11H: unsafe DASH refs (BaseURL / SegmentTemplate /
+  // SegmentURL / XLink) are flagged, never fetched. Template variables
+  // ($Number$ etc.) are stripped before the check.
+  {
+    const refs = [];
+    for (const m of body.matchAll(/<BaseURL[^>]*>([^<]+)<\/BaseURL>/gi)) refs.push(m[1]);
+    for (const m of body.matchAll(/<SegmentTemplate\b[^>]*\bmedia="([^"]*)"/gi)) refs.push(m[1]);
+    for (const m of body.matchAll(/<SegmentURL\b[^>]*\bmedia="([^"]*)"/gi)) refs.push(m[1]);
+    for (const m of body.matchAll(/xlink:href="([^"]*)"/gi)) refs.push(m[1]);
+    const bad = new Set();
+    for (const r of refs) { const b = unsafeMediaRef(r); if (b) bad.add(b); }
+    for (const b of bad) problems.push(`unsafe-dash-ref:${b}`);
+  }
+  // Phase 11H: HU rendition requires lang=hu ON an audio AdaptationSet
+  // (previously any set's lang + any audio set sufficed — over-claim).
+  const audioSetLangs = adaptationSets
+    .filter(a => /audio\//i.test(a) || /contentType="audio"/i.test(a))
+    .map(a => (a.match(/(?:^|\s)lang="?([^"\s>]+)"?/i) || [])[1] || '');
   return {
     stage2: problems.length ? 'invalid' : 'plausible-dash-manifest',
     problems,
@@ -132,7 +191,7 @@ function validateDash(text) {
     videoAdaptationSets: videoSets.length, audioAdaptationSets: audioSets.length,
     segmentTemplate: hasSegmentTemplate, segmentList: hasSegmentList,
     hu: {
-      evidence: langs.some(l => classifyLangTag(l) === 'hu') && audioSets.length ? 'rendition' : 'none',
+      evidence: audioSetLangs.some(l => classifyLangTag(l) === 'hu') ? 'rendition' : 'none',
       languagesDeclared: langs.filter(Boolean),
       note: 'AdaptationSet lang on audio sets = rendition tier at most.',
     },
@@ -150,7 +209,11 @@ function validateMp4Sample(buf) {
   return {
     stage2: isMp4Family ? 'mp4-family-signature' : 'invalid',
     problems: isMp4Family ? [] : [`unexpected-brand:${brand}`],
-    brand, audioVideoEvidence: 'none — signature only; tracks need box parse/ffprobe (unavailable)',
+    brand,
+    // Phase 11H: styp is the segment-init brand — an init segment must
+    // never be promoted to a full MP4 file on signature alone.
+    note: brand === 'styp' ? 'segment-init signature (styp): proves container family of an init segment, not a complete file' : null,
+    audioVideoEvidence: 'none — signature only; tracks need box parse/ffprobe (unavailable)',
     decodeVerified: false,
   };
 }
@@ -201,4 +264,4 @@ function validateMediaCandidate({ url = '', contentType = '', bodyText = null, b
   };
 }
 
-module.exports = { classifyLangTag, parseHlsFull, validateHls, validateDash, validateMp4Sample, validateTsSample, validateMediaCandidate, HU_TAGS };
+module.exports = { classifyLangTag, parseHlsFull, validateHls, validateDash, validateMp4Sample, validateTsSample, validateMediaCandidate, unsafeMediaRef, HU_TAGS };

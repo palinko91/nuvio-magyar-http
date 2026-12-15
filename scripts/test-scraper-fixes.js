@@ -224,7 +224,7 @@ check('pickLoader prefers the requested episode', () => {
     { movieId: '1390', season: '9', episode: '3', csrf: '?c=3' }
   ];
   assert.strictEqual(pickLoader(loaders, 9, 3).episode, '3');
-  assert.strictEqual(pickLoader(loaders, 9, 9).episode, '1'); // fallback: first
+  assert.strictEqual(pickLoader(loaders, 9, 9), null); // Phase 11M: fail closed, no first-loader substitution
   assert.strictEqual(pickLoader([], 9, 3), null);
 });
 const captchaFormFixture = '<form class="card link-captcha" data-link-captcha ' +

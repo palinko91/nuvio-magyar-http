@@ -10,6 +10,8 @@ module.exports = {
   siteRegistry: require('./siteRegistry'),
   media: require('./media'),
   analyze: require('./analyze'),
+  linkScore: require('./linkScore'),
+  player: require('./player'),
   score: require('./score'),
   journal: require('./journal'),
   crawler: require('./crawler'),

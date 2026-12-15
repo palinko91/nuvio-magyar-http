@@ -17,6 +17,10 @@ const { extractVideaStreams } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
 const { extractOkRuStreams } = require('./filmezek');
 const { createBoundedMap } = require('../cache');
+const net = require('node:net');
+const { resolveValidated, isProhibitedIp, isLoopbackHost, safeFetchText, isCertificateError, orderValidatedAddresses } = require('../utils/safeFetch');
+const { registerHlsProxySession } = require('../utils/hlsSessionProxy');
+const { noteReason: noteScraperReason } = require('../utils/scraper_status');
 
 function escapeRegex(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -164,6 +168,40 @@ function decodeChunkedBuffer(buf) {
 }
 
 /**
+ * Phase 11I (2B, Agent B): caller-supplied headers that may never be
+ * passed through verbatim on the raw socket — transport-controlled
+ * headers plus the forwarding/credential family. The fabricated XFF
+ * trio below remains server-controlled (options.clientIp or the
+ * documented default); caller values in this set are dropped, never
+ * forwarded, so an untrusted caller cannot inject identity/auth state.
+ */
+const NETMOZI_STRIP_CALLER_HEADERS = new Set([
+  'host', 'user-agent', 'accept', 'connection', 'referer', 'cookie',
+  'content-type', 'content-length', 'authorization', 'x-forwarded-for',
+  'x-real-ip', 'client-ip', 'forwarded', 'true-client-ip', 'cf-connecting-ip',
+]);
+function isNetmoziStrippedCallerHeader(name) {
+  return NETMOZI_STRIP_CALLER_HEADERS.has(String(name || '').toLowerCase());
+}
+function sanitizeNetmoziHeaderValue(v) {
+  return String(v ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+function isValidRawHeaderName(name) {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(String(name || ''));
+}
+
+// Phase 11J: warn once per process while certificate verification is
+// off, so the unauthenticated mode is operationally visible. The
+// default itself is unchanged (see rejectUnauthorized note below) —
+// flipping it requires the controlled live chain check.
+let netmoziTlsVerifyWarned = false;
+function warnNetmoziTlsVerifyOff() {
+  if (netmoziTlsVerifyWarned) return;
+  netmoziTlsVerifyWarned = true;
+  console.warn('[netmozi] TLS certificate verification is DISABLED (NETMOZI_TLS_VERIFY unset): peer is DNS-pinned but NOT authenticated');
+}
+
+/**
  * Cloudflare TLS bypass request using SSL_OP_NO_TICKET and no ALPN
  */
 function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
@@ -184,19 +222,39 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
       if (absoluteTimer) { clearTimeout(absoluteTimer); absoluteTimer = null; }
       if (extSignal && onExtAbort) { try { extSignal.removeEventListener('abort', onExtAbort); } catch {} onExtAbort = null; }
     };
-    const socket = tls.connect({
-      host: host,
-      port: port,
-      servername: host,
-      secureOptions: crypto.constants.SSL_OP_NO_TICKET,
-      // Phase 11G: certificate verification stays OFF by default — the
-      // exact obstacle is that compatibility with netmozi.com's chain
-      // through this custom TLS stack cannot be proven offline (no live
-      // requests this phase). Set NETMOZI_TLS_VERIFY=1 to opt into
-      // verification for a future controlled live check; default
-      // behavior is unchanged.
-      rejectUnauthorized: process.env.NETMOZI_TLS_VERIFY === '1'
-    }, () => {
+    // Phase 11H: DNS-pin in place (Agent B: behavior-neutral — the
+    // ClientHello is unchanged, tls.connect dials the validated IP with
+    // SNI = original host). This prevents private-IP rebinding/SSRF via
+    // hostile DNS; it does NOT authenticate the peer while
+    // NETMOZI_TLS_VERIFY is off (see rejectUnauthorized note below).
+    // Options (wrapper/test use): suppressCookies, noFabricatedXff,
+    // dnsLookup, allowLoopbackHttp (test-only seam).
+    (async () => {
+    let validatedAddrs;
+    try {
+      const hLc = String(host).toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (parsed.protocol !== 'https:') throw new Error('netmoziTlsRequest: https only');
+      if (parsed.username || parsed.password) throw new Error('netmoziTlsRequest: URL credentials rejected');
+      if (net.isIP(hLc) && isProhibitedIp(hLc) && !(options.allowLoopbackHttp === true && isLoopbackHost(hLc))) {
+        throw new Error('netmoziTlsRequest: prohibited literal destination');
+      }
+      validatedAddrs = await resolveValidated(hLc, {
+        signal: extSignal,
+        dnsLookup: options.dnsLookup,
+        allowLoopbackHttp: options.allowLoopbackHttp === true,
+      });
+    } catch (e) {
+      cleanupExt();
+      return reject(e instanceof Error ? e : new Error('DNS validation failed'));
+    }
+    // Phase 11H fallback (Agent B caveat): pinning to only the first
+    // validated address loses the resolver's Happy-Eyeballs fallback —
+    // a stalling first route previously fell through to the next answer
+    // via tls.connect(hostname). Try validated addresses in order
+    // (IPv4 first, resolver order within family); each attempt uses the
+    // identical ClientHello, and the request is written only on the
+    // successful attempt. Connect-attempt timeout is 3s.
+    const writeRequest = (socket) => {
       let pathAndQuery = parsed.pathname || '/';
       if (parsed.search) pathAndQuery += parsed.search;
 
@@ -208,26 +266,24 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
         `Connection: close\r\n`;
 
       if (options.referer) {
-        reqHeaders += `Referer: ${options.referer}\r\n`;
+        reqHeaders += `Referer: ${sanitizeNetmoziHeaderValue(options.referer)}\r\n`;
       }
       if (options.headers) {
         for (const [hk, hv] of Object.entries(options.headers)) {
-          const lhk = hk.toLowerCase();
-          if (!['host', 'user-agent', 'accept', 'connection', 'referer', 'cookie', 'content-type', 'content-length'].includes(lhk)) {
-            reqHeaders += `${hk}: ${hv}\r\n`;
-          }
+          if (isNetmoziStrippedCallerHeader(hk) || !isValidRawHeaderName(hk)) continue;
+          reqHeaders += `${hk}: ${sanitizeNetmoziHeaderValue(hv)}\r\n`;
         }
       }
 
       const hasXff = options.headers && Object.keys(options.headers).some(k => k.toLowerCase() === 'x-forwarded-for');
-      if (!hasXff) {
-        const huIp = options.clientIp || '185.112.156.1';
+      if (!hasXff && !options.noFabricatedXff) {
+        const huIp = sanitizeNetmoziHeaderValue(options.clientIp) || '185.112.156.1';
         reqHeaders += `X-Forwarded-For: ${huIp}\r\n`;
         reqHeaders += `Client-IP: ${huIp}\r\n`;
         reqHeaders += `X-Real-IP: ${huIp}\r\n`;
       }
 
-      if (cookieJar && cookieJar.size > 0) {
+      if (!options.suppressCookies && cookieJar && cookieJar.size > 0) {
         const cookieStr = Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
         reqHeaders += `Cookie: ${cookieStr}\r\n`;
       }
@@ -243,7 +299,73 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
       if (postBody) {
         socket.write(postBody);
       }
+    };
+    const connectOnce = (ip) => new Promise((resC, rejC) => {
+      let settledC = false;
+      let attemptTimer = null;
+      let onAttemptAbort = null;
+      const s = tls.connect({
+        host: ip,
+        port: port,
+        servername: host,
+        secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+        // Phase 11G: certificate verification stays OFF by default — the
+        // exact obstacle is that compatibility with netmozi.com's chain
+        // through this custom TLS stack cannot be proven offline (no live
+        // requests this phase). Set NETMOZI_TLS_VERIFY=1 to opt into
+        // verification for a future controlled live check; default
+        // behavior is unchanged. Phase 11J: verification is independent
+        // of the ClientHello (post-handshake check only) — enabling it
+        // does not alter SNI/ALPN/ciphers. options.ca is a test seam
+        // (offline fixtures); production passes none.
+        rejectUnauthorized: process.env.NETMOZI_TLS_VERIFY === '1',
+        ca: options.ca
+      }, () => {
+        if (settledC) return;
+        settledC = true;
+        if (attemptTimer) clearTimeout(attemptTimer);
+        s.removeListener('error', fail);
+        if (extSignal && onAttemptAbort) { try { extSignal.removeEventListener('abort', onAttemptAbort); } catch {} }
+        writeRequest(s);
+        resC(s);
+      });
+      const fail = (e) => {
+        if (settledC) return;
+        settledC = true;
+        if (attemptTimer) clearTimeout(attemptTimer);
+        if (extSignal && onAttemptAbort) { try { extSignal.removeEventListener('abort', onAttemptAbort); } catch {} }
+        try { s.destroy(); } catch {}
+        rejC(e instanceof Error ? e : new Error('NetMozi TLS connect failed'));
+      };
+      s.once('error', fail);
+      attemptTimer = setTimeout(() => fail(new Error('NetMozi TLS connect timeout')), 3000);
+      if (attemptTimer.unref) attemptTimer.unref();
+      if (extSignal) {
+        if (extSignal.aborted) fail(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        else { onAttemptAbort = () => fail(Object.assign(new Error('Aborted'), { name: 'AbortError' })); extSignal.addEventListener('abort', onAttemptAbort, { once: true }); }
+      }
     });
+    let socket = null;
+    let lastConnectErr = null;
+    const orderedAddrs = orderValidatedAddresses(validatedAddrs);
+    const tlsVerifyOn = process.env.NETMOZI_TLS_VERIFY === '1';
+    if (!tlsVerifyOn) warnNetmoziTlsVerifyOff();
+    for (const cand of orderedAddrs) {
+      try { socket = await connectOnce(cand.address); break; }
+      catch (e) {
+        lastConnectErr = e;
+        if (extSignal && extSignal.aborted) break;
+        // Phase 11J: when verification is ON, a certificate failure is
+        // an authentication failure — fail fast, never retry the next
+        // address, never retry with weaker verification. (While OFF no
+        // certificate error can occur; behavior is unchanged.)
+        if (tlsVerifyOn && isCertificateError(e)) break;
+      }
+    }
+    if (!socket) {
+      cleanupExt();
+      return reject(lastConnectErr || new Error('NetMozi TLS connect failed'));
+    }
 
     const MAX_TLS_BODY_BYTES = 4 * 1024 * 1024;
     const chunks = [];
@@ -300,7 +422,7 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
           const val = headerLines[i].slice(colon + 1).trim();
           headers[key] = val;
 
-          if (key === 'set-cookie' && cookieJar) {
+          if (key === 'set-cookie' && cookieJar && !options.suppressCookies) {
             const parts = val.split(';')[0].split('=');
             if (parts.length >= 2) {
               cookieJar.set(parts[0].trim(), parts.slice(1).join('=').trim());
@@ -357,6 +479,7 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
       socket.destroy();
       reject(new Error('NetMozi TLS timeout'));
     });
+    })().catch((e) => { cleanupExt(); reject(e instanceof Error ? e : new Error('NetMozi TLS request failed')); });
   });
 }
 
@@ -367,18 +490,49 @@ async function netmoziFetchWithRedirects(targetUrl, options = {}, cookieJar = ne
   let currentUrl = targetUrl;
   let currentOptions = { ...options };
 
+  // Phase 11H: validate every hop before following — https only, no URL
+  // credentials, no prohibited literal destinations (per-hop DNS
+  // answers are pinned/validated inside netmoziTlsRequest). On a
+  // cross-host hop the session jar and fabricated XFF are suppressed
+  // and caller XFF-family headers stripped, so neither leaks to the
+  // redirect target. Previously any-host Location was followed with
+  // jar + XFF intact.
   for (let i = 0; i <= maxRedirects; i++) {
+    let cur;
+    try { cur = new URL(currentUrl); } catch { return { statusCode: 0, headers: {}, body: '' }; }
+    if (cur.protocol !== 'https:' || cur.username || cur.password) return { statusCode: 0, headers: {}, body: '' };
+    // Phase 11I (Agent B/C): the INITIAL hop must be on an evidenced
+    // NetMozi/Mindjart host — previously a page-extracted absolute URL
+    // (e.g. detail-page best.link, token listing) received the session
+    // jar + fabricated XFF on hop 1 before any redirect logic engaged.
+    // Redirect hops may still go cross-host (with suppression below).
+    if (i === 0) {
+      const ih = cur.hostname.toLowerCase().replace(/\.$/, '');
+      const initialOk = ih === 'netmozi.com' || ih.endsWith('.netmozi.com')
+        || ih === 'megnezed.com' || ih.endsWith('.megnezed.com');
+      if (!initialOk) return { statusCode: 0, headers: {}, body: '' };
+    }
     const res = await netmoziTlsRequest(currentUrl, currentOptions, cookieJar);
     if ((res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 307 || res.statusCode === 308) && res.headers['location']) {
-      let loc = res.headers['location'];
-      if (!loc.startsWith('http')) {
-        const base = new URL(currentUrl);
-        loc = `${base.protocol}//${base.host}${loc.startsWith('/') ? '' : '/'}${loc}`;
+      let next;
+      try { next = new URL(res.headers['location'], currentUrl); } catch { return { statusCode: 0, headers: {}, body: '' }; }
+      const nh = next.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (next.protocol !== 'https:' || next.username || next.password
+        || (net.isIP(nh) && isProhibitedIp(nh))) {
+        return { statusCode: 0, headers: {}, body: '' };
       }
-      currentOptions.referer = currentUrl;
-      currentOptions.method = 'GET';
+      currentOptions = { ...currentOptions, referer: currentUrl, method: 'GET' };
       delete currentOptions.body;
-      currentUrl = loc;
+      if (nh !== cur.hostname.toLowerCase()) {
+        const cleanHeaders = {};
+        for (const [k, v] of Object.entries(currentOptions.headers || {})) {
+          if (!/^(authorization|cookie|x-forwarded-for|x-real-ip|client-ip|forwarded|true-client-ip|cf-connecting-ip)$/i.test(k)) cleanHeaders[k] = v;
+        }
+        currentOptions.headers = cleanHeaders;
+        currentOptions.suppressCookies = true;
+        currentOptions.noFabricatedXff = true;
+      }
+      currentUrl = next.href;
       continue;
     }
     return res;
@@ -864,8 +1018,8 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
     // detail page + authenticated loadLinks flow below, which is the only
     // path that can yield a server-issued token-bearing Mindjart URL.
     if (best && best.mid && getNetMoziSession().isVerified()) {
-      const s = season || 1;
-      const e = episode || 1;
+      const s = season ?? 1;
+      const e = episode ?? 1;
       const directStreams = await scrapeMindjartDirect(best.mid, best.isSeries, s, e, cleanTitle, scrapeOpts, cookieJar);
       if (directStreams && directStreams.length > 0) {
         getNetMoziSession().checkinJar(cookieJar);
@@ -876,8 +1030,8 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
     // Step 3: Fetch details/episode page with automatic 301/302 redirect following
     let targetPageUrl = best.link.startsWith('http') ? best.link : (`https://netmozi.com${best.link}`);
     if (best.isSeries) {
-      const s = season || 1;
-      const e = episode || 1;
+      const s = season ?? 1;
+      const e = episode ?? 1;
       targetPageUrl += `/s${s}/e${e}`;
     }
 
@@ -909,8 +1063,8 @@ async function scrapeNetMozi(metaOrTitle, year = null, season = null, episode = 
     cleanTitle = metaOrTitle.hungarianTitle || metaOrTitle.englishTitle || '';
     englishTitle = metaOrTitle.englishTitle || '';
     targetYear = metaOrTitle.year || null;
-    targetSeason = metaOrTitle.season || null;
-    targetEpisode = metaOrTitle.episode || null;
+    targetSeason = metaOrTitle.season ?? null;
+    targetEpisode = metaOrTitle.episode ?? null;
     clientIp = metaOrTitle.clientIp || null;
     hostUrl = metaOrTitle.hostUrl || null;
     imdbId = metaOrTitle.imdbId || metaOrTitle.id || '';
@@ -955,8 +1109,8 @@ async function scrapeNetMozi(metaOrTitle, year = null, season = null, episode = 
 
     const isSer = itemType === 'series';
     if (isSer) {
-      s = s || 1;
-      e = e || 1;
+      if (s == null) s = 1;
+      if (e == null) e = 1;
     } else {
       s = null;
       e = null;
@@ -1013,7 +1167,7 @@ async function scrapeNetMozi(metaOrTitle, year = null, season = null, episode = 
 
   if (!cleanTitle) return [];
 
-  const isSeries = Boolean(targetSeason && targetEpisode);
+  const isSeries = targetSeason != null && targetEpisode != null;
 
   // Generate candidate query titles (strip suffixes like "- A film", ": The Movie", etc.)
   const strippedHu = cleanTitle.replace(/\s*[-–:]\s*(a film|the movie|film|sorozat)\s*$/i, '').trim();
@@ -1254,8 +1408,19 @@ function finalizeNetMoziStream(s, rowMeta, cleanTitle, opts = {}) {
   let finalUrl = rawUrl;
   if (isProxied && hasExternalProxy()) {
     const extBase = process.env.EXTERNAL_PROXY_URL.replace(/\/+$/, '');
-    const ext = (kindLabel === 'HLS' || rawUrl.includes('.m3u8')) ? '.m3u8' : '';
-    finalUrl = `${extBase}/proxy/hls${ext}?url=${encodeURIComponent(rawUrl)}&ref=${encodeURIComponent(referer)}`;
+    const isHlsKind = kindLabel === 'HLS' || rawUrl.includes('.m3u8');
+    // Phase 11M (Batch 2): HLS goes through a backend session so the
+    // validated Referer is actually sent upstream (the legacy 302
+    // /proxy/hls cannot carry one; its &ref= was a dead parameter).
+    // MP4 keeps the legacy redirector path (no buffered proxying).
+    const sid = isHlsKind ? registerHlsProxySession({ targetUrl: rawUrl, referer }) : null;
+    if (isHlsKind && !sid) noteScraperReason('proxy_session_failed', 'proxy_mint');
+    if (sid) {
+      finalUrl = `${extBase}/proxy-hls/${sid}.m3u8`;
+    } else {
+      const ext = isHlsKind ? '.m3u8' : '';
+      finalUrl = `${extBase}/proxy/hls${ext}?url=${encodeURIComponent(rawUrl)}&ref=${encodeURIComponent(referer)}`;
+    }
   }
 
   const normalized = { ...s };
@@ -1318,6 +1483,14 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
     const batchRes = await Promise.all(batch.map(async (item) => {
       try {
         const fullUrl = item.route.startsWith('http') ? item.route : ('https://mindjart.megnezed.com' + item.route);
+        // Phase 11H (Agent A T4): an absolute route naming any host other
+        // than the Mindjart host is skipped — previously the verified
+        // session jar cookies were sent to whatever host the parsed page
+        // named. Legitimate routes are Mindjart-relative or on-host.
+        try {
+          const fu = new URL(fullUrl);
+          if (fu.hostname.toLowerCase() !== 'mindjart.megnezed.com') return null;
+        } catch { return null; }
         let loc = '';
         if (useTlsRedirect) {
           const r = await netmoziTlsRequest(fullUrl, { referer: mindjartUrl, clientIp: opts.clientIp }, cookieJar);
@@ -1365,7 +1538,10 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
       if (vidmolyWatchMatch) {
         targetEmbed = `https://vidmoly.biz/embed-${vidmolyWatchMatch[1]}.html`;
       }
-      const embeddedStreams = await resolveAnyEmbed(targetEmbed, 'NetMozi', cleanTitle, opts.clientIp, null, opts.signal || null);
+      // Phase 11K (Agent D): pass the configured host URL through —
+      // null silently degraded StreamRuby verified modes (muxed-hu/
+      // remux proxy) to the unverified direct master on this path.
+      const embeddedStreams = await resolveAnyEmbed(targetEmbed, 'NetMozi', cleanTitle, opts.clientIp, opts.hostUrl || null, opts.signal || null);
       if (Array.isArray(embeddedStreams)) {
         for (const s of embeddedStreams) {
           const fin = finalizeNetMoziStream(s, rowMeta, cleanTitle, opts);
@@ -1383,6 +1559,52 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
   return streams;
 }
 
+// Phase 11K consolidation (Agent C): Mindjart listing fetch with
+// manual same-host redirects + capped body read. Was plain fetch()
+// auto-following up to 20 hops to arbitrary hosts (carrying the
+// session Cookie header) with an uncapped text() read. Only
+// https://mindjart.megnezed.com hops are followed (same exact-host
+// gate as the /links/open follow at resolveMindjartHtml); anything
+// else resolves as a rejected pseudo-response (status 0, not ok),
+// preserving the caller's gate/error classification. Cookie stays
+// same-host by construction. Body capped at 2 MiB via reader.
+const MINDJART_LISTING_MAX_BODY = 2 * 1024 * 1024;
+async function fetchMindjartListingPage(startUrl, headers, signal) {
+  let u = startUrl;
+  for (let hop = 0; hop <= 3; hop++) {
+    const res = await fetch(u, { headers, redirect: 'manual', signal: combineSignal(signal, 5000) });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      try { if (res.body) await res.body.cancel(); } catch {}
+      if (!loc) return { status: res.status, ok: false, _text: '' };
+      let nu; try { nu = new URL(loc, u); } catch { return { status: 0, ok: false, _text: '', _rejected: true }; }
+      if (nu.protocol !== 'https:' || nu.username || nu.password || nu.hostname.toLowerCase() !== 'mindjart.megnezed.com') {
+        return { status: 0, ok: false, _text: '', _rejected: true };
+      }
+      u = nu.href;
+      continue;
+    }
+    let text = '';
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      const chunks = []; let total = 0; let oversize = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > MINDJART_LISTING_MAX_BODY) { oversize = true; try { await reader.cancel(); } catch {} break; }
+        chunks.push(Buffer.from(value));
+      }
+      text = oversize ? '' : Buffer.concat(chunks).toString('utf8');
+      if (oversize) return { status: 0, ok: false, _text: '', _rejected: true };
+    } else {
+      text = await res.text();
+    }
+    return { status: res.status, ok: res.ok, _text: text };
+  }
+  return { status: 0, ok: false, _text: '', _rejected: true };
+}
+
 async function scrapeMindjartDirect(movieId, isSeries = false, season = null, episode = null, cleanTitle = 'NetMozi', optsOrClientIp = null, cookieJarInput = null) {
   const opts = (typeof optsOrClientIp === 'object' && optsOrClientIp !== null)
     ? optsOrClientIp
@@ -1396,9 +1618,9 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
       return [];
     }
     const b64 = Buffer.from(String(movieId)).toString('base64');
-    const s = season || 1;
-    const e = episode || 1;
-    const mindjartUrl = (isSeries && season && episode)
+    const s = season ?? 1;
+    const e = episode ?? 1;
+    const mindjartUrl = (isSeries && season != null && episode != null)
       ? `https://mindjart.megnezed.com/links/vv/${b64}/${s}/${e}`
       : `https://mindjart.megnezed.com/links/vv/${b64}`;
 
@@ -1419,12 +1641,9 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
     const listingCookies = buildCookieHeader(listingJar);
     if (listingCookies) listingHeaders.Cookie = listingCookies;
 
-    const pageRes = await fetch(mindjartUrl, {
-      headers: listingHeaders,
-      signal: combineSignal(opts.signal, 5000)
-    });
+    const pageRes = await fetchMindjartListingPage(mindjartUrl, listingHeaders, opts.signal);
     if (!pageRes.ok) {
-      const errBody = await pageRes.text().catch(() => '');
+      const errBody = pageRes._text || '';
       const gate = classifyMindjartGate(pageRes.status, errBody);
       if (gate) {
         // Token gate page: the direct Mindjart bypass requires a
@@ -1437,7 +1656,7 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
       }
       return [];
     }
-    const html = await pageRes.text();
+    const html = pageRes._text || '';
     const bodyGate = classifyMindjartGate(pageRes.status, html);
     if (bodyGate) {
       recordMindjartGate(bodyGate, { mid: movieId, season, episode }, 'scrape:direct');
@@ -1477,9 +1696,9 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     const urlMidMatch = targetPageUrl.match(/\/(?:sorozatok|adatlap|filmek|film)\/(\d+)/i);
     const urlSMatch = targetPageUrl.match(/\/s(\d+)\/e(\d+)/i);
     const urlMid = urlMidMatch ? urlMidMatch[1] : null;
-    const urlS = targetSeason || (urlSMatch ? parseInt(urlSMatch[1], 10) : null);
-    const urlE = targetEpisode || (urlSMatch ? parseInt(urlSMatch[2], 10) : null);
-    const urlIsSeries = Boolean(urlS && urlE) || targetPageUrl.includes('/sorozatok/');
+    const urlS = targetSeason ?? (urlSMatch ? parseInt(urlSMatch[1], 10) : null);
+    const urlE = targetEpisode ?? (urlSMatch ? parseInt(urlSMatch[2], 10) : null);
+    const urlIsSeries = (urlS != null && urlE != null) || targetPageUrl.includes('/sorozatok/');
 
     // Last-resort direct attempt, sharing this request's session jar. Used
     // only when the authenticated detail flow below yields nothing (and the
@@ -1529,9 +1748,9 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
       return await directFallback();
     }
 
-    const s = targetSeason || attrs['data-season'];
-    const e = targetEpisode || attrs['data-episode'];
-    const isSeries = Boolean(s && e);
+    const s = targetSeason ?? attrs['data-season'];
+    const e = targetEpisode ?? attrs['data-episode'];
+    const isSeries = s != null && s !== '' && e != null && e !== '';
 
     const postBody = isSeries
       ? `token=${encodeURIComponent(token)}&season=${s}&episode=${e}`
@@ -1686,17 +1905,27 @@ function extractLoaders(html) {
 }
 
 /**
- * Picks the loader matching the requested season/episode, falling back to
- * the first loader on the page. Pure; never throws.
+ * Picks the loader matching the requested season/episode. Phase 11M:
+ * when S/E is requested but no loader matches exactly, fail closed
+ * (null) instead of posting the requested S/E against loaders[0]'s
+ * token — that silently produced wrong-episode streams. The
+ * loaders[0] fallback remains only for S/E-less (movie) requests.
+ * Pure; never throws.
  */
 function pickLoader(loaders, season, episode) {
   if (!Array.isArray(loaders) || loaders.length === 0) return null;
-  const key = v => (v === null || v === undefined || v === '' ? '' : String(v));
+  // Phase 11N: numeric-normalize so zero-padded loader values
+  // ("01") match numeric requests (1); non-numeric values unchanged.
+  const key = v => {
+    if (v === null || v === undefined || v === '') return '';
+    const n = Number(v);
+    return Number.isFinite(n) ? String(n) : String(v);
+  };
   const wantedS = key(season);
   const wantedE = key(episode);
   if (wantedS !== '' || wantedE !== '') {
     const match = loaders.find(l => key(l.season) === wantedS && key(l.episode) === wantedE);
-    if (match) return match;
+    return match || null;
   }
   return loaders[0];
 }
@@ -1824,6 +2053,11 @@ async function startNetMoziVerification(input = {}, deps = {}) {
   let csrf = null;
   let pageToken = '';
   const loader = pickLoader(extractLoaders(page.body), s, e);
+  // Phase 11M: S/E requested but no matching loader — fail closed
+  // instead of posting the requested S/E with an empty token.
+  if (!loader && (s !== null || e !== null)) {
+    return { ok: false, error: 'A kért évad/epizód nem található az oldalon.' };
+  }
   if (loader) {
     csrf = loader.csrf || null;
     pageToken = loader.token || '';
@@ -1835,7 +2069,7 @@ async function startNetMoziVerification(input = {}, deps = {}) {
   }
   if (!csrf) return { ok: false, error: 'Az ellenőrzés most nem indítható.' };
 
-  const isSeries = Boolean(s && e);
+  const isSeries = s != null && e != null;
   const postBody = isSeries
     ? `token=${encodeURIComponent(pageToken)}&season=${s}&episode=${e}`
     : `token=${encodeURIComponent(pageToken)}`;
@@ -1940,7 +2174,7 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
     `captcha_context=${encodeURIComponent(pending.captcha_context)}`,
     `token=${encodeURIComponent(pending.token)}`
   ];
-  if (pending.season && pending.episode) {
+  if (pending.season != null && pending.episode != null) {
     parts.push(`season=${pending.season}`, `episode=${pending.episode}`);
   }
   let res;
@@ -2064,7 +2298,10 @@ async function searchNetMozi(query, type = null) {
     });
 
     getNetMoziSession().checkinJar(cookieJar);
-    return (filtered.length > 0 ? filtered : candidates).map(c => {
+    // Phase 11K (Agent A): a type-filtered search that matches only
+    // the other type must return empty — previously the unfiltered
+    // list leaked wrong-type items into catalog results.
+    return filtered.map(c => {
       const mid = c.mid || (c.link.match(/\d+/) ? c.link.match(/\d+/)[0] : '');
       const itemType = c.isSeries ? 'series' : 'movie';
       if (mid && c.title) {
@@ -2094,6 +2331,29 @@ async function searchNetMozi(query, type = null) {
 /**
  * Fetches episode structure for a NetMozi series (e.g. netmozi:series:42579).
  */
+/**
+ * Phase 11N: add TVMaze episodes ONLY for seasons NetMozi did not
+ * parse (snapshot taken before the loop — checking the live map
+ * inside the loop skipped every episode after the first of each
+ * new season). Season 0 specials are kept. Returns true if any
+ * episode was supplemented. Pure; mutates seasonsMapSets.
+ */
+function supplementSeasonsFromTvMaze(seasonsMapSets, tvEps) {
+  const parsedSeasons = new Set(Object.keys(seasonsMapSets).map(Number));
+  let supplemented = false;
+  for (const ep of tvEps || []) {
+    if (ep.season == null || ep.number == null) continue;
+    const sNum = Number(ep.season);
+    const eNum = Number(ep.number);
+    if (!Number.isFinite(sNum) || !Number.isFinite(eNum) || eNum <= 0) continue;
+    if (parsedSeasons.has(sNum)) continue;
+    if (!seasonsMapSets[sNum]) seasonsMapSets[sNum] = new Set();
+    seasonsMapSets[sNum].add(eNum);
+    supplemented = true;
+  }
+  return supplemented;
+}
+
 async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
   if (!netmoziId) return null;
   const parts = netmoziId.split(':');
@@ -2138,7 +2398,7 @@ async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
     for (const m of res.body.matchAll(tabRegex)) {
       const s = parseInt(m[1] || m[3], 10);
       const e = parseInt(m[2] || m[4], 10);
-      if (!s || !e || e === 0 || s === 0) continue;
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e === 0) continue;
       if (!seasonsMapSets[s]) seasonsMapSets[s] = new Set();
       seasonsMapSets[s].add(e);
     }
@@ -2151,7 +2411,7 @@ async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
     for (const dm of depMatches) {
       const s = parseInt(dm[1] || dm[2], 10);
       const epStr = dm[2] && dm[2].includes(',') ? dm[2] : dm[1];
-      if (!s || s === 0 || !epStr) continue;
+      if (!Number.isFinite(s) || !epStr) continue;
       if (!seasonsMapSets[s]) seasonsMapSets[s] = new Set();
       epStr.split(',').map(n => parseInt(n.trim(), 10)).filter(n => n > 0).forEach(n => seasonsMapSets[s].add(n));
     }
@@ -2161,25 +2421,48 @@ async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
     for (const em of res.body.matchAll(eitherRegex)) {
       const e = parseInt(em[1] || em[4], 10);
       const s = parseInt(em[2] || em[3], 10);
-      if (!s || !e || e === 0 || s === 0) continue;
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e === 0) continue;
       if (!seasonsMapSets[s]) seasonsMapSets[s] = new Set();
       seasonsMapSets[s].add(e);
     }
 
     const totalParsedEps = Object.values(seasonsMapSets).reduce((sum, set) => sum + set.size, 0);
 
-    // If datacenter IP returned a stub (fewer than 3 episodes), enrich with TVMaze or synthesized range
-    if (totalParsedEps < 3 && title) {
+    // Phase 11M: TVMaze may only SUPPLEMENT seasons NetMozi did not
+    // parse, and only for a show whose name (and premiere year, when
+    // NetMozi parsed one) actually matches this title. The parsed
+    // NetMozi structure is never deleted, no ranges are synthesized
+    // from global maxima, and a supplemented/incomplete result is
+    // flagged complete:false. (Previously: search[0] by popularity
+    // replaced the site's own parse, ≥10 fabricated episodes per
+    // earlier season, and an S1E1 stub for empty pages.)
+    let tvMazeSupplemented = false;
+    if (totalParsedEps < 3 && title && title !== 'NetMozi Sorozat') {
       try {
-        const tvMazeSearch = await fetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(title)}`, {
-          signal: AbortSignal.timeout(3000)
-        }).then(r => r.json());
+        const tvMazeSearch = await safeFetchText(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(title)}`, {
+          signal: opts.signal || null, timeoutMs: 3000, maxBytes: 1024 * 1024,
+          allowedHosts: ['tvmaze.com']
+        }).then(async r => JSON.parse(await r.text()));
 
-        if (Array.isArray(tvMazeSearch) && tvMazeSearch.length > 0 && tvMazeSearch[0]?.show?.id) {
-          const tvShow = tvMazeSearch[0].show;
-          const tvEps = await fetch(`https://api.tvmaze.com/shows/${tvShow.id}/episodes`, {
-            signal: AbortSignal.timeout(3500)
-          }).then(r => r.json());
+        const normTitle = normalize(title);
+        const parsedYear = parseInt(year, 10);
+        const candidate = (Array.isArray(tvMazeSearch) ? tvMazeSearch : []).find(hit => {
+          const show = hit?.show;
+          if (!show || !show.id || !/^\d+$/.test(String(show.id))) return false;
+          if (normalize(show.name || '') !== normTitle) return false;
+          if (Number.isFinite(parsedYear) && show.premiered) {
+            const premYear = parseInt(String(show.premiered).slice(0, 4), 10);
+            if (Number.isFinite(premYear) && Math.abs(premYear - parsedYear) > 1) return false;
+          }
+          return true;
+        });
+
+        if (candidate) {
+          const tvShow = candidate.show;
+          const tvEps = await safeFetchText(`https://api.tvmaze.com/shows/${tvShow.id}/episodes`, {
+            signal: opts.signal || null, timeoutMs: 3500, maxBytes: 2 * 1024 * 1024,
+            allowedHosts: ['tvmaze.com']
+          }).then(async r => JSON.parse(await r.text()));
 
           if (Array.isArray(tvEps) && tvEps.length > 0) {
             if (!poster && (tvShow.image?.original || tvShow.image?.medium)) {
@@ -2189,41 +2472,10 @@ async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
               description = tvShow.summary.replace(/<[^>]+>/g, '').trim();
             }
 
-            // Clear stub so we have exact episode structure
-            for (const k in seasonsMapSets) delete seasonsMapSets[k];
-
-            for (const ep of tvEps) {
-              if (!ep.season || !ep.number) continue;
-              const sNum = ep.season;
-              const eNum = ep.number;
-              if (!seasonsMapSets[sNum]) seasonsMapSets[sNum] = new Set();
-              seasonsMapSets[sNum].add(eNum);
-            }
+            if (supplementSeasonsFromTvMaze(seasonsMapSets, tvEps)) tvMazeSupplemented = true;
           }
         }
       } catch (e) {}
-    }
-
-    // If still <= 1 episode, check if we found a max season/episode indicator and synthesize range
-    const totalAfterTvMaze = Object.values(seasonsMapSets).reduce((sum, set) => sum + set.size, 0);
-    if (totalAfterTvMaze <= 1) {
-      let maxS = 1;
-      let maxE = 1;
-      for (const s in seasonsMapSets) {
-        if (Number(s) > maxS) maxS = Number(s);
-        for (const e of seasonsMapSets[s]) {
-          if (e > maxE) maxE = e;
-        }
-      }
-      if (maxE > 1 || maxS > 1) {
-        for (let s = 1; s <= maxS; s++) {
-          if (!seasonsMapSets[s]) seasonsMapSets[s] = new Set();
-          const targetMax = (s === maxS) ? maxE : Math.max(maxE, 10);
-          for (let e = 1; e <= targetMax; e++) {
-            seasonsMapSets[s].add(e);
-          }
-        }
-      }
     }
 
     const seasonsMap = {};
@@ -2240,18 +2492,11 @@ async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
       }));
     }
 
-    if (Object.keys(seasonsMap).length === 0) {
-      seasonsMap['1'] = [{
-        id: `netmozi:series:${mid}:1:1:${encTitle}`,
-        season: 1,
-        episode: 1,
-        name: '1. Rész',
-        overview: `${title} - 1. Évad 1. Rész`,
-        thumbnail: poster
-      }];
-    }
+    // Phase 11M: no fabricated S1E1 for empty parses — an honest
+    // empty/season-less result flagged incomplete instead.
+    const episodesComplete = totalParsedEps > 0 && !tvMazeSupplemented;
 
-    if (mid && title) {
+    if (mid && title && title !== 'NetMozi Sorozat') {
       netmoziTitleCache.set(String(mid), title);
     }
 
@@ -2264,6 +2509,7 @@ async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
       background: poster,
       description,
       genres: ['Magyar Sorozat'],
+      complete: episodesComplete,
       seasons: seasonsMap
     };
   } catch (err) {
@@ -2379,7 +2625,11 @@ module.exports = {
   netmoziTitleCache,
   netmoziSlugCache,
   netmoziTlsRequest,
+  isNetmoziStrippedCallerHeader,
+  sanitizeNetmoziHeaderValue,
+  isValidRawHeaderName,
   netmoziFetchWithRedirects,
+  fetchMindjartListingPage,
   normalize,
   canonicalTitle,
   scoreTitleMatch,
@@ -2393,6 +2643,7 @@ module.exports = {
   isSameMissingTokenTarget,
   extractLoaders,
   pickLoader,
+  supplementSeasonsFromTvMaze,
   parseCaptchaForm,
   startNetMoziVerification,
   submitNetMoziVerification,

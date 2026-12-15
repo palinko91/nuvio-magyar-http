@@ -293,10 +293,10 @@ async function runBatch(port, mids, query, concurrency, timeoutMs) {
     record('heap-after-gc', growthMB <= 25, `heap growth=${growthMB}MB after GC (baseline ${Math.round(base.heap / 1048576)}MB)`);
     record('handles-after-drain', afterHandles - base.handles <= 25, `handles ${base.handles} -> ${afterHandles}`);
     record('no-external-fetch', unexpectedFetches === 0, `unexpected external fetches=${unexpectedFetches}`);
-    const el = elo[key => key];
-    void el;
-    const delay = elo.percentile ? null : null;
-    void delay;
+    // Phase 11H: gate the already-collected event-loop histogram
+    // (20ms resolution monitor; p95 must stay below 50ms at the soak's
+    // ladder load — baseline observed ~21ms).
+    record('event-loop-p95', elo.percentile(95) < 50e6, `event-loop p95=${Math.round(elo.percentile(95) / 1e6)}ms (gate <50ms)`);
     console.log(`event-loop delay (ns): p50=${Math.round(elo.percentile(50))} p95=${Math.round(elo.percentile(95))} p99=${Math.round(elo.percentile(99))} max=${Math.round(elo.max)}`);
     console.log(`total wall ${Math.round((Date.now() - startedAt) / 1000)}s, phases=${results.length}, failures=${failures}`);
   } finally {

@@ -8,6 +8,16 @@ const { createBoundedCache } = require('./src/cache');
 const { diagLimiter, liveLimiter, getProviderLimiter } = require('./src/utils/limiter');
 const { isProhibitedIp, isLoopbackHost } = require('./src/utils/safeFetch');
 function isClientGone(req, res) { return Boolean((req && req.clientSignal && req.clientSignal.aborted) || (res && (res.writableEnded || res.destroyed))); }
+// Phase 11K (Agent E): secret-safe error bucket for logs/responses.
+// Error objects/messages from fetch layers can embed signed URLs and
+// tokens; only the sanitized code/name crosses into logs or clients.
+function errDiag(e) {
+  try {
+    const c = e && (e.code || e.name);
+    const s = c ? String(c).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 40) : '';
+    return s || 'Error';
+  } catch { return 'Error'; }
+}
 const {
   getManifest,
   handleStreamRequest,
@@ -27,6 +37,7 @@ const { getWeeklyRotationSeed } = require('./src/catalogs');
 const { getMediaMeta, getSeriesEpisodes } = require('./src/utils/meta');
 const { getLiveHlsStream, getRewrittenMasterPlaylist } = require('./src/scrapers/mediaklikk');
 const { handleRubyProxy } = require('./src/utils/streamruby');
+const { handleHlsProxy } = require('./src/utils/hlsSessionProxy');
 const { runWithScraperStatus } = require('./src/utils/scraper_status');
 const { getNetMoziStatus } = require('./src/scrapers/netmozi');
 const { getHdmoziStatus } = require('./src/scrapers/hdmozi');
@@ -69,10 +80,10 @@ const PORT = process.env.PORT || 7000;
 
 // Prevent unexpected upstream disconnects or pipe errors from crashing the server
 process.on('uncaughtException', (err) => {
-  console.warn('[Server Warning] Uncaught exception:', err.message);
+  console.warn('[Server Warning] Uncaught exception:', errDiag(err));
 });
 process.on('unhandledRejection', (reason) => {
-  console.warn('[Server Warning] Unhandled rejection:', reason);
+  console.warn('[Server Warning] Unhandled rejection:', errDiag(reason));
 });
 
 // Enable CORS for Stremio & Nuvio Web/Mobile clients (full wildcard header support)
@@ -509,7 +520,7 @@ async function handleCatalog(req, res) {
       console.log(`[Overload] route=catalog limiter=${err.limiter} reason=${err.reason}`);
       return res.json({ metas: [] });
     }
-    console.error('[Server] Catalog error:', err);
+    console.error('[Server] Catalog error:', errDiag(err));
     res.json({ metas: [] });
   }
 }
@@ -615,7 +626,7 @@ async function handleMeta(req, res) {
       console.log(`[Overload] route=meta limiter=${err.limiter} reason=${err.reason}`);
       return res.json({ meta: null });
     }
-    console.error('[Server] Meta error:', err);
+    console.error('[Server] Meta error:', errDiag(err));
     res.json({ meta: null });
   }
 }
@@ -662,7 +673,7 @@ async function handleSubtitles(req, res) {
       console.log(`[Overload] route=subtitles limiter=${err.limiter} reason=${err.reason}`);
       return res.json({ subtitles: [] });
     }
-    console.error('[Server] Subtitles error:', err);
+    console.error('[Server] Subtitles error:', errDiag(err));
     res.json({ subtitles: [] });
   }
 }
@@ -750,7 +761,7 @@ async function handleStream(req, res) {
       console.log(`[Overload] route=stream limiter=${err.limiter} reason=${err.reason} type=${type} id=${cleanId}`);
       return res.status(503).json({ streams: [], error: 'Server busy, retry shortly', retryAfterMs: err.retryAfterMs || 5000 });
     }
-    console.error('[Server] Stream error:', err);
+    console.error('[Server] Stream error:', errDiag(err));
     res.json({ streams: [] });
   }
 }
@@ -773,6 +784,9 @@ app.get(configuredStreamRoutes, handleStream);
 // 7. Live TV HLS Master Playlist Rewriter (Orders 1080p Full HD first so Nuvio starts in 1080p)
 
 // 7b. Zero-Proxy Redirect Endpoint (legacy /proxy/hls URLs redirect directly with 0 server transfer)
+// Phase 11M: this redirector ignores any `ref` param by design — a 302
+// cannot inject a Referer. Referer-gated HLS uses the session proxy
+// at /proxy-hls/<sid>.m3u8 below instead.
 app.all(['/proxy/hls.m3u8', '/proxy/hls'], (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -808,7 +822,7 @@ app.all(['/proxy/hls.m3u8', '/proxy/hls'], (req, res) => {
 // 7c. StreamRuby session proxy (verified-Hungarian variants + HU remux).
 // Signed upstream URLs stay server-side; the handler enforces the exact
 // mint (User-Agent, Accept-Language) pair for every upstream fetch.
-app.all(['/proxy-ruby/:sid.m3u8', '/proxy-ruby-seg/:sid/:n'], async (req, res) => {
+app.all(['/proxy-ruby/:sid.m3u8', '/proxy-ruby-seg/:sid/:n', '/proxy-ruby-fb/:sid/:n'], async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
@@ -819,6 +833,22 @@ app.all(['/proxy-ruby/:sid.m3u8', '/proxy-ruby-seg/:sid/:n'], async (req, res) =
     if (!handled) return res.status(404).send('Unknown ruby proxy path');
   } catch {
     if (!res.headersSent && !res.writableEnded && !res.destroyed) res.status(502).send('ruby proxy failed');
+  }
+});
+
+// 7c2. HLS session proxy (Phase 11M): backend-minted sessions carry a
+// validated Referer server-side; client url/ref params are ignored.
+app.all(['/proxy-hls/:sid.m3u8', '/proxy-hls-seg/:sid/:n'], async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).send('Method Not Allowed');
+  try {
+    const handled = await handleHlsProxy(req, res);
+    if (!handled) return res.status(404).send('Unknown hls proxy path');
+  } catch {
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) res.status(502).send('hls proxy failed');
   }
 });
 
@@ -997,7 +1027,7 @@ app.get(['/api/live/:streamId', '/hls/live/:streamId'], async (req, res) => {
     res.status(404).send('#EXTM3U\n#EXT-X-ERROR: Stream not found\n');
   } catch (err) {
     if (isClientGone(req, res)) return;
-    console.error(`[Server] Live stream error for ${rawStreamId}:`, err);
+    console.error(`[Server] Live stream error for ${rawStreamId}:`, errDiag(err));
     res.status(500).send('#EXTM3U\n#EXT-X-ERROR: Failed to load stream\n');
   } finally {
     if (releaseLive) { try { releaseLive(); } catch {} }
@@ -1026,7 +1056,7 @@ app.get('/api/episodes', async (req, res) => {
     }
     res.json({ meta: null });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: errDiag(err) });
   }
 });
 
@@ -1150,7 +1180,7 @@ app.get('/api/search', async (req, res) => {
     }
     sendCdnResults(combined);
   } catch (err) {
-    res.status(500).json({ error: err.message, results: [] });
+    res.status(500).json({ error: errDiag(err), results: [] });
   }
 });
 
@@ -1225,16 +1255,17 @@ app.get('/api/test', async (req, res) => {
     id.startsWith('netmozi:series:');
 
   let seriesBaseId = null;
-  let targetSeason = reqSeason || 1;
-  let targetEpisode = reqEpisode || 1;
+  const firstFinite = (...vals) => { for (const v of vals) { if (v == null || v === '') continue; const n = Number(v); if (Number.isFinite(n)) return n; } return 1; };
+  let targetSeason = firstFinite(reqSeason, 1);
+  let targetEpisode = firstFinite(reqEpisode, 1);
 
   if (isSeries) {
     if (id.startsWith('mediaklikk:program:')) {
       const parts = id.split(':');
       if (parts.length >= 5) {
         seriesBaseId = parts.slice(0, parts.length - 2).join(':');
-        targetSeason = reqSeason || parseInt(parts[parts.length - 2], 10) || 1;
-        targetEpisode = reqEpisode || parseInt(parts[parts.length - 1], 10) || 1;
+        targetSeason = firstFinite(reqSeason, parseInt(parts[parts.length - 2], 10), 1);
+        targetEpisode = firstFinite(reqEpisode, parseInt(parts[parts.length - 1], 10), 1);
       } else {
         seriesBaseId = id;
       }
@@ -1243,8 +1274,8 @@ app.get('/api/test', async (req, res) => {
       const parts = id.split(':');
       seriesBaseId = `netmozi:series:${parts[2]}`;
       if (parts.length >= 5 && /^\d+$/.test(parts[3]) && /^\d+$/.test(parts[4])) {
-        targetSeason = reqSeason || parseInt(parts[3], 10) || 1;
-        targetEpisode = reqEpisode || parseInt(parts[4], 10) || 1;
+        targetSeason = firstFinite(reqSeason, parseInt(parts[3], 10), 1);
+        targetEpisode = firstFinite(reqEpisode, parseInt(parts[4], 10), 1);
       }
       id = `${seriesBaseId}:${targetSeason}:${targetEpisode}`;
     } else if (id.startsWith('tt') || id.startsWith('tmdb:') || id.startsWith('tvdb:')) {
@@ -1253,8 +1284,8 @@ app.get('/api/test', async (req, res) => {
       if (id.startsWith('tmdb:')) seriesBaseId = `tmdb:${parts[1]}`;
       if (id.startsWith('tvdb:')) seriesBaseId = `tvdb:${parts[1]}`;
       if (parts.length >= 3 && /^\d+$/.test(parts[parts.length - 2]) && /^\d+$/.test(parts[parts.length - 1])) {
-        targetSeason = reqSeason || parseInt(parts[parts.length - 2], 10) || 1;
-        targetEpisode = reqEpisode || parseInt(parts[parts.length - 1], 10) || 1;
+        targetSeason = firstFinite(reqSeason, parseInt(parts[parts.length - 2], 10), 1);
+        targetEpisode = firstFinite(reqEpisode, parseInt(parts[parts.length - 1], 10), 1);
       }
       id = `${seriesBaseId}:${targetSeason}:${targetEpisode}`;
     } else {
@@ -1286,7 +1317,7 @@ app.get('/api/test', async (req, res) => {
       durationMs
     });
   } catch (err) {
-    res.status(500).json({ error: err.message, streams: [] });
+    res.status(500).json({ error: errDiag(err), streams: [] });
   }
 });
 
@@ -1343,11 +1374,13 @@ app.get('/api/provider-test', async (req, res) => {
     // The context is fresh per run, no reset needed; status is read inside
     // the context before it is destroyed. Nothing internal leaks out except
     // the whitelisted `status`/`detail` fields below.
+    let diagCtx = null;
     const runResult = await runWithScraperStatus(providerId, async () => {
+      try { diagCtx = require('./src/utils/scraper_status').getStatusContext(); } catch {}
       let raceTimer = null;
       const s = await Promise.race([
         scraper.fn(meta),
-        new Promise((_, reject) => { raceTimer = setTimeout(() => reject(new Error('Időtúllépés (15s)')), 15000); if (raceTimer.unref) raceTimer.unref(); })
+        new Promise((_, reject) => { raceTimer = setTimeout(() => reject(Object.assign(new Error('Időtúllépés (15s)'), { code: 'TIMEOUT' })), 15000); if (raceTimer.unref) raceTimer.unref(); })
       ]).finally(() => { if (raceTimer) clearTimeout(raceTimer); });
 
       let status = 'success';
@@ -1364,6 +1397,11 @@ app.get('/api/provider-test', async (req, res) => {
     });
 
     const { streams, status, detail } = runResult;
+    // Phase 11N: diagnostic output gets the same evidence-gated
+    // flag strip as playback paths.
+    if (Array.isArray(streams)) {
+      try { const { stripUnevidencedHuFlag } = require('./src/addon'); streams.forEach(s => stripUnevidencedHuFlag(s)); } catch {}
+    }
     const durationMs = Date.now() - t0;
     // The manual verification page resolves every terminal gate the
     // operator can act on: the NetMozi guest CAPTCHA as well as the
@@ -1374,6 +1412,21 @@ app.get('/api/provider-test', async (req, res) => {
           ...(detail.episode != null ? { episode: detail.episode } : {}),
           ...(needsVerifyUrl ? { verifyUrl: '/netmozi-verify' } : {}) }
       : undefined;
+    // Phase 11O Batch A: additive safe reason fields (enum codes only;
+    // legacy status strings unchanged).
+    let diagReason = null;
+    try {
+      if (status !== 'success') {
+        const { terminalReason } = require('./src/utils/scraper_status');
+        const mapped = status === 'no_results' ? 'no_links'
+          : status === 'timeout' ? 'timeout'
+          : (detail && detail.code === 'expired_token') ? 'expired_token'
+          : (detail && (detail.code === 'captcha_required' || detail.code === 'missing_token')) ? 'blocked_or_auth'
+          : status === 'error' ? 'provider_request_failed' : null;
+        const term = terminalReason(diagCtx && diagCtx.events, mapped);
+        if (term) diagReason = term;
+      }
+    } catch {}
     res.json({
       ok: true,
       provider: scraper.id,
@@ -1382,6 +1435,7 @@ app.get('/api/provider-test', async (req, res) => {
       count: (streams || []).length,
       durationMs,
       status,
+      ...(diagReason ? { reason: diagReason.code, stage: diagReason.stage } : {}),
       ...(statusDetail ? { detail: statusDetail } : {}),
       streams: streams || []
     });
@@ -1394,8 +1448,14 @@ app.get('/api/provider-test', async (req, res) => {
       title: rawTitle,
       count: 0,
       durationMs,
-      status: 'error',
-      error: err.message,
+      // Phase 11K: timeout is distinguishable from a provider error,
+      // and the surfaced error is a bucketed code — never err.message
+      // (which can embed signed URLs).
+      status: err && err.code === 'TIMEOUT' ? 'timeout' : 'error',
+      // Phase 11P: catch path carries the same additive reason fields
+      // as the success path (previously only timeout/error status).
+      ...(err && err.code === 'TIMEOUT' ? { reason: 'timeout', stage: 'provider_race' } : { reason: 'provider_request_failed', stage: 'provider_race' }),
+      error: errDiag(err),
       streams: []
     });
   } finally {

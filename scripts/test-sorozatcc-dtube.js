@@ -92,7 +92,7 @@ checkAsync('resolveAnyEmbed routes play.d.tube to the DTube extractor', async ()
       return { ok: true, text: async () => S09E10_MASTER };
     }
     if (String(url).includes('/captions')) {
-      return { ok: true, json: async () => ({ captions: [{ lang: 'hu', file: 'x.vtt' }] }) };
+      return { ok: true, json: async () => ({ captions: [{ lang: 'hu', file: 'x.vtt' }] }), text: async () => JSON.stringify({ captions: [{ lang: 'hu', file: 'x.vtt' }] }) };
     }
     throw new Error(`unexpected fetch: ${url}`);
   };
@@ -863,7 +863,7 @@ checkAsync('subtitle probe runs concurrently and never blocks streams', async ()
     if (String(url).includes('/master.m3u8')) return { ok: true, text: async () => S09E10_MASTER };
     if (String(url).includes('/captions')) {
       await capsGate;
-      return { ok: true, json: async () => ({ captions: [{ lang: 'hu', file: 'x.vtt' }] }) };
+      return { ok: true, json: async () => ({ captions: [{ lang: 'hu', file: 'x.vtt' }] }), text: async () => JSON.stringify({ captions: [{ lang: 'hu', file: 'x.vtt' }] }) };
     }
     throw new Error(`unexpected fetch: ${url}`);
   };

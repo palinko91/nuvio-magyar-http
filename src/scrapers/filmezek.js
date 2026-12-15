@@ -9,8 +9,10 @@ const {
   extractVideaFCodeStreams,
   isTitleMatch,
   isValidRuntime,
-  checkPageMetadata
+  checkPageMetadata,
+  matchesSeasonTitle
 } = require('./videa');
+const { safeFetchText } = require('../utils/safeFetch');
 
 const OKRU_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
 
@@ -36,14 +38,15 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
       'User-Agent': OKRU_UA,
       'Referer': 'https://ok.ru/'
     };
-    if (mediaMeta?.clientIp) {
-      reqHeaders['X-Forwarded-For'] = mediaMeta.clientIp;
-      reqHeaders['X-Real-IP'] = mediaMeta.clientIp;
-    }
+    // Phase 11H: caller-IP XFF forwarding removed. It leaked the
+    // connecting user's IP to whatever host the embed/manifest URLs
+    // named, and safeFetch strips XFF-family headers at the boundary
+    // regardless. clientIp remains accepted for signature compatibility.
 
-    const res = await fetch(url, {
+    const res = await safeFetchText(url, {
       headers: reqHeaders,
-      signal: combineSignal(mediaMeta?.signal, 6000)
+      signal: mediaMeta?.signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['ok.ru']
     });
     if (!res.ok) return streams;
 
@@ -60,7 +63,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
     const durationSec = parseInt(meta?.movie?.duration || '0', 10);
 
     // Reject short trailers/clips (< 40 min for movies, < 8 min for series)
-    const isSeries = Boolean(mediaMeta?.season);
+    const isSeries = mediaMeta?.season != null;
     if (durationSec > 0 && durationSec < (isSeries ? 480 : 2400)) {
       return streams;
     }
@@ -122,9 +125,12 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
     // 1. Primary: Extract locked single-resolution HLS tracks from ondemandHls (ct=28, 3s segments, zero throttling)
     if (meta.ondemandHls) {
       try {
-        const hlsRes = await fetch(meta.ondemandHls, {
+        // Phase 11H (Tier 2): manifest URL is JSON-extracted; hosts are
+        // not enumerable offline, so pinned safeFetch without allowlist.
+        // Prohibited/private destinations and redirect escapes fail closed.
+        const hlsRes = await safeFetchText(meta.ondemandHls, {
           headers: reqHeaders,
-          signal: combineSignal(mediaMeta?.signal, 4500)
+          signal: mediaMeta?.signal, timeoutMs: 4500, maxBytes: 1024 * 1024
         });
         if (hlsRes.ok) {
           const masterTxt = await hlsRes.text();
@@ -166,9 +172,9 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
     // 2. Secondary: Extract locked single-resolution HLS tracks from hlsManifestUrl (ct=8, `/video/index.m3u8`)
     if (meta.hlsManifestUrl) {
       try {
-        const hlsRes = await fetch(meta.hlsManifestUrl, {
+        const hlsRes = await safeFetchText(meta.hlsManifestUrl, {
           headers: reqHeaders,
-          signal: combineSignal(mediaMeta?.signal, 4500)
+          signal: mediaMeta?.signal, timeoutMs: 4500, maxBytes: 1024 * 1024
         });
         if (hlsRes.ok) {
           const masterTxt = await hlsRes.text();
@@ -247,7 +253,7 @@ async function resolveVideaEmbed(embedUrl, signal = null) {
   // 1. Check standard v=<16-char-vcode> or /videok/...-<16-char-vcode>
   const vMatch = clean.match(/(?:[?&]v=|[-/])([a-zA-Z0-9]{16})(?:[?&#]|$)/);
   if (vMatch) {
-    const data = await extractVideaStreams(vMatch[1]);
+    const data = await extractVideaStreams(vMatch[1], signal);
     if (data && data.sources && data.sources.length > 0) {
       return data.sources;
     }
@@ -256,7 +262,7 @@ async function resolveVideaEmbed(embedUrl, signal = null) {
   // 2. Check f=<fcode> format (e.g. f=8.2720056.2191928.0)
   const fMatch = clean.match(/[?&]f=([0-9.]+)/);
   if (fMatch) {
-    const fData = await extractVideaFCodeStreams(fMatch[1]);
+    const fData = await extractVideaFCodeStreams(fMatch[1], signal);
     if (fData && fData.sources && fData.sources.length > 0) {
       return fData.sources;
     }
@@ -264,18 +270,19 @@ async function resolveVideaEmbed(embedUrl, signal = null) {
 
   // 3. Fallback: fetch the player HTML and look for canonical vcode inside
   try {
-    const res = await fetch(clean, {
+    const res = await safeFetchText(clean, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         'Referer': 'https://filmezek.com/'
       },
-      signal: combineSignal(signal, 5000)
+      signal, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['videa.hu']
     });
     if (res.ok) {
       const html = await res.text();
       const canonicalMatch = html.match(/[-/]([a-zA-Z0-9]{16})(?:["'?&#]|$)/);
       if (canonicalMatch) {
-        const data = await extractVideaStreams(canonicalMatch[1]);
+        const data = await extractVideaStreams(canonicalMatch[1], signal);
         if (data && data.sources) return data.sources;
       }
     }
@@ -307,17 +314,18 @@ async function scrapeFilmezek(meta) {
   for (const term of searchTerms) {
     try {
       const searchUrl = `https://filmezek.com/searchinput.php?searchType=1&term=${encodeURIComponent(term)}`;
-      const res = await fetch(searchUrl, {
+      const res = await safeFetchText(searchUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: combineSignal(meta.signal, 5000)
+        signal: meta.signal, timeoutMs: 5000, maxBytes: 1024 * 1024,
+        allowedHosts: ['filmezek.com']
       });
       if (!res.ok) continue;
 
-      const items = await res.json();
+      const items = JSON.parse(await res.text());
       if (!Array.isArray(items) || items.length === 0) continue;
 
       // Filter matching item by IMDb ID or title + ±1 year similarity
-      const isSeries = Boolean(meta.season);
+      const isSeries = meta.season != null;
       const targetYear = meta.year ? parseInt(meta.year, 10) : null;
       let matchingItems = items.filter(it => it.MovieCover && meta.imdbId && it.MovieCover.includes(meta.imdbId));
       if (matchingItems.length === 0) {
@@ -328,7 +336,9 @@ async function scrapeFilmezek(meta) {
             return false;
           }
           if (isSeries && it.type === 'online-sorozatok') {
-            return isTitleMatch(hu, title, meta.year, true) && (!meta.season || title.includes(`${meta.season}.`));
+            // Phase 11K consolidation: anchored season test (was substring
+            // includes(`${season}.`) — matched "11." for season 1).
+            return isTitleMatch(hu, title, meta.year, true) && matchesSeasonTitle(title, meta.season);
           }
           if (!isSeries && it.type === 'online-filmek') {
             return isTitleMatch(hu, title, meta.year, false) || isTitleMatch(meta.englishTitle, title, meta.year, false);
@@ -340,12 +350,13 @@ async function scrapeFilmezek(meta) {
       if (matchingItems.length === 0) continue;
 
       for (const matchingItem of matchingItems.slice(0, 3)) {
-        const pageType = matchingItem.type || (meta.season ? 'online-sorozatok' : 'online-filmek');
+        const pageType = matchingItem.type || (meta.season != null ? 'online-sorozatok' : 'online-filmek');
         const itemUrl = `https://filmezek.com/${pageType}/${matchingItem.MovieSlug}/`;
 
-        const pageRes = await fetch(itemUrl, {
+        const pageRes = await safeFetchText(itemUrl, {
           headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-          signal: combineSignal(meta.signal, 6000)
+          signal: meta.signal, timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+          allowedHosts: ['filmezek.com']
         });
         if (!pageRes.ok) continue;
 
@@ -353,7 +364,8 @@ async function scrapeFilmezek(meta) {
 
         // Check IMDb ID and release year on detail page HTML
         let pageVerified = false;
-        if (!isSeries) {
+        // Phase 11M: series pages get the IMDb-mismatch reject too.
+        {
           const pageCheck = checkPageMetadata(pageHtml, meta);
           if (!pageCheck.match) continue;
           pageVerified = pageCheck.verified === true;

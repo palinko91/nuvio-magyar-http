@@ -41,6 +41,7 @@ const { vodMetaTtlMs } = require('../src/catalog');
 const { sanitizeSlug } = require('../src/scrapers/mediaklikk');
 const { rotateWeekly, getWeeklyRotationSeed } = require('../src/catalogs');
 const { isHdmoziNoResultsPage } = require('../src/scrapers/hdmozi');
+const { setSafeFetcherForTests, createFetchBackedFetcher } = require('../src/utils/safeFetch');
 
 const scenarios = [];
 function S(family, branch, input, outcomeSig, expected, fn) {
@@ -633,6 +634,9 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     S('inda', `extract-${name}`, { name }, `h=${expH}/tok=${expHasTok}`, { h: expH }, async () => {
       const orig = global.fetch;
       global.fetch = indaStub(data);
+      // Phase 11I: indavideo fetches moved to safeFetchText — inject the
+      // fetch-backed test fetcher in the same change (repo pattern).
+      setSafeFetcherForTests(createFetchBackedFetcher(indaStub(data)));
       try {
         const out = await extractIndavideoStreams('abcd1234ef');
         assert.strictEqual(out.length, 1);
@@ -642,7 +646,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
         if (!expHasTok) assert.ok(!out[0].url.includes('token='), out[0].url);
         assert.ok(!out[0].title.includes('🔊 Magyar'));
         return expH;
-      } finally { global.fetch = orig; }
+      } finally { global.fetch = orig; setSafeFetcherForTests(null); }
     });
   }
 }
@@ -1131,19 +1135,20 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     } finally { global.fetch = orig; }
   });
   // UA pin: RPM path sends literal "undefined" UA today (Phase 7 pin, F/E9).
+  // Phase 11K: via the fetch-backed safe fetcher seam; the wire UA value
+  // is still the literal string "undefined" (meta.UA is undefined).
   S('routing', 'ua-pin-rpm', {}, 'ua-undefined', { ua: 'undefined-string' }, async () => {
     const uas = [];
-    const orig = global.fetch;
-    global.fetch = async (url, opts) => {
-      uas.push(opts && opts.headers ? new Headers(opts.headers).get('user-agent') : null);
+    setSafeFetcherForTests(createFetchBackedFetcher(async (url, opts) => {
+      uas.push(opts && opts.headers ? String(opts.headers['User-Agent']) : null);
       return { ok: false, status: 404, text: async () => '' };
-    };
+    }));
     try {
       await resolveRpmStream('https://rpmshare.rpmstream.live/e/abc123');
       assert.ok(uas.length >= 1, 'RPM fetch attempted');
       assert.strictEqual(uas[0], 'undefined');
       return uas[0];
-    } finally { global.fetch = orig; }
+    } finally { setSafeFetcherForTests(null); }
   });
 }
 
@@ -1202,7 +1207,9 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     ['resz-match', 'Show 3. rész', 1, 3, '', true],
     ['resz-wrong', 'Show 4. rész', 1, 3, '', false],
     ['epizod-match', 'Show 5. epizód', 1, 5, '', true],
-    ['bare-title-s1', 'Show some title', 1, 7, '', true],
+    // Phase 11K: bare title with an episode requested but no episode
+    // evidence in the title no longer default-accepts.
+    ['bare-title-s1', 'Show some title', 1, 7, '', false],
     ['eptitle-match', 'Show A vérdíj jelenet', 1, 9, 'A vérdíj', true],
   ];
   for (const [name, title, s, e, epT, exp] of epCases) {
@@ -1320,10 +1327,13 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     return 'pts-first';
   });
   // quality filter name-substring branch
+  // Phase 11M: a known numeric height governs — name/quality
+  // substrings no longer rescue a stream whose height contradicts
+  // the requested tier (unknown heights still pass, see above).
   for (const [name, stream, qs, exp] of [
-    ['name1080-in-1080set', { height: 360, quality: '360p', name: 'Movie 1080' }, ['1080p'], true],
+    ['name1080-in-1080set', { height: 360, quality: '360p', name: 'Movie 1080' }, ['1080p'], false],
     ['name720-in-1080set', { height: 360, quality: '360p', name: 'Movie 720stream' }, ['1080p'], false],
-    ['quality-string-720', { height: 360, quality: '720p', name: 'S' }, ['720p'], true],
+    ['quality-string-720', { height: 360, quality: '720p', name: 'S' }, ['720p'], false],
   ]) {
     S('qfilter', `name-${name}`, { name }, `pass=${exp}`, { exp }, async () => {
       assert.strictEqual(passesQualityFilter(mkS(stream), new Set(qs)), exp);
@@ -1338,23 +1348,26 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     return Buffer.concat([cipher.update(data, 'utf8'), cipher.final()]).toString('hex');
   };
   const rpmStub = (hex) => async () => ({ ok: true, status: 200, text: async () => hex });
+  // Phase 11K consolidation: resolveRpmStream now rides the pinned
+  // safeFetch transport — scenarios inject the fetch-backed test
+  // fetcher (same seam as indaStub at line ~639) instead of global.fetch.
   S('rpm-iv', 'dispatcher-iv-decrypts', {}, 'decrypts', { ok: true }, async () => {
     const iv = Buffer.from('123456789oiuytr\0', 'utf8').subarray(0, 16);
-    const orig = global.fetch; global.fetch = rpmStub(rpmEncrypt(iv));
+    setSafeFetcherForTests(createFetchBackedFetcher(rpmStub(rpmEncrypt(iv))));
     try {
       const out = await resolveRpmStream('https://rpmshare.rpmstream.live/e/abc12345');
       assert.ok(out && out.url.includes('rpm.m3u8'), JSON.stringify(out));
       return 'decrypts';
-    } finally { global.fetch = orig; }
+    } finally { setSafeFetcherForTests(null); }
   });
   S('rpm-iv', 'divergent-iv-fails', {}, 'fails-closed', { ok: false }, async () => {
     const iv = Buffer.from([49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 111, 105, 117, 121, 116, 114]);
-    const orig = global.fetch; global.fetch = rpmStub(rpmEncrypt(iv));
+    setSafeFetcherForTests(createFetchBackedFetcher(rpmStub(rpmEncrypt(iv))));
     try {
       const out = await resolveRpmStream('https://rpmshare.rpmstream.live/e/abc12345');
       assert.strictEqual(out, null);
       return 'null';
-    } finally { global.fetch = orig; }
+    } finally { setSafeFetcherForTests(null); }
   });
   // static asset URL rewrite
   const rwCases = [
@@ -1477,6 +1490,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // ---------- run ----------
 (async () => {
   const started = Date.now();
+  const heapStartBytes = process.memoryUsage().heapUsed;
   const records = [];
   const seenInput = new Set();
   const seenOutcome = new Set();
@@ -1515,6 +1529,19 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   console.log(`\nPhase 9 benchmark: ${scenarios.length} scenarios, ${distinct} distinct (branch,outcome), ${dupOutcome} collapsed duplicates, ${dupInput} input duplicates, ${failures} failures, ${Date.now() - started}ms`);
   console.log('Families:', JSON.stringify(familyCounts, null, 0));
   console.log('Evidence: offline-fixture=%d live=0 lg-webos=0', scenarios.length);
+  // Phase 11H reporting (from already-recorded data only — no new gate):
+  // heap delta across the run, slowest scenarios, per-family p50/p95.
+  {
+    const heapDeltaMB = Math.round((process.memoryUsage().heapUsed - heapStartBytes) / 1048576 * 10) / 10;
+    const slowest = [...records].sort((a, b) => b.durationMs - a.durationMs).slice(0, 5)
+      .map(r => `${r.family}/${r.branchId}=${r.durationMs}ms`).join(' ');
+    const byFamily = {};
+    for (const r of records) (byFamily[r.family] ||= []).push(r.durationMs);
+    const pct = (arr, p) => { const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(s.length * p))] || 0; };
+    const famTiming = Object.entries(byFamily).map(([f, ds]) => `${f}:p50=${pct(ds, 0.5)}ms,p95=${pct(ds, 0.95)}ms`).join(' ');
+    console.log(`Timing/memory: heapDelta=${heapDeltaMB}MB slowest=[${slowest}]`);
+    console.log(`Per-family latency: ${famTiming}`);
+  }
   if (process.env.PHASE9_BENCH_JSONL) {
     fs.writeFileSync(process.env.PHASE9_BENCH_JSONL, records.map(r => JSON.stringify(r)).join('\n') + '\n');
     console.log('JSONL written to', process.env.PHASE9_BENCH_JSONL);

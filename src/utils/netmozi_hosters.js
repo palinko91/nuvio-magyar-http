@@ -5,7 +5,8 @@ const https = require('https');
 const crypto = require('crypto');
 const { prepareStreamRuby, registerRubySession, resolveProxyBase, RUBY_HEADERS } = require('./streamruby');
 const net = require('node:net');
-const { isProhibitedIp } = require('./safeFetch');
+const { isProhibitedIp, resolveValidated, isLoopbackHost, orderValidatedAddresses, isRetryablePreResponseError } = require('./safeFetch');
+const { parseEmbedUrl, regIs, segIs, hosterGate } = require('./hostMatch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
@@ -26,8 +27,16 @@ const IP_LOCKED_HOST_PATTERNS = [
 ];
 
 function isDownloadOnlyHost(url) {
-  const lower = String(url || '').toLowerCase();
-  return DOWNLOAD_ONLY_HOSTS.some(h => lower.includes(h));
+  // Phase 11I (2E): hostname-scoped matching (mirrors the discovery
+  // registry rules) — a download-only name in path/query no longer
+  // suppresses a legitimate direct-media URL.
+  const P = parseEmbedUrl(url);
+  if (!P) return false;
+  return DOWNLOAD_ONLY_HOSTS.some(h => {
+    const pat = h.replace(/\.$/, '').toLowerCase();
+    if (pat.includes('.')) return regIs(P, pat);
+    return segIs(P, pat) || P.labels.includes(pat);
+  });
 }
 
 /**
@@ -47,33 +56,102 @@ const HTTP_REQUEST_MAX_BODY_BYTES = 4 * 1024 * 1024;
 function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
-    const settleEmpty = () => done({ status: 0, finalUrl: targetUrl, headers: {}, body: '' });
+    let onAbort = null;
+    const done = (v) => {
+      if (!settled) {
+        settled = true;
+        // Phase 11H: detach the abort listener on settle (previously
+        // leaked on shared parent signals for the request's lifetime).
+        if (options.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} onAbort = null; }
+        resolve(v);
+      }
+    };
+    // Phase 11P: capture ALS context at entry — AbortSignal listeners
+    // do not propagate ALS in Node, so listener-driven settles would
+    // otherwise lose the cancelled event.
+    const diagCtx = (() => { try { return require('./scraper_status').getStatusContext(); } catch { return null; } })();
+    const settleEmpty = (reasonCode) => {
+      if (reasonCode) {
+        try {
+          const ss = require('./scraper_status');
+          ss.withStatusContext(diagCtx, () => ss.noteReason(reasonCode, 'embed'));
+        } catch {}
+      }
+      done({ status: 0, finalUrl: targetUrl, headers: {}, body: '' });
+    };
+    (async () => {
     try {
       const u = new URL(targetUrl);
+      if (u.username || u.password) { settleEmpty('invalid_url_or_redirect'); return; }
+      // Phase 11H: DNS-pin in place (Agent B verdict: migrate-with-
+      // caveat). Resolve once, validate every answer, connect to the
+      // validated IP with SNI/Host preserved. Any-port and http:
+      // semantics are preserved (no validateSafeUrl port/scheme bans);
+      // cross-host redirect header stripping below is unchanged.
+      // Test-only seams: options.dnsLookup / options.allowLoopbackHttp.
+      const hostLc = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (net.isIP(hostLc) && isProhibitedIp(hostLc)
+        && !(options.allowLoopbackHttp === true && isLoopbackHost(hostLc))) { settleEmpty('invalid_url_or_redirect'); return; }
+      let addrs;
+      try {
+        addrs = await resolveValidated(hostLc, {
+          signal: options.signal || null,
+          dnsLookup: options.dnsLookup,
+          allowLoopbackHttp: options.allowLoopbackHttp === true,
+        });
+      } catch (e) { settleEmpty(require('./scraper_status').diagFromErr(e, options.signal)); return; }
+      // Phase 11J: ordered fallback over ALL validated addresses (was
+      // first-address-only, the documented residual). Retry policy
+      // mirrors safeFetch: only pre-response errors are retried to the
+      // next address, certificate errors never, and POST retries only
+      // connect-phase codes (a possibly-delivered request is never
+      // resent). Per-attempt wire behavior (headers/Host/SNI) is
+      // identical across attempts.
       const client = u.protocol === 'http:' ? http : https;
-      const req = client.request({
-        hostname: u.hostname,
-        port: u.port || undefined,
-        path: u.pathname + u.search,
-        method: options.method || 'GET',
-        timeout: options.timeout || 7000,
-        headers: {
-          'User-Agent': UA,
-          ...(options.headers || {})
-        }
-      }, (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+      const method = options.method || 'GET';
+      const attemptOnce = (cand) => new Promise((resA) => {
+        let gotResponse = false;
+        let settledA = false;
+        let myAbort = null;
+        const finish = (v, detachAbort) => {
+          if (settledA) return;
+          settledA = true;
+          if (detachAbort && options.signal && myAbort) {
+            try { options.signal.removeEventListener('abort', myAbort); } catch {}
+            if (onAbort === myAbort) onAbort = null;
+          }
+          resA(v);
+        };
+        const req = client.request({
+          hostname: cand.address,
+          family: cand.family,
+          servername: u.protocol === 'https:' ? u.hostname : undefined,
+          // Phase 11J: explicit verification (was Node's implicit
+          // default). options.ca is a test seam; production passes none.
+          ...(u.protocol === 'https:' ? { rejectUnauthorized: true, ca: options.ca } : {}),
+          port: u.port || undefined,
+          path: u.pathname + u.search,
+          method,
+          timeout: options.timeout || 7000,
+          headers: {
+            'User-Agent': UA,
+            ...(options.headers || {}),
+            Host: u.host
+          }
+        }, (res) => {
+          gotResponse = true;
+          finish({ handled: true }, false);
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
           res.resume();
           // Phase 11G: validate redirect hops before following — no
           // credentials, no private literal destinations, no https
           // downgrade; cross-host hops strip sensitive headers.
           let nextObj;
-          try { nextObj = new URL(res.headers.location, targetUrl); } catch { settleEmpty(); return; }
+          try { nextObj = new URL(res.headers.location, targetUrl); } catch { settleEmpty('invalid_url_or_redirect'); return; }
           const nh = nextObj.hostname.toLowerCase().replace(/^\[|\]$/g, '');
           if (nextObj.username || nextObj.password
             || (u.protocol === 'https:' && nextObj.protocol !== 'https:')
-            || (net.isIP(nh) && isProhibitedIp(nh))) { settleEmpty(); return; }
+            || (net.isIP(nh) && isProhibitedIp(nh))) { settleEmpty('invalid_url_or_redirect'); return; }
           let nextOptions = options;
           if (nh !== u.hostname.toLowerCase()) {
             const cleanHeaders = {};
@@ -88,7 +166,7 @@ function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
         let bytes = 0;
         res.on('data', d => {
           bytes += d.length;
-          if (bytes > HTTP_REQUEST_MAX_BODY_BYTES) { req.destroy(); settleEmpty(); return; }
+          if (bytes > HTTP_REQUEST_MAX_BODY_BYTES) { req.destroy(); settleEmpty('provider_request_failed'); return; }
           chunks.push(d);
         });
         res.on('end', () => done({
@@ -97,18 +175,37 @@ function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
           headers: res.headers,
           body: Buffer.concat(chunks).toString('utf8')
         }));
+        });
+        req.on('timeout', () => {
+          try { req.destroy(); } catch {}
+          if (gotResponse) { settleEmpty('timeout'); finish({ handled: true }, false); return; }
+          const e = new Error('request timeout'); e.code = 'ETIMEDOUT'; e.attemptTimeout = true;
+          finish({ err: e }, true);
+        });
+        req.on('error', (e) => {
+          if (gotResponse) { finish({ handled: true }, false); return; }
+          finish({ err: e }, true);
+        });
+        if (options.signal) {
+          if (options.signal.aborted) { try { req.destroy(); } catch {} settleEmpty('cancelled'); finish({ handled: true }, false); return; }
+          myAbort = () => { try { req.destroy(); } catch {} settleEmpty('cancelled'); };
+          onAbort = myAbort;
+          options.signal.addEventListener('abort', myAbort, { once: true });
+        }
+        if (options.body) req.write(options.body);
+        req.end();
       });
-      req.on('timeout', () => { req.destroy(); settleEmpty(); });
-      req.on('error', () => settleEmpty());
-      if (options.signal) {
-        if (options.signal.aborted) { req.destroy(); settleEmpty(); return; }
-        options.signal.addEventListener('abort', () => { req.destroy(); settleEmpty(); }, { once: true });
+      for (const cand of orderValidatedAddresses(addrs)) {
+        if (options.signal && options.signal.aborted) { settleEmpty('cancelled'); return; }
+        const outcome = await attemptOnce(cand);
+        if (outcome.handled) return;
+        if (!isRetryablePreResponseError(outcome.err, String(method).toUpperCase())) { settleEmpty(require('./scraper_status').diagFromErr(outcome.err, options.signal)); return; }
       }
-      if (options.body) req.write(options.body);
-      req.end();
-    } catch {
-      settleEmpty();
+      settleEmpty('provider_request_failed');
+    } catch (e) {
+      settleEmpty(require('./scraper_status').diagFromErr(e, options.signal));
     }
+    })().catch((e) => settleEmpty(require('./scraper_status').diagFromErr(e, options.signal)));
   });
 }
 
@@ -121,7 +218,9 @@ function generalUnpack(html) {
     const a = parseInt(m[3], 10);
     let c = parseInt(m[4], 10);
     const k = m[6].split('|');
-    if (!a || !Number.isFinite(c) || c <= 0) continue;
+    // Phase 11K (Agent B): bound page-controlled a/c (a<2 recurses
+    // forever in encode; huge c loops over the payload).
+    if (!Number.isFinite(a) || a < 2 || !Number.isFinite(c) || c <= 0 || c > 10000) continue;
     const encode = (n) => {
       const prefix = n < a ? '' : encode(Math.floor(n / a));
       const rem = n % a;
@@ -235,7 +334,11 @@ async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null, 
       variantUrl: decision.variantUrl,
       variantSegs: decision.variantSegs,
       huUrl: decision.mode === 'remux' ? decision.huUrl : null,
-      huSegs: decision.mode === 'remux' ? decision.huSegs : null
+      huSegs: decision.mode === 'remux' ? decision.huSegs : null,
+      // Phase 11K (Agent D): keep the embed URL so the proxy can
+      // re-mint fresh signed URLs in place under the same sid when
+      // upstream tokens expire (previously a 410/502 dead end).
+      refUrl: decision.refUrl || url
     });
     const inf = inferHeightWithSource(decision.pageTitle);
     return [buildStreamObject({
@@ -247,6 +350,32 @@ async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null, 
       height: decision.height || inf.height,
       heightSource: decision.height ? 'probe' : inf.source,
       huEvidence: 'pts',
+      isHls: true,
+      headers: {}
+    })];
+  }
+  // Phase 11M (Batch 2): fallback decisions get a backend-owned
+  // session too when a proxy base exists — the mint pair
+  // (incl. Accept-Language: *) stays server-side and the player
+  // needs no special headers. Direct-master delivery (with client
+  // proxyHeaders) remains only as the no-proxy-base degradation.
+  if (decision.mode === 'fallback' && proxyBase) {
+    const sid = registerRubySession({
+      mode: 'fallback',
+      masterUrl: decision.masterUrl,
+      fbUrls: [],
+      refUrl: decision.refUrl || url
+    });
+    const inf = inferHeightWithSource(decision.pageTitle);
+    return [buildStreamObject({
+      url: `${proxyBase}/proxy-ruby/${sid}.m3u8`,
+      playerUrl: decision.refUrl || url,
+      sourceLabel,
+      customTitle,
+      hosterName: 'StreamRuby',
+      height: decision.height || inf.height,
+      heightSource: decision.height ? 'probe' : inf.source,
+      huEvidence: 'none',
       isHls: true,
       headers: {}
     })];
@@ -323,7 +452,12 @@ async function extractMixdrop(url, sourceLabel, customTitle, signal = null) {
   if (!mp4 || mp4.trim().length < 5) return [];
   if (mp4.startsWith('//')) mp4 = 'https:' + mp4;
   const pageTitle = (res.body || '').match(/<title>([^<]+)<\/title>/i)?.[1] || '';
-  return [buildStreamObject({
+  // Phase 11M: bounded MP4 signature probe (definite-invalid dropped).
+  const { probeMp4Signature } = require('./crypto_decoders');
+  const hdrs = { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA };
+  const sig = await probeMp4Signature(mp4, hdrs, 2000, signal);
+  if (sig.verdict === 'invalid') { try { require('./scraper_status').noteReason(sig.reason || 'invalid_media', 'media'); } catch {} return []; }
+  const built = buildStreamObject({
     url: mp4,
     playerUrl: embedUrl,
     sourceLabel,
@@ -332,8 +466,10 @@ async function extractMixdrop(url, sourceLabel, customTitle, signal = null) {
     height: inferHeightWithSource(pageTitle).height,
     heightSource: inferHeightWithSource(pageTitle).source,
     isHls: false,
-    headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
-  })];
+    headers: hdrs
+  });
+  built.mp4Verified = sig.verdict === 'valid' ? true : false;
+  return [built];
 }
 
 async function extractVidara(url, sourceLabel, customTitle, signal = null) {
@@ -411,26 +547,40 @@ async function extractByse(url, sourceLabel, customTitle, signal = null) {
  */
 async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTitle = '', hostUrl = null, signal = null) {
   if (!url || typeof url !== 'string') return [];
-  const lower = url.toLowerCase();
+  // Phase 11I (2E): parsed-hostname dispatch (see hostMatch.js).
+  // Previously whole-URL regexes let path/query/userinfo smuggle a
+  // trusted name (e.g. `evil.example/streamruby.com/x` reached the
+  // StreamRuby proxy-session extractor). Order/terminality unchanged.
+  const P = parseEmbedUrl(url);
+  // Loopback exemption (credentials still gated): offline fixtures serve
+  // StreamRuby pages from 127.0.0.1 with the host marker in the path;
+  // in production safeFetch rejects loopback/private destinations
+  // fail-closed inside the extractors, so no reachable fetch opens up.
+  if (!P || !(hosterGate(P) || (isLoopbackHost(P.host) && !P.hasCreds))) return null;
 
-  if (isDownloadOnlyHost(lower)) return [];
+  if (isDownloadOnlyHost(url)) return [];
 
-  if (/rubystm\.|streamruby\.|nuvorel\.|rubyvid\./.test(lower)) {
+  if (['rubystm', 'streamruby', 'nuvorel', 'rubyvid'].some(s => segIs(P, s))
+    // Offline-fixture routing only: loopback test servers carry the
+    // StreamRuby marker in the path. Production safeFetch rejects
+    // loopback destinations fail-closed inside prepareStreamRuby, so
+    // this branch can never fetch in production.
+    || (isLoopbackHost(P.host) && P.pathname.includes('/streamruby./'))) {
     return await extractStreamRuby(url, sourceLabel, customTitle, hostUrl, signal);
   }
-  if (/vtbe\.to/.test(lower)) {
+  if (regIs(P, 'vtbe.to')) {
     return await extractVtube(url, sourceLabel, customTitle, signal);
   }
-  if (/luluvid\.|luluvdo\.|lulustream\./.test(lower)) {
+  if (['luluvid', 'luluvdo', 'lulustream'].some(s => segIs(P, s))) {
     return await extractLuluvid(url, sourceLabel, customTitle, signal);
   }
-  if (/mxdrop\.|mixdrop\./.test(lower)) {
+  if (['mxdrop', 'mixdrop'].some(s => segIs(P, s))) {
     return await extractMixdrop(url, sourceLabel, customTitle, signal);
   }
-  if (/vidara\.to/.test(lower)) {
+  if (regIs(P, 'vidara.to')) {
     return await extractVidara(url, sourceLabel, customTitle, signal);
   }
-  if (/bysesayeveum\.|byselapuix\.|bysetayico\.|byse\.|filemoon\.|moonmov\./.test(lower)) {
+  if (['bysesayeveum', 'byselapuix', 'bysetayico', 'byse', 'filemoon', 'moonmov'].some(s => segIs(P, s))) {
     return await extractByse(url, sourceLabel, customTitle, signal);
   }
 

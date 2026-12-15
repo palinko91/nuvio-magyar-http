@@ -297,15 +297,17 @@ checkAsync('muxed-hu mode: variant audio == HU -> proxy passthrough stream', asy
   const seg = Buffer.from(await (await fetch(segUrl)).arrayBuffer());
   assert.deepStrictEqual(tsAudioPts(seg), HU_PTS, 'passthrough segment keeps HU audio');
 });
-checkAsync('missing HU rendition -> legacy master fallback (no proxy, no HU claim via remux)', async (ctx) => {
+checkAsync('missing HU rendition -> backend-session fallback proxy (no client mint headers, no HU claim)', async (ctx) => {
   MODE = 'nohu';
   const decision = await prepareStreamRuby(ctx.watchUrl);
   assert.strictEqual(decision.mode, 'fallback');
   const streams = await resolveExtraNetMoziHoster(ctx.watchUrl, 'Test', 'Ep 1', ctx.base);
   assert.strictEqual(streams.length, 1);
-  assert.ok(streams[0].url.includes('/master.m3u8'), 'direct master fallback');
-  assert.strictEqual(streams[0].headers['User-Agent'], RUBY_UA);
-  assert.strictEqual(streams[0].headers['Accept-Language'], '*');
+  // Phase 11M: fallback is proxied server-side like verified modes;
+  // the (UA, Accept-Language) mint pair never reaches the client.
+  assert.ok(/\/proxy-ruby\/[0-9a-f]+\.m3u8$/.test(streams[0].url), 'fallback session proxy URL');
+  assert.ok(!streams[0].headers || !Object.keys(streams[0].headers).length, 'no client mint headers');
+  assert.strictEqual(streams[0].huEvidence, 'none');
 });
 checkAsync('invalid TS segments -> fallback, never remux', async (ctx) => {
   MODE = 'invalid';

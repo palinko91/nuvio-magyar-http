@@ -13,6 +13,7 @@
  * shared hoster resolvers (`resolveAnyEmbed`, incl. the DTube extractor).
  */
 const { cfRequest } = require('../utils/http');
+const { safeFetchText } = require('../utils/safeFetch');
 const { resolveAnyEmbed, extractDtube } = require('../utils/hosters');
 const { decodeHunter } = require('../utils/crypto_decoders');
 const { combineSignal } = require('../utils/deadline');
@@ -484,13 +485,14 @@ const SLUG_INDEX_MAX_BYTES = 15 * 1024 * 1024;
 async function fetchSorozatCcSlugIndex() {
   try {
     if (slugIndexCache && Date.now() - slugIndexTime < SLUG_INDEX_TTL_MS) return slugIndexCache;
-    const res = await fetch(`${BASE}/sitemap.xml`, {
+    // Phase 11H: migrated to safeFetch — the streamed byte cap replaces
+    // the post-buffer 15 MiB check (whole sitemap held in memory first).
+    const res = await safeFetchText(`${BASE}/sitemap.xml`, {
       headers: { 'User-Agent': BROWSER_UA },
-      signal: AbortSignal.timeout(25000)
+      timeoutMs: 25000, maxBytes: SLUG_INDEX_MAX_BYTES,
+      allowedHosts: ['sorozat.cc']
     });
     if (!res || !res.ok) return slugIndexCache || new Map();
-    const len = Number(res.headers.get('content-length') || 0);
-    if (len > SLUG_INDEX_MAX_BYTES) return slugIndexCache || new Map();
     const text = await res.text();
     if (!text || text.length > SLUG_INDEX_MAX_BYTES) return slugIndexCache || new Map();
     const map = new Map();
@@ -850,8 +852,13 @@ function isStreambotHost(host) {
 }
 
 function isVoeFinalHost(host) {
-  if (host === 'voe.sx' || /(^|\.)voe\./.test(host) || /(^|\.)voe-/.test(host)) return true;
-  return VOE_FINAL_MIRROR_WORDS.some(w => host.includes(w));
+  // Phase 11I (2E): SLD-scoped matching — `voe.sx.attacker.example` and
+  // `shanelocaldog.attacker.example` no longer pass via substring.
+  const { parseEmbedUrl, segIs, segHas } = require('../utils/hostMatch');
+  const P = parseEmbedUrl(`https://${host}/`);
+  if (!P) return false;
+  if (segIs(P, 'voe') || P.sld.startsWith('voe-')) return true;
+  return VOE_FINAL_MIRROR_WORDS.some(w => segHas(P, w));
 }
 
 async function cancelBody(res) {
@@ -953,17 +960,18 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl = null
     } catch {
       return [];
     }
-    if (UNSUPPORTED_DIRECT_HOSTS.some(h => host === h || host.includes(h))) return [];
+    if (UNSUPPORTED_DIRECT_HOSTS.some(h => host === h || host.includes(h))) { try { require('../utils/scraper_status').noteReason('unsupported_host', 'embed'); } catch {} return []; }
     if (isSbotEntryHost(host)) {
       const voeUrl = await resolveSbotToVoeUrl(url, signal, epLabel);
-      if (!voeUrl) return [];
+      if (!voeUrl) { try { require('../utils/scraper_status').noteReason('extraction_failed', 'embed'); } catch {} return []; }
       return await resolveAnyEmbed(voeUrl, 'Sorozat.cc', epLabel, clientIp, hostUrl, signal);
     }
-    if (/play\.d\.tube/i.test(url)) {
+    if (host === 'play.d.tube') {
       return await extractDtube(url, 'Sorozat.cc', epLabel, clientIp, signal);
     }
     return await resolveAnyEmbed(url, 'Sorozat.cc', epLabel, clientIp, hostUrl, signal);
-  } catch {
+  } catch (e) {
+    try { require('../utils/scraper_status').noteReason(require('../utils/scraper_status').diagFromErr(e, signal), 'embed'); } catch {}
     return [];
   }
 }
@@ -1039,7 +1047,9 @@ function normalizeSorozatCcStream(s, epLabel, langHint = '') {
         title = `${title} • 🔊 Magyar szinkron`;
       }
     } else if (huEvidence === 'row' && !/magyar|szinkron|felirat|hungarian/i.test(title)) {
-      title = `${title} • 🔊 Magyar szinkron`;
+      // Phase 11N: row is a site claim — label it as such (the
+      // suffix was previously on the proven-PTS branch by mistake).
+      title = `${title} • 🔊 Magyar szinkron (forrás szerint)`;
     } else if (huEvidence === 'none' || huEvidence === 'en') {
       const replacement = huEvidence === 'en' ? '🔊 Nem magyar szinkron' : '🔊 Nyelv ismeretlen';
       title = title.replace(/🔊 Magyar szinkron/g, replacement).replace(/🔊 Magyar/g, replacement);
@@ -1057,6 +1067,8 @@ function normalizeSorozatCcStream(s, epLabel, langHint = '') {
     if (typeof s.hoster === 'string' && s.hoster) out.hoster = s.hoster;
     if (s.yearVerified !== undefined) out.yearVerified = s.yearVerified;
     if (s.hlsVerified !== undefined) out.hlsVerified = s.hlsVerified;
+    if (s.hlsDriftMistimed !== undefined) out.hlsDriftMistimed = s.hlsDriftMistimed;
+    if (s.mp4Verified !== undefined) out.mp4Verified = s.mp4Verified;
     if (s.heightSource !== undefined) out.heightSource = s.heightSource;
     out.huEvidence = huEvidence;
     // Only the sanctioned per-request header channel is kept (used by the
@@ -1356,11 +1368,11 @@ async function getSorozatCcSeriesEpisodes(sorozatccId, opts = {}) {
     const crawlStart = Date.now();
     const fetchRaw = typeof opts.fetchRaw === 'function'
       ? opts.fetchRaw
-      : (sid, sl, s) => fetchSeasonPageRaw(sid, sl, s);
+      : (sid, sl, s) => fetchSeasonPageRaw(sid, sl, s, { signal: opts.signal || null });
     const fetchSeriesHtml = typeof opts.fetchSeriesHtml === 'function'
       ? opts.fetchSeriesHtml
       : async (sid, sl) => {
-          const r = await cfRequest(`${BASE}/sorozat/${sid}/${sl}`, { timeoutMs: PAGE_TIMEOUT_MS }).catch(() => null);
+          const r = await cfRequest(`${BASE}/sorozat/${sid}/${sl}`, { timeoutMs: PAGE_TIMEOUT_MS, signal: opts.signal || null }).catch(() => null);
           return r && r.status === 200 && r.text ? r.text : null;
         };
     const parseRows = (html) => {

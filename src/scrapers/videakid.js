@@ -7,6 +7,7 @@ const {
   matchesEpisode
 } = require('./videa');
 
+const { safeFetchText } = require('../utils/safeFetch');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 /**
@@ -17,11 +18,11 @@ async function scrapeVideakid(meta) {
   const rawTitles = meta.searchTitles || meta.titles || [meta.hungarianTitle, meta.englishTitle];
   const titles = [...new Set(rawTitles.filter(Boolean))];
   const { year, type, season, episode, episodeTitle } = meta;
-  const isMovie = type === 'movie' || !season;
+  const isMovie = type === 'movie' || season == null;
   const queries = [];
 
   for (const t of titles.slice(0, 2)) {
-    if (!isMovie && season && episode) {
+    if (!isMovie && season != null && episode != null) {
       if (episodeTitle) queries.push(`${t} ${episodeTitle}`);
       queries.push(`${t} ${season}. évad ${episode}. rész`);
       queries.push(`${t} ${episode}. rész`);
@@ -37,9 +38,10 @@ async function scrapeVideakid(meta) {
   await Promise.allSettled(
     queries.slice(0, 3).map(async (q) => {
       const searchUrl = `https://videakid.hu/kereses/${encodeURIComponent(q)}`;
-      const r = await fetch(searchUrl, {
+      const r = await safeFetchText(searchUrl, {
         headers: { 'User-Agent': UA, Referer: 'https://videakid.hu/' },
-        signal: combineSignal(meta.signal, 6000)
+        signal: meta.signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['videakid.hu']
       });
       if (!r.ok) return;
       const html = await r.text();

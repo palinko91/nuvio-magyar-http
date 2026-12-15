@@ -4,6 +4,7 @@
  * so "Now Playing" / "Up Next" is computed in real-time with minimal network calls.
  */
 
+const { safeFetchText } = require('./utils/safeFetch');
 const INIT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 const SCHEDULE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SCHEDULE_CACHE = 200;
@@ -78,12 +79,13 @@ async function ensurePortChannelsLoaded() {
 
   inflightPortInit = (async () => {
     try {
-      const res = await fetch('https://port.hu/tvapi/init', {
+      const res = await safeFetchText('https://port.hu/tvapi/init', {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(3500)
+        timeoutMs: 3500, maxBytes: 4 * 1024 * 1024,
+        allowedHosts: ['port.hu']
       });
       if (!res.ok) return portChannelsCache;
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const list = Array.isArray(data?.channels) ? data.channels : [];
       const byNorm = new Map();
 
@@ -175,12 +177,13 @@ async function fetchChannelSchedule(portId) {
   const fetchPromise = (async () => {
     try {
       const url = `https://port.hu/tvapi?channel_id[]=${encodeURIComponent(portId)}&i_datetime_from=${todayStr}&i_datetime_to=${tomorrowStr}`;
-      const res = await fetch(url, {
+      const res = await safeFetchText(url, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(3000)
+        timeoutMs: 3000, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['port.hu']
       });
       if (!res.ok) return cached ? cached.programs : [];
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
 
       const programs = [];
       for (const val of Object.values(data || {})) {

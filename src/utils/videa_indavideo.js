@@ -1,6 +1,11 @@
 const { UA } = require('./meta');
+// Phase 11I (2C): UA is undefined (meta.js exports none) — node:https
+// throws on undefined header values, so send the literal string
+// 'undefined', preserving the exact wire identity undici produced.
+const VIDEA_UTILS_UA = UA === undefined ? 'undefined' : UA;
 const { combineSignal } = require('./deadline');
 const { safeFetchText } = require('./safeFetch');
+const { noteReason, diagFromErr } = require('./scraper_status');
 
 const STATIC_SECRET = 'xHb0ZvME5q8CBcoQi6AngerDu3FGO9fkUlwPmLVY_RTzj2hJIS4NasXWKy1td7p';
 
@@ -131,9 +136,10 @@ function parseVideaXmlToStreams(xmlStr, sourceLabel = 'Videa.hu', customTitle = 
 
 async function fetchAndDecryptVideaQuery(queryParam, baseDomain = 'https://videa.hu', signal = null) {
   const playerUrl = `${baseDomain}/player?${queryParam}`;
-  const resp = await fetch(playerUrl, {
-    headers: { 'User-Agent': UA, Referer: `${baseDomain}/` },
-    signal: combineSignal(signal, 6000)
+  const resp = await safeFetchText(playerUrl, {
+    headers: { 'User-Agent': VIDEA_UTILS_UA, Referer: `${baseDomain}/` },
+    signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+    allowedHosts: ['videa.hu', 'videakid.hu']
   });
   if (!resp.ok) return null;
 
@@ -143,9 +149,10 @@ async function fetchAndDecryptVideaQuery(queryParam, baseDomain = 'https://videa
 
   const { _s, _t, buildKey } = computeVideaParams(nonceMatch[1]);
   const xmlUrl = `${baseDomain}/player/xml?${queryParam}&_s=${encodeURIComponent(_s)}&_t=${encodeURIComponent(_t)}`;
-  const xmlResp = await fetch(xmlUrl, {
-    headers: { 'User-Agent': UA, Referer: playerUrl },
-    signal: combineSignal(signal, 6000)
+  const xmlResp = await safeFetchText(xmlUrl, {
+    headers: { 'User-Agent': VIDEA_UTILS_UA, Referer: playerUrl },
+    signal, timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+    allowedHosts: ['videa.hu', 'videakid.hu']
   });
   if (!xmlResp.ok) return null;
 
@@ -200,7 +207,8 @@ async function extractVideaStreams(vcodeOrUrl, sourceLabel = 'Videa.hu', customT
     }
 
     return parseVideaXmlToStreams(xml, sourceLabel, customTitle).streams;
-  } catch {
+  } catch (e) {
+    try { noteReason(diagFromErr(e, signal), 'embed'); } catch {}
     return [];
   }
 }
@@ -219,9 +227,10 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
       embHash = input;
     } else {
       const pageUrl = input.startsWith('http') ? input : `https://indavideo.hu/video/${input}`;
-      const pageRes = await fetch(pageUrl, {
-        headers: { 'User-Agent': UA, Referer: 'https://indavideo.hu/' },
-        signal: combineSignal(signal, 5000)
+      const pageRes = await safeFetchText(pageUrl.replace(/^http:\/\//i, 'https://'), {
+        headers: { 'User-Agent': VIDEA_UTILS_UA, Referer: 'https://indavideo.hu/' },
+        signal, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['indavideo.hu']
       });
       if (pageRes.ok) {
         const pHtml = await pageRes.text();
@@ -237,9 +246,10 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
 
     const rnd = Math.floor(Math.random() * 2147483647);
     const dataUrl = `https://amfphp.indavideo.hu/SYm0json.php/player.playerHandler.getVideoData/${embHash}/12/?callback=json&_=${rnd}`;
-    const res = await fetch(dataUrl, {
-      headers: { 'User-Agent': UA, Referer: 'https://embed.indavideo.hu/' },
-      signal: combineSignal(signal, 5000)
+    const res = await safeFetchText(dataUrl, {
+      headers: { 'User-Agent': VIDEA_UTILS_UA, Referer: 'https://embed.indavideo.hu/' },
+      signal, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['indavideo.hu']
     });
     if (!res.ok) return streams;
 
@@ -293,7 +303,9 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
     }
 
     streams.sort((a, b) => (b.height || 0) - (a.height || 0));
-  } catch {}
+  } catch (e) {
+    try { noteReason(diagFromErr(e, signal), 'embed'); } catch {}
+  }
   return streams;
 }
 

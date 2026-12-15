@@ -5,6 +5,7 @@ const { extractVoeDirectStreams } = require('../utils/crypto_decoders');
  * Uses DooPlay search, REST API (dooplayer/v2) and AJAX player options to resolve video sources (Videa, VOE, Filemoon, etc.).
  */
 
+const { safeFetchText } = require('../utils/safeFetch');
 const { extractOkRuStreams, resolveVideaEmbed } = require('./filmezek');
 const { extractIndavideoStreams } = require('./indavideo');
 const { isTitleMatch, isValidRuntime, checkPageMetadata } = require('./videa');
@@ -24,7 +25,7 @@ function findBestDooPlayItem(results, meta) {
   const targetHu = normalize(meta.hungarianTitle);
   const targetEn = normalize(meta.englishTitle);
   const targetYear = meta.year ? parseInt(meta.year, 10) : null;
-  const isSeries = !!meta.season;
+  const isSeries = meta.season != null;
 
   let bestItem = null;
   let bestScore = -1;
@@ -82,19 +83,22 @@ function findBestDooPlayItem(results, meta) {
   return bestScore >= 40 ? bestItem : null;
 }
 
-async function resolveDooPlayPlayer(post, nume, type, referer) {
+async function resolveDooPlayPlayer(post, nume, type, referer, signal = null) {
   // 1. Try modern wp-json/dooplayer/v2/ endpoint first (super fast)
+  // Phase 11H: migrated to safeFetch (pinned, manual redirects, cap),
+  // restricted to the constant site host; JSON parsed from capped text.
   try {
     const v2Url = `https://www.onlinefilmekingyen1.com/wp-json/dooplayer/v2/${post}/${type}/${nume}`;
-    const res = await fetch(v2Url, {
+    const res = await safeFetchText(v2Url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Referer': referer
       },
-      signal: AbortSignal.timeout(4000)
+      signal, timeoutMs: 4000, maxBytes: 1024 * 1024,
+      allowedHosts: ['onlinefilmekingyen1.com']
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       if (data?.embed_url) return data.embed_url;
     }
   } catch (err) {}
@@ -108,7 +112,7 @@ async function resolveDooPlayPlayer(post, nume, type, referer) {
       type: type || 'movie'
     });
 
-    const res = await fetch('https://www.onlinefilmekingyen1.com/wp-admin/admin-ajax.php', {
+    const res = await safeFetchText('https://www.onlinefilmekingyen1.com/wp-admin/admin-ajax.php', {
       method: 'POST',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -117,11 +121,12 @@ async function resolveDooPlayPlayer(post, nume, type, referer) {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
       },
       body: body.toString(),
-      signal: AbortSignal.timeout(4000)
+      signal, timeoutMs: 4000, maxBytes: 1024 * 1024,
+      allowedHosts: ['onlinefilmekingyen1.com']
     });
 
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       return data?.embed_url || null;
     }
   } catch (err) {}
@@ -156,15 +161,16 @@ async function scrapeOnlineFilmek(meta) {
       // 1. DooPlay search API with title & year verification
       const apiUrl = `https://www.onlinefilmekingyen1.com/wp-json/dooplay/search/?keyword=${encodeURIComponent(term)}&nonce=7b089995bb`;
       try {
-        const apiRes = await fetch(apiUrl, {
+        const apiRes = await safeFetchText(apiUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             'Referer': 'https://www.onlinefilmekingyen1.com/'
           },
-          signal: combineSignal(meta.signal, 4000)
+          signal: meta.signal, timeoutMs: 4000, maxBytes: 1024 * 1024,
+          allowedHosts: ['onlinefilmekingyen1.com']
         });
         if (apiRes.ok) {
-          const results = await apiRes.json();
+          const results = JSON.parse(await apiRes.text());
           const matched = findBestDooPlayItem(results, meta);
           if (matched) {
             itemUrl = matched.url;
@@ -178,11 +184,12 @@ async function scrapeOnlineFilmek(meta) {
       // 2. Fallback search via HTML if API failed
       if (!itemUrl) {
         const wpSearchUrl = `https://www.onlinefilmekingyen1.com/?s=${encodeURIComponent(term)}`;
-        const wpRes = await fetch(wpSearchUrl, {
+        const wpRes = await safeFetchText(wpSearchUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
           },
-          signal: combineSignal(meta.signal, 4000)
+          signal: meta.signal, timeoutMs: 4000, maxBytes: 4 * 1024 * 1024,
+          allowedHosts: ['onlinefilmekingyen1.com']
         });
         if (wpRes.ok) {
           const wpHtml = await wpRes.text();
@@ -197,13 +204,13 @@ async function scrapeOnlineFilmek(meta) {
             const yMatch = blockHtml.match(/<span class="year">\s*(\d{4})\s*<\/span>/i);
             const mYear = yMatch ? parseInt(yMatch[1], 10) : null;
 
-            if (!meta.season && targetYear && mYear && Math.abs(mYear - targetYear) > 1) {
+            if (meta.season == null && targetYear && mYear && Math.abs(mYear - targetYear) > 1) {
               continue;
             }
 
             const normMTitle = normalize(mTitle);
             const normHu = normalize(hu);
-            if (isTitleMatch(hu, mTitle, meta.year, Boolean(meta.season))) {
+            if (isTitleMatch(hu, mTitle, meta.year, meta.season != null)) {
               itemUrl = mUrl;
               postTitle = mTitle;
               break;
@@ -216,7 +223,7 @@ async function scrapeOnlineFilmek(meta) {
 
       // If it's a TV series, convert show url to episode url
       let targetUrl = itemUrl;
-      if (meta.season && meta.episode) {
+      if (meta.season != null && meta.episode != null) {
         const slugMatch = itemUrl.match(/\/tvshows\/([^/]+)\//);
         if (slugMatch) {
           const slug = slugMatch[1];
@@ -224,17 +231,20 @@ async function scrapeOnlineFilmek(meta) {
         }
       }
 
-      const pageRes = await fetch(targetUrl, {
+      // Phase 11H: targetUrl is API/HTML-supplied — safeFetch pinned +
+      // site-host allowlist (off-host item URLs fail closed).
+      const pageRes = await safeFetchText(targetUrl, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
         },
-        signal: combineSignal(meta.signal, 5000)
+        signal: meta.signal, timeoutMs: 5000, maxBytes: 4 * 1024 * 1024,
+        allowedHosts: ['onlinefilmekingyen1.com']
       });
       if (!pageRes.ok) continue;
 
       const pageHtml = await pageRes.text();
       let pageVerified = false;
-      if (!meta.season) {
+      if (meta.season == null) {
         const pageCheck = checkPageMetadata(pageHtml, meta);
         if (!pageCheck.match) continue;
         pageVerified = pageCheck.verified === true;
@@ -246,15 +256,21 @@ async function scrapeOnlineFilmek(meta) {
         optionMatches
           .filter(m => m[3] !== 'trailer')
           .slice(0, 5)
-          .map(m => resolveDooPlayPlayer(m[2], m[3], m[1], targetUrl).catch(() => null))
+          .map(m => resolveDooPlayPlayer(m[2], m[3], m[1], targetUrl, meta.signal || null).catch(() => null))
       );
 
       await Promise.allSettled(embedUrls.map(async (embedUrl) => {
         if (!embedUrl || seenUrls.has(embedUrl)) return;
         seenUrls.add(embedUrl);
+        // Phase 11I (2E): parsed-hostname dispatch — embedUrl comes from
+        // the site API; whole-URL substrings let path/query smuggle a
+        // trusted hoster name. Branch order/terminality unchanged.
+        const { parseEmbedUrl, regIs, hosterGate, isVoeCandidateHost } = require('../utils/hostMatch');
+        const EP = parseEmbedUrl(embedUrl);
+        const ePath = EP ? EP.pathname.toLowerCase() : '';
 
         // 1. Check if Videa embed -> decode to direct MP4
-        if (embedUrl.includes('videa.hu')) {
+        if (EP && hosterGate(EP) && regIs(EP, 'videa.hu')) {
           const vSources = await resolveVideaEmbed(embedUrl, meta.signal);
           for (const vs of vSources) {
             const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
@@ -273,7 +289,7 @@ async function scrapeOnlineFilmek(meta) {
         }
 
         // 2. Check if Indavideo embed -> decode to direct MP4
-        if (embedUrl.includes('indavideo.hu')) {
+        if (EP && hosterGate(EP) && regIs(EP, 'indavideo.hu')) {
           const iMatch = embedUrl.match(/(?:video\/|v\/)([a-zA-Z0-9]+)/);
           if (iMatch) {
             const iData = await extractIndavideoStreams(iMatch[1]);
@@ -295,7 +311,7 @@ async function scrapeOnlineFilmek(meta) {
         }
 
         // 3. Check if OK.ru embed -> decode to direct MP4/HLS
-        if (embedUrl.includes('ok.ru/videoembed/') || embedUrl.includes('ok.ru/video/')) {
+        if (EP && hosterGate(EP) && regIs(EP, 'ok.ru') && (ePath.startsWith('/videoembed/') || ePath.startsWith('/video/'))) {
           const okStreams = await extractOkRuStreams(embedUrl, 'OnlineFilmek', meta);
           for (const os of okStreams) os.yearVerified = pageVerified;
           streams.push(...okStreams);
@@ -303,7 +319,7 @@ async function scrapeOnlineFilmek(meta) {
         }
 
         // 3b. Check if VOE embed -> decode direct HLS/MP4 on Self-Host
-        if (embedUrl.includes('voe.sx') || embedUrl.includes('voe.')) {
+        if (EP && isVoeCandidateHost(EP)) {
           const voeStreams = await extractVoeDirectStreams(embedUrl, 'OnlineFilmek', postTitle || hu, 'onlinefilmek');
           for (const vs of voeStreams) vs.yearVerified = pageVerified;
           streams.push(...voeStreams);
@@ -311,13 +327,18 @@ async function scrapeOnlineFilmek(meta) {
         }
 
         // 4. Direct video file (.mp4, .m3u8) only — never return HTML iframe embeds that cause infinite buffering in Nuvio
-        if (embedUrl.includes('.mp4') || embedUrl.includes('.m3u8')) {
+        if (EP && /\.mp4$/i.test(EP.pathname) || EP && /\.m3u8$/i.test(EP.pathname)) {
+          // Phase 11M: extension-derived kind only — never invented
+          // 720p/height (mirror test-media-honesty direct passthrough).
+          const kindLabel = /\.m3u8$/i.test(EP.pathname) ? 'HLS' : 'MP4';
           streams.push({
-            name: `[HU] OnlineFilmek 720p HD`,
-            title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen • 720p HD • 🔊 Nyelv ismeretlen`,
+            name: `[HU] OnlineFilmek ${kindLabel}`,
+            title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen • ${kindLabel} • 🔊 Nyelv ismeretlen`,
             url: embedUrl,
-            quality: '720p',
-            height: 720,
+            quality: kindLabel,
+            height: 0,
+            heightSource: 'none',
+            isHls: kindLabel === 'HLS',
             source: 'onlinefilmek',
             yearVerified: pageVerified
           });

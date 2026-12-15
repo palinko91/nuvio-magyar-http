@@ -90,3 +90,15 @@ report (≤ caps/site, bogus-ID control, stop-on-challenge, ≤3 segments,
 - **dmdamedia (live):** homepage 200 but analyzer challenge-stop;
   no relationship evidence collected (conservative stop).
 - All other relationships: unchanged (offline/code evidence only).
+
+## Phase 11H note (2026-12-15)
+
+No relationship changed status in 11H. The discovery-side player
+pipeline (`src/discovery/player.js`) and two-axis link scoring improve
+offline candidate classification (packed/encoded/JSON player configs,
+download-lure and redirector demotions) but produce discovery
+candidates only — they are not relationship evidence and do not upgrade
+any site×hoster pair. OK.ru manifest fetching moved behind pinned
+safeFetch without XFF (filmezek); whether OK.ru relationships still
+resolve live is unverified this phase. See
+[phase11h-findings.md](./phase11h-findings.md).

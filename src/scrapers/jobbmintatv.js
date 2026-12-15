@@ -1,5 +1,5 @@
 const { combineSignal } = require('../utils/deadline');
-const { safeFetchText } = require('../utils/safeFetch');
+const { safeFetchText, safeFetchBytes } = require('../utils/safeFetch');
 /**
  * JobbMintATV Scraper
  * Extracts direct Videa, Indavideo, and OK.ru streams from jobbmintatv.org / jobbmintatv.pro.
@@ -50,11 +50,12 @@ async function scrapeJobbMintATV(meta) {
     for (const baseDom of baseDomains) {
       try {
         const searchUrl = `${baseDom}/ajax.php?keres=${encodeURIComponent(term)}`;
-        const res = await fetch(searchUrl, {
+        const res = await safeFetchBytes(searchUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
           },
-          signal: combineSignal(meta.signal, 4000)
+          signal: meta.signal, timeoutMs: 4000, maxBytes: 4 * 1024 * 1024,
+          allowedHosts: ['jobbmintatv.org', 'jobbmintatv.pro']
         });
         if (!res.ok) continue;
 
@@ -77,7 +78,7 @@ async function scrapeJobbMintATV(meta) {
         const normTarget = normalize(hu);
         const targetSlug = normTarget.replace(/\s+/g, '_');
         const targetYear = meta.year ? parseInt(meta.year, 10) : null;
-        const isSeries = Boolean(meta.season && meta.episode);
+        const isSeries = meta.season != null && meta.episode != null;
         const scoredItems = [];
 
         for (const item of links) {
@@ -122,7 +123,7 @@ async function scrapeJobbMintATV(meta) {
         await Promise.all(candidates.map(async (candidate) => {
           let targetUrl = candidate.url;
 
-          if (meta.season && meta.episode) {
+          if (meta.season != null && meta.episode != null) {
             const s = meta.season;
             const e = meta.episode;
             const cleanUrl = targetUrl.replace(/\/+$/, '');
@@ -147,7 +148,8 @@ async function scrapeJobbMintATV(meta) {
 
             // Verify IMDb ID and release year on candidate page so remakes (e.g. 1960 vs 2016) are never merged
             let pageVerified = false;
-            if (!isSeries) {
+            // Phase 11M: series pages get the IMDb-mismatch reject too.
+            {
               const pageCheck = checkPageMetadata(pageHtml, meta);
               if (!pageCheck.match) return;
               pageVerified = pageCheck.verified === true;

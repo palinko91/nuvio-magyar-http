@@ -14,16 +14,18 @@ const {
   matchesEpisode
 } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
+const { safeFetchText } = require('../utils/safeFetch');
 
-async function searchMeseKincstar(query) {
+async function searchMeseKincstar(query, signal = null) {
   const results = [];
   try {
     const searchUrl = `https://mesekincstar.tv/mesekereso/${encodeURIComponent(query)}`;
-    const res = await fetch(searchUrl, {
+    const res = await safeFetchText(searchUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
       },
-      signal: AbortSignal.timeout(6000)
+      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['mesekincstar.tv']
     });
     if (!res.ok) return results;
 
@@ -48,7 +50,7 @@ async function scrapeMeseFilm(meta) {
   const hu = meta.hungarianTitle || meta.englishTitle;
   if (!hu) return streams;
 
-  const isMovie = meta.type === 'movie' || !meta.season;
+  const isMovie = meta.type === 'movie' || meta.season == null;
   const isSeries = !isMovie;
   const targetYear = meta.year ? parseInt(meta.year, 10) : null;
 
@@ -64,7 +66,7 @@ async function scrapeMeseFilm(meta) {
 
   // Parallelize search queries and candidate detail page processing
   const linkBatches = await Promise.all(
-    queries.map(q => searchMeseKincstar(q).catch(() => []))
+    queries.map(q => searchMeseKincstar(q, meta.signal || null).catch(() => []))
   );
 
   const matchingLinks = [];
@@ -89,9 +91,10 @@ async function scrapeMeseFilm(meta) {
 
   await Promise.allSettled(matchingLinks.map(async (item) => {
     try {
-      const pageRes = await fetch(item.url, {
+      const pageRes = await safeFetchText(item.url.replace(/^http:\/\//i, 'https://'), {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: combineSignal(meta.signal, 4500)
+        signal: meta.signal, timeoutMs: 4500, maxBytes: 4 * 1024 * 1024,
+        allowedHosts: ['mesekincstar.tv']
       });
       if (!pageRes.ok) return;
 

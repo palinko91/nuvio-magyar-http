@@ -1,8 +1,23 @@
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const { unpackPacker, decodeVoePayload, resolveRpmStream, probeHlsHeight } = require('./crypto_decoders');
+const { unpackPacker, unpackPackerAll, decodeVoePayload, resolveRpmStream, probeHlsHeight, probeHlsMaster, probeMp4Signature } = require('./crypto_decoders');
+const { noteReason, diagFromErr, reasonForHttpStatus } = require('./scraper_status');
 const { extractVideaStreams, extractIndavideoStreams } = require('./videa_indavideo');
 const { combineSignal } = require('./deadline');
-const { safeFetchText } = require('./safeFetch');
+const { safeFetchText, isLoopbackHost, isProhibitedIp } = require('./safeFetch');
+// Phase 11P: page-derived media URLs must pass the same basic gate
+// as dispatcher inputs (no credentials, no loopback/private literal
+// hosts) before being emitted to the player.
+function isEmittableDecodedUrl(u) {
+  try {
+    const p = new URL(u);
+    if (p.protocol !== 'http:' && p.protocol !== 'https:') return false;
+    if (p.username || p.password) return false;
+    const h = p.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h || isLoopbackHost(h) || h.endsWith('.local')) return false;
+    if (require('node:net').isIP(h) && isProhibitedIp(h)) return false;
+    return true;
+  } catch { return false; }
+}
 
 /**
  * Universal Direct HTTP Stream Unpacker for Hungarian Aggregators
@@ -94,12 +109,13 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
     // unhandled rejection behind.
     const capPromise = (async () => {
       try {
-        const capRes = await fetch(`https://api.d.tube/videos/${uuid}/captions`, {
+        const capRes = await safeFetchText(`https://api.d.tube/videos/${uuid}/captions`, {
           headers: { 'User-Agent': UA, Referer: 'https://play.d.tube/' },
-          signal: combineSignal(signal, 4000)
+          signal, timeoutMs: 4000, maxBytes: 1024 * 1024,
+          allowedHosts: ['d.tube']
         });
         if (!capRes.ok) return false;
-        const capJson = await capRes.json();
+        const capJson = JSON.parse(await capRes.text());
         const caps = Array.isArray(capJson?.captions) ? capJson.captions : [];
         return caps.some(c => String(c?.lang || '').toLowerCase().startsWith('hu'));
       } catch {
@@ -112,7 +128,7 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
     for (const gw of DTUBE_GATEWAYS) {
       try {
         const masterUrl = `${gw}/videos/${uuid}/master.m3u8`;
-        const res = await fetch(masterUrl, { headers, signal: combineSignal(signal, 6000) });
+        const res = await safeFetchText(masterUrl, { headers, signal, timeoutMs: 6000, maxBytes: 1024 * 1024, allowedHosts: ['d.tube'] });
         if (res.ok) {
           const txt = await res.text();
           if (txt && txt.includes('#EXTM3U')) {
@@ -326,6 +342,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
     // If voe.sx is blocked by DDoS-Guard / Cloudflare challenge on datacenter IPs,
     // directly query the active mirror domain (susanexpectcare.com) which has no challenge
     if ((!html || html.includes('DDoS-Guard') || html.includes('ddos-guard') || html.length < 2000) && slug) {
+      if (html && (html.includes('DDoS-Guard') || html.includes('ddos-guard'))) noteReason('blocked_or_auth', 'embed');
       try {
         const mirrorUrl = `https://susanexpectcare.com/${slug}`;
         const mirrorRes = await voeFetchValidated(mirrorUrl, {
@@ -381,8 +398,16 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
           const pu = new URL(data.source);
           if (pu.protocol === 'https:' && !pu.username && !pu.password && !voeIsPrivateHost(pu.hostname.toLowerCase())) probeUrl = pu.href;
         } catch {}
-        if (probeUrl && mp4Url && typeof probeHlsHeight === 'function') {
-          hlsHeight = await probeHlsHeight(probeUrl, headers, 2500, signal);
+        let driftMistimed = null;
+        if (probeUrl && mp4Url && typeof probeHlsMaster === 'function') {
+          // Phase 11K (Agent C): declared height alone does not prove
+          // playability — the documented VOE CMAF defect mistimes the
+          // video rendition's EXTINF on an otherwise readable master.
+          // A proven mistiming strips the verified flag so the MP4
+          // sibling (same essence) ranks first.
+          const pr = await probeHlsMaster(probeUrl, headers, 2500, signal);
+          hlsHeight = pr.height;
+          driftMistimed = pr.driftMistimed;
         }
         if (data.source && data.source.startsWith('http')) {
           const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
@@ -395,7 +420,8 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
             height: hlsHeight,
             heightSource: hlsHeight > 0 ? 'probe' : 'none',
             huEvidence: 'none',
-            hlsVerified: hlsHeight > 0,
+            hlsVerified: hlsHeight > 0 && driftMistimed !== true,
+            hlsDriftMistimed: driftMistimed === true,
             isHls: true,
             hoster: 'VOE',
             headers,
@@ -406,6 +432,12 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
           });
         }
         if (mp4Url) {
+          // Phase 11M: bounded container-signature probe. Definite
+          // invalid drops only the MP4 sibling (HLS stays); unverified
+          // keeps it demoted (mp4Verified:false + no borrowed height).
+          const sig = await probeMp4Signature(mp4Url, headers, 2500, signal);
+          if (sig.verdict === 'invalid') noteReason(sig.reason || 'invalid_media', 'media');
+          if (sig.verdict !== 'invalid') {
           const mp4Height = hlsHeight;
           const mp4Label = mp4Height > 0 ? `${mp4Height}p MP4` : 'MP4';
           streams.push({
@@ -415,7 +447,8 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
             playerUrl: currentUrl,
             quality: mp4Height > 0 ? `${mp4Height}p` : 'MP4',
             height: mp4Height,
-            heightSource: mp4Height > 0 ? 'probe' : 'none',
+            heightSource: mp4Height > 0 ? 'declared' : 'none',
+            mp4Verified: sig.verdict === 'valid' ? true : false,
             huEvidence: 'none',
             isHls: false,
             hoster: 'VOE',
@@ -425,6 +458,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
               proxyHeaders: { request: headers }
             }
           });
+          }
         }
       }
     }
@@ -460,13 +494,19 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
 async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle = '', hostName = 'Hoster', signal = null) {
   const streams = [];
   try {
-    const r = await fetch(embedUrl, {
+    // Phase 11I (2C): Tier-2 pinned safeFetch (embed URL is page-derived;
+    // dispatcher hostname-gates it). https/default-port only now.
+    const r = await safeFetchText(embedUrl, {
       headers: { 'User-Agent': UA, Referer: embedUrl },
-      signal: combineSignal(signal, 6000)
+      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024
     });
-    if (!r.ok) return streams;
+    if (!r.ok) { noteReason(reasonForHttpStatus(r.status), 'embed'); return streams; }
     const html = await r.text();
-    const unpacked = unpackPacker(html) || html;
+    // Phase 11K (Agent B): prefer the bounded multi-block unpacker
+    // (quote variants + c<=10000); legacy single-block copy remains
+    // as fallback, then raw HTML.
+    const unpackedAll = unpackPackerAll(html);
+    const unpacked = (unpackedAll.length ? unpackedAll.join('\n') : null) || unpackPacker(html) || html;
     const origin = new URL(r.url || embedUrl).origin;
     const headers = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
 
@@ -474,7 +514,11 @@ async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle
     const seen = new Set();
     for (const m of m3u8Matches) {
       const u = m[1].replace(/\\+/g, '');
-      if (seen.has(u)) continue;
+      // Phase 11O: the sample-decoy filter existed only in the MP4
+      // branch; a BBB .m3u8 here suppressed MP4 probing entirely and
+      // shadowed the dedicated extractor terminally.
+      if (seen.has(u) || u.toLowerCase().includes('big_buck_bunny')) continue;
+      if (!isEmittableDecodedUrl(u)) { noteReason('invalid_url_or_redirect', 'embed'); continue; }
       seen.add(u);
       streams.push({
         name: `🇭🇺 ${sourceLabel}\nHLS`,
@@ -492,10 +536,22 @@ async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle
 
     if (streams.length === 0) {
       const mp4Matches = [...unpacked.matchAll(/(https?:\/\/[^\s"'<>\\]+\.mp4[^\s"'<>\\]*)/gi)];
+      // Phase 11M: bounded signature probe per match (definite
+      // invalid dropped; unverified kept but demoted). Matches are
+      // normally 1-3; cap probes at 3 to bound latency.
+      let probed = 0;
       for (const m of mp4Matches) {
         const u = m[1].replace(/\\+/g, '');
-        if (seen.has(u) || u.includes('Big_Buck_Bunny')) continue;
+        if (seen.has(u) || u.toLowerCase().includes('big_buck_bunny')) continue;
+        if (!isEmittableDecodedUrl(u)) { noteReason('invalid_url_or_redirect', 'embed'); continue; }
         seen.add(u);
+        let mp4Verified = false;
+        if (probed < 3) {
+          probed++;
+          const sig = await probeMp4Signature(u, headers, 1500, signal);
+          if (sig.verdict === 'invalid') { noteReason(sig.reason || 'invalid_media', 'media'); continue; }
+          mp4Verified = sig.verdict === 'valid' ? true : false;
+        }
         streams.push({
           name: `🇭🇺 ${sourceLabel}\nMP4`,
           title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen • 🌐 ${hostName}`,
@@ -503,6 +559,7 @@ async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle
           quality: 'MP4',
           height: 0,
           heightSource: 'none',
+          mp4Verified,
           huEvidence: 'none',
           headers
         });
@@ -516,10 +573,13 @@ async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '', si
   const streams = [];
   try {
     const url = embedUrl.startsWith('//') ? 'https:' + embedUrl : embedUrl;
-    const html = await fetch(url, {
+    const okRes = await safeFetchText(url.replace(/^http:\/\//i, 'https://'), {
       headers: { 'User-Agent': UA, Referer: 'https://ok.ru/' },
-      signal: combineSignal(signal, 6000)
-    }).then((r) => r.text());
+      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['ok.ru', 'odnoklassniki.ru']
+    });
+    if (!okRes.ok) return streams;
+    const html = await okRes.text();
 
     const optsMatch = html.match(/data-options="([^"]+)"/i);
     if (!optsMatch) return streams;
@@ -574,25 +634,41 @@ async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '', si
  * attempts to resolve direct HTTP streams (`.m3u8` / `.mp4`).
  */
 async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '', clientIp = null, hostUrl = null, signal = null) {
-  if (!rawUrl || typeof rawUrl !== 'string') return [];
+  if (!rawUrl || typeof rawUrl !== 'string') { noteReason('invalid_url_or_redirect', 'embed'); return []; }
   let url = rawUrl.trim();
   if (url.startsWith('//')) url = 'https:' + url;
-  if (!url.startsWith('http')) return [];
+  if (!url.startsWith('http')) { noteReason('invalid_url_or_redirect', 'embed'); return []; }
 
+  // Phase 11I (2E): parsed-hostname dispatch. Previously every branch
+  // matched substrings of the WHOLE URL, so a trusted name in path,
+  // query, fragment, or userinfo — or a suffix host such as
+  // `voe.sx.attacker.example` / `notvidea.hu` — routed to the trusted
+  // extractor, several of which then fetched the attacker URL as-is.
+  // Predicates/order/terminality below are unchanged; only matching
+  // moved from substrings to parsed hostname rules (hostMatch.js).
+  const { parseEmbedUrl, regIs, segIs, hosterGate, isVoeCandidateHost } = require('./hostMatch');
+  const P = parseEmbedUrl(url);
+  if (!P) { noteReason('invalid_url_or_redirect', 'embed'); return []; }
+  if (P.hasCreds) { noteReason('invalid_url_or_redirect', 'embed'); return []; }
   const lower = url.toLowerCase();
 
-  if (lower.includes('videa.hu') || lower.includes('videakid.hu')) {
-    return extractVideaStreams(url, sourceLabel, customTitle, signal);
+  if (hosterGate(P) && (regIs(P, 'videa.hu') || regIs(P, 'videakid.hu'))) {
+    const r = await extractVideaStreams(url, sourceLabel, customTitle, signal);
+    if (!r || r.length === 0) noteReason('extraction_failed', 'embed');
+    return r;
   }
-  if (lower.includes('indavideo.hu')) {
-    return extractIndavideoStreams(url, sourceLabel, customTitle, signal);
+  if (hosterGate(P) && regIs(P, 'indavideo.hu')) {
+    const r = await extractIndavideoStreams(url, sourceLabel, customTitle, signal);
+    if (!r || r.length === 0) noteReason('extraction_failed', 'embed');
+    return r;
   }
-  if (lower.includes('play.d.tube')) {
+  if (P.host === 'play.d.tube') {
     const dtubeStreams = await extractDtube(url, sourceLabel, customTitle, clientIp, signal);
     if (dtubeStreams && dtubeStreams.length > 0) return dtubeStreams;
+    noteReason('extraction_failed', 'embed');
     return [];
   }
-  if (lower.includes('rpmstream') || lower.includes('rpmvid') || lower.includes('rpmhub') || lower.includes('rpmshare')) {
+  if (hosterGate(P) && ['rpmstream', 'rpmvid', 'rpmhub', 'rpmshare'].some(s => segIs(P, s))) {
     const rpm = await resolveRpmStream(url, undefined, signal);
     if (rpm) {
       return [{
@@ -608,44 +684,21 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
         headers: rpm.headers
       }];
     }
+    noteReason('extraction_failed', 'embed');
     return [];
   }
-  const isVoeCandidate = (
-    lower.includes('voe.sx') ||
-    lower.includes('voe.') ||
-    lower.includes('voe-') ||
-    lower.includes('shanelocaldog') ||
-    lower.includes('walterprettytheir') ||
-    lower.includes('yodelswart') ||
-    lower.includes('launchreliant') ||
-    lower.includes('diananatureforeign') ||
-    lower.includes('susanexpectcare') ||
-    lower.includes('jilliandeborah') ||
-    lower.includes('reputationsicklyheavily') ||
-    lower.includes('tupacpreston') ||
-    lower.includes('cloudwindow') ||
-    lower.includes('ugc-cdn') ||
-    lower.includes('eunice') ||
-    lower.includes('generousdiscipline') ||
-    lower.includes('audaciouscarpenter') ||
-    lower.includes('fractional') ||
-    lower.includes('timely') ||
-    lower.includes('fidget') ||
-    lower.includes('wolf') ||
-    lower.includes('leona') ||
-    lower.includes('stephanie') ||
-    lower.includes('donald') ||
-    lower.includes('mikayla') ||
-    lower.includes('greys')
-  );
+  const isVoeCandidate = isVoeCandidateHost(P);
   if (isVoeCandidate) {
     const voeStreams = await extractVoe(url, sourceLabel, customTitle, clientIp, signal);
     if (voeStreams && voeStreams.length > 0) return voeStreams;
+    noteReason('extraction_failed', 'embed');
   }
-  if (lower.includes('ok.ru') || lower.includes('odnoklassniki.ru')) {
-    return extractOkRu(url, sourceLabel, customTitle, signal);
+  if (hosterGate(P) && (regIs(P, 'ok.ru') || regIs(P, 'odnoklassniki.ru'))) {
+    const r = await extractOkRu(url, sourceLabel, customTitle, signal);
+    if (!r || r.length === 0) noteReason('extraction_failed', 'embed');
+    return r;
   }
-  if (lower.includes('vidmoly')) {
+  if (hosterGate(P) && segIs(P, 'vidmoly')) {
     const vidmolyStreams = await extractVidmoly(url, sourceLabel, customTitle, clientIp, signal);
     if (vidmolyStreams.length > 0) return vidmolyStreams;
   }
@@ -656,24 +709,24 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   // (single player, no iframe/AJAX/API; only thumbnail/counter endpoints).
   // Fail closed here so bigwarp URLs never reach the VOE-guess fallback
   // below (whose path-shape heuristic would otherwise fetch the page).
-  if (lower.includes('bigwarp')) return [];
-  if (
-    lower.includes('filemoon') ||
-    lower.includes('kerapoxy') ||
-    lower.includes('streamwish') ||
-    lower.includes('wishembed') ||
-    lower.includes('vidoza') ||
-    lower.includes('speedfiles') ||
-    lower.includes('luluvdo') ||
-    lower.includes('Goodstream'.toLowerCase()) ||
-    lower.includes('supervideo')
-  ) {
+  if (segIs(P, 'bigwarp')) { noteReason('unsupported_host', 'embed'); return []; }
+  if (hosterGate(P) && ['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'].some(s => segIs(P, s))) {
     const hostDomain = new URL(url).hostname.replace(/^www\./, '');
-    return extractPackerHoster(url, sourceLabel, customTitle, hostDomain, signal);
+    const packed = await extractPackerHoster(url, sourceLabel, customTitle, hostDomain, signal);
+    if (packed.length > 0) return packed;
+    // Phase 11O: packer-empty falls through for the WHOLE packer
+    // family (11K had narrowed this to filemoon/luluvdo). A decoded
+    // but empty/unusable packer result must not terminally shadow
+    // the direct-passthrough / secondary-extractor paths; the
+    // VOE-guess exclusion below prevents a duplicate VOE re-fetch
+    // of these known non-VOE hosts. Successful packer results keep
+    // exactly the previous terminal behavior.
+    noteReason('extraction_failed', 'embed');
   }
 
-  // Direct .m3u8 or .mp4 URL
-  if (/\.m3u8(\?|$)/i.test(lower)) {
+  // Direct .m3u8 or .mp4 URL (pathname extension only — a media
+  // extension in query/fragment is not a media endpoint)
+  if (/\.m3u8$/i.test(P.pathname)) {
     const origin = new URL(url).origin;
     return [{
       name: `🇭🇺 ${sourceLabel}\nHLS`,
@@ -691,12 +744,24 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   const { resolveExtraNetMoziHoster } = require('./netmozi_hosters');
   const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle, hostUrl, signal);
   if (extraStreams !== null) {
-    return extraStreams;
+    if (extraStreams.length === 0) {
+      noteReason('extraction_failed', 'embed');
+      // Phase 11P: a recognized-but-failed secondary must not block
+      // the direct-.mp4 passthrough below (pathname-proven file).
+      if (!/\.mp4$/i.test(P.pathname)) return extraStreams;
+    } else {
+      return extraStreams;
+    }
   }
 
-  if (/\.mp4(\?|$)/i.test(lower)) {
+  if (/\.mp4$/i.test(P.pathname)) {
     const origin = new URL(url).origin;
     const reqHeaders = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
+    // Phase 11M: a `.mp4` pathname alone is not media evidence.
+    // Definite-invalid (HTML/error/init-segment) is dropped;
+    // unverified is kept but flagged for demotion downstream.
+    const sig = await probeMp4Signature(url, reqHeaders, 2000, signal);
+    if (sig.verdict === 'invalid') { noteReason(sig.reason || 'invalid_media', 'media'); return []; }
     return [{
       name: `🇭🇺 ${sourceLabel}\nMP4`,
       title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen`,
@@ -705,6 +770,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
       quality: 'MP4',
       height: 0,
       heightSource: 'none',
+      mp4Verified: sig.verdict === 'valid' ? true : false,
       huEvidence: 'none',
       isHls: false,
       headers: reqHeaders,
@@ -715,14 +781,31 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     }];
   }
 
-  // Smart fallback: check if unknown URL might be an unlisted VOE mirror
-  if (/^https?:\/\/[^/]+\/(?:[a-zA-Z0-9]{8,20}|e\/[a-zA-Z0-9]+|d\/[a-zA-Z0-9]+)\/?$/.test(url)) {
+  // Smart fallback: check if unknown URL might be an unlisted VOE mirror.
+  // Phase 11I: evaluated on the parsed URL behind the same hard gate
+  // (https, no creds — checked above — default port, ASCII host), and
+  // never for download-only/bigwarp hosts. Residual accepted trade-off:
+  // unknown mirrors cannot be host-trusted by construction; the fetched
+  // page must still speak the VOE payload shape to emit anything.
+  const { isDownloadOnlyHost } = require('./netmozi_hosters');
+  if (hosterGate(P) && P.u.protocol === 'https:' && !P.u.search
+    && !segIs(P, 'bigwarp')
+    && !['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'].some(s => segIs(P, s))
+    && !isDownloadOnlyHost(url)
+    && /^\/(?:[a-zA-Z0-9]{8,20}|e\/[a-zA-Z0-9]+|d\/[a-zA-Z0-9]+)\/?$/.test(P.pathname)) {
     try {
       const voeFallback = await extractVoe(url, sourceLabel, customTitle, clientIp, signal);
       if (voeFallback && voeFallback.length > 0) return voeFallback;
     } catch (e) {}
   }
 
+  // Phase 11P: only claim unsupported when no earlier stage recorded
+  // a more specific cause (extraction_failed etc. outrank by being
+  // the sole note; priority order would otherwise mask them).
+  try {
+    const ctx = require('./scraper_status').getStatusContext();
+    if (!ctx || !Array.isArray(ctx.events) || ctx.events.length === 0) noteReason('unsupported_host', 'embed');
+  } catch { noteReason('unsupported_host', 'embed'); }
   return [];
 }
 

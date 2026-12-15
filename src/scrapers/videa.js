@@ -39,15 +39,16 @@ function rc4Decrypt(cipherBuf, keyStr) {
 /**
  * Extracts streams using fcode (Videa's internal format used to bypass noembed blocks).
  */
-async function extractVideaFCodeStreams(fcode) {
+async function extractVideaFCodeStreams(fcode, signal = null) {
   try {
     const playerUrl = `https://videa.hu/player?f=${encodeURIComponent(fcode)}&s=%7B%22loc%22%3A1%7D`;
-    const resp = await fetch(playerUrl, {
+    const resp = await safeFetchText(playerUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         'Referer': 'https://videa.hu/'
       },
-      signal: AbortSignal.timeout(6000)
+      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['videa.hu']
     });
     if (!resp.ok) return null;
 
@@ -89,12 +90,13 @@ async function extractVideaFCodeStreams(fcode) {
     const _t = c.h + c.c;
 
     const xmlUrl = `https://videa.hu/player/xml?f=${encodeURIComponent(fcode)}&s=%7B%22loc%22%3A1%7D&_s=${encodeURIComponent(_s)}&_t=${encodeURIComponent(_t)}`;
-    const xmlResp = await fetch(xmlUrl, {
+    const xmlResp = await safeFetchText(xmlUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         'Referer': 'https://videa.hu/'
       },
-      signal: AbortSignal.timeout(6000)
+      signal, timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+      allowedHosts: ['videa.hu']
     });
     const xs = xmlResp.headers.get('x-videa-xs') || '';
     c.f = xs;
@@ -165,7 +167,7 @@ const MAX_VIDEA_CACHE = 80;
  * Extracts streams and metadata (including duration in seconds) from a Videa video code
  * with in-memory TTL caching and concurrent request deduplication.
  */
-async function extractVideaStreams(vcode) {
+async function extractVideaStreams(vcode, signal = null) {
   if (!vcode) return null;
   const cached = VIDEA_EXTRACT_CACHE.get(vcode);
   if (cached && Date.now() - cached.ts < VIDEA_CACHE_TTL_MS) {
@@ -174,7 +176,7 @@ async function extractVideaStreams(vcode) {
   if (VIDEA_INFLIGHT.has(vcode)) {
     return VIDEA_INFLIGHT.get(vcode);
   }
-  const promise = _extractVideaStreamsUncached(vcode)
+  const promise = _extractVideaStreamsUncached(vcode, signal)
     .then(data => {
       VIDEA_INFLIGHT.delete(vcode);
       if (data) {
@@ -194,14 +196,15 @@ async function extractVideaStreams(vcode) {
   return promise;
 }
 
-async function _extractVideaStreamsUncached(vcode) {
+async function _extractVideaStreamsUncached(vcode, signal = null) {
   try {
     const playerUrl = `https://videa.hu/player?v=${vcode}`;
-    const resp = await fetch(playerUrl, {
+    const resp = await safeFetchText(playerUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
       },
-      signal: AbortSignal.timeout(6000)
+      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['videa.hu']
     });
     if (!resp.ok) return null;
 
@@ -243,11 +246,12 @@ async function _extractVideaStreamsUncached(vcode) {
     const _t = c.h + c.c;
 
     const xmlUrl = `https://videa.hu/player/xml?v=${vcode}&_s=${encodeURIComponent(_s)}&_t=${encodeURIComponent(_t)}`;
-    const xmlResp = await fetch(xmlUrl, {
+    const xmlResp = await safeFetchText(xmlUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
       },
-      signal: AbortSignal.timeout(6000)
+      signal, timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+      allowedHosts: ['videa.hu']
     });
     const xs = xmlResp.headers.get('x-videa-xs') || '';
     c.f = xs;
@@ -394,7 +398,7 @@ function hasVerifiedYearInTitle(candidateTitle, targetYear, targetTitle = '') {
  */
 function isValidRuntime(durationSeconds, meta) {
   if (!durationSeconds || durationSeconds <= 0) return true;
-  const isMovie = !meta || meta.type === 'movie' || !meta.season;
+  const isMovie = !meta || !(meta.type === 'series' || meta.type === 'tv' || meta.season != null);
 
   if (meta && meta.runtimeMinutes && meta.runtimeMinutes > 0) {
     const targetSec = meta.runtimeMinutes * 60;
@@ -421,7 +425,9 @@ function isValidRuntime(durationSeconds, meta) {
  */
 function checkPageMetadata(pageHtml, meta) {
   if (!pageHtml || !meta) return { match: true, verified: false };
-  const isMovie = meta.type === 'movie' || !meta.season;
+  // Phase 11M: season 0 (specials) is a series — `!meta.season` used
+  // to misroute specials into the movie year branch.
+  const isMovie = !(meta.type === 'series' || meta.type === 'tv' || meta.season != null);
 
   // 1. Check explicit IMDb ID on the page (100% authoritative like pengu.uk)
   if (meta.imdbId && /^tt\d+$/.test(meta.imdbId)) {
@@ -539,14 +545,26 @@ function isTitleMatch(targetTitle, candidateTitle, targetYear, isSeries = false)
 }
 
 function matchesEpisode(title, season, episode, epTitle = '') {
-  if (!season && !episode) return true;
+  // Phase 11O: season/episode 0 (specials) are real values — missing
+  // means null/undefined only, never falsy.
+  if (season == null && episode == null) return true;
   const t = title.toLowerCase();
-  const sNum = season ? parseInt(season, 10) : null;
-  const eNum = episode ? parseInt(episode, 10) : null;
+  const sNum = season != null ? parseInt(season, 10) : null;
+  const eNum = episode != null ? parseInt(episode, 10) : null;
+  // Phase 11K (Agent A): episode-title comparison must use the same
+  // diacritic-insensitive form as title matching — raw includes()
+  // never matched unaccented candidate titles against accented
+  // episode titles (and vice versa).
+  const normEp = (s) => String(s || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const tNorm = normEp(t);
+  const epNorm = epTitle && epTitle.length >= 4 ? normEp(epTitle) : '';
+  const epTitleHit = !!epNorm && tNorm.includes(epNorm);
 
   // Reject immediately if an explicit "X. évad" or "Season X" in the title contradicts the requested season
   const evadMatch = t.match(/(\d+)\s*\.?\s*[eé]vad/i) || t.match(/season\s*(\d+)/i);
-  if (evadMatch && sNum) {
+  if (evadMatch && sNum != null) {
     const s = parseInt(evadMatch[1], 10);
     if (!isNaN(s) && s !== sNum) {
       return false;
@@ -558,19 +576,28 @@ function matchesEpisode(title, season, episode, epTitle = '') {
   if (seMatch) {
     const s = parseInt(seMatch[1], 10);
     const e = parseInt(seMatch[2], 10);
-    return e === eNum && (!sNum || s === sNum || isNaN(s));
+    return e === eNum && (sNum == null || s === sNum || isNaN(s));
   }
 
-  // If requesting Season > 1 and there is no SxxExx / NxM / "X. évad" in the title (unless episode title matches), reject bare "1. rész"
-  if (sNum && sNum > 1 && !evadMatch) {
-    if (epTitle && epTitle.length >= 4 && t.includes(epTitle.toLowerCase())) {
+  // Phase 11P: an explicit episode number contradicts the request —
+  // epTitle similarity must not override numeric evidence.
+  if (eNum != null) {
+    const explicitEp = (t.match(/(\d+)\s*\.?\s*r[eé]sz/i) || t.match(/(\d+)\s*\.?\s*epizód/i) || t.match(/episode\s*(\d+)/i) || [])[1];
+    if (explicitEp != null && parseInt(explicitEp, 10) !== eNum) return false;
+  }
+
+  // If requesting Season > 1 (or Season 0 specials) and there is no
+  // SxxExx / NxM / "X. évad" in the title (unless episode title
+  // matches), reject bare "N. rész" — it carries no season evidence.
+  if (sNum != null && sNum !== 1 && !evadMatch) {
+    if (epTitleHit) {
       return true;
     }
     return false;
   }
 
   // If episode title is known (e.g. "A vérdíj")
-  if (epTitle && epTitle.length >= 4 && t.includes(epTitle.toLowerCase())) {
+  if (epTitleHit) {
     return true;
   }
 
@@ -588,7 +615,39 @@ function matchesEpisode(title, season, episode, epTitle = '') {
     return e === eNum;
   }
 
+  // Check "Episode X" / "Epizód X" (number after the word)
+  const epAfterMatch = t.match(/\b(?:episode|epiz[oó]d)\s*(\d+)/i);
+  if (epAfterMatch) {
+    const e = parseInt(epAfterMatch[1], 10);
+    return e === eNum;
+  }
+
+  // Phase 11K (Agent A): when an episode was requested and none of the
+  // notations above matched, the title carries no positive episode
+  // evidence — do not default-accept (a bare show title silently
+  // matched every episode). Season-only requests keep accepting here
+  // (contradicting seasons were already rejected above).
+  if (eNum != null && !isNaN(eNum)) return false;
   return true;
+}
+
+/**
+ * Phase 11K consolidation (Agent A/E): anchored season-title test for
+ * season-page gates (filmezek). The previous substring test
+ * `title.includes(season + '.')` matched "11." when season=1 and any
+ * incidental "1." in a title. Accepts only explicit season encodings:
+ * "N. évad", "Season N", or SxE with matching S. No season requested
+ * (or unparseable) keeps the historical accept.
+ */
+function matchesSeasonTitle(title, season) {
+  if (season == null) return true;
+  const s = parseInt(season, 10);
+  if (!Number.isFinite(s)) return true;
+  const t = String(title || '').toLowerCase();
+  if (new RegExp('(^|[^0-9])' + s + '\\s*\\.?\\s*(?:évad|evad)\\b').test(t)) return true;
+  if (new RegExp('\\bseason\\s*0*' + s + '(?![0-9])').test(t)) return true;
+  if (new RegExp('\\bs0*' + s + 'e\\d').test(t)) return true;
+  return false;
 }
 
 /**
@@ -599,11 +658,11 @@ async function scrapeVidea(meta) {
   const hu = meta.hungarianTitle || meta.englishTitle;
   if (!hu) return streams;
 
-  const isMovie = meta.type === 'movie' || !meta.season;
+  const isMovie = meta.type === 'movie' || meta.season == null;
   const targetYear = meta.year ? parseInt(meta.year, 10) : null;
 
   const searchTerms = [];
-  if (meta.season && meta.episode) {
+  if (meta.season != null && meta.episode != null) {
     const s = meta.season;
     const e = meta.episode;
     const sPad = String(s).padStart(2, '0');
@@ -634,9 +693,10 @@ async function scrapeVidea(meta) {
     searchTerms.slice(0, 4).map(async (term) => {
       try {
         const searchUrl = `https://videa.hu/kereses/${encodeURIComponent(term)}`;
-        const res = await fetch(searchUrl, {
+        const res = await safeFetchText(searchUrl, {
           headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-          signal: combineSignal(meta.signal, 4000)
+          signal: meta.signal, timeoutMs: 4000, maxBytes: 4 * 1024 * 1024,
+          allowedHosts: ['videa.hu']
         });
         return res.ok ? await res.text() : '';
       } catch {
@@ -668,7 +728,7 @@ async function scrapeVidea(meta) {
   // Parallel stream extraction across all top candidates
   const videoDataList = await Promise.all(
     candidateItems.map(async (item) => {
-      const data = await extractVideaStreams(item.vid).catch(() => null);
+      const data = await extractVideaStreams(item.vid, meta.signal || null).catch(() => null);
       if (data && !data.uploadYear && item.cardUploadYear) {
         data.uploadYear = item.cardUploadYear;
       }
@@ -744,5 +804,6 @@ module.exports = {
   extractCandidateYears,
   extractUploadYearFromText,
   checkPageMetadata,
-  matchesEpisode
+  matchesEpisode,
+  matchesSeasonTitle
 };

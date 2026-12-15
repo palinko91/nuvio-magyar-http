@@ -7,6 +7,7 @@
  * Signed URL values are redacted in all outputs (canonical.redactUrl).
  */
 const { classifyHosterUrl } = require('./hosterRegistry');
+const { scoreLink } = require('./linkScore');
 const { classifySiteDomain } = require('./siteRegistry');
 const { canonicalHost, canonicalUrl, redactUrl, registrableDomain, bodyHash } = require('./canonical');
 
@@ -17,11 +18,27 @@ function decodeEntities(s) {
   return String(s || '').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\\u0026/g, '&');
 }
 
+/** Phase 11H: bounded per-link DOM context (anchor text, hidden markers,
+ * download attributes, ancestor snippet) for explainable scoring. */
+function linkContext(body, m, kind) {
+  const idx = typeof m.index === 'number' ? m.index : 0;
+  const snippet = body.slice(Math.max(0, idx - 250), idx + 300);
+  let anchorText = '';
+  const after = body.slice(idx + m[0].length, idx + m[0].length + 300);
+  const am = after.match(/^[^<]*>([\s\S]{0,200}?)<\/a>/i);
+  if (am) anchorText = am[1].replace(/<[^>]+>/g, ' ').trim().slice(0, 120);
+  const tagSlice = body.slice(Math.max(0, idx - 300), idx + m[0].length);
+  const hidden = /\bwidth\s*=\s*["']?0["'\s>]|\bheight\s*=\s*["']?0["'\s>]|display\s*:\s*none|visibility\s*:\s*hidden/i.test(tagSlice);
+  const downloadAttr = /[\s<]download(?:[\s=>/]|$)/i.test(tagSlice);
+  const dm = tagSlice.match(/data-link-type\s*=\s*["']([^"']+)["']/i);
+  return { kind, snippet, anchorText, hidden, downloadAttr, dataLinkType: dm ? dm[1] : null };
+}
+
 function extractRawLinks(html, baseUrl) {
   const out = [];
   const seen = new Set();
   const body = String(html || '');
-  const push = (raw, kind) => {
+  const push = (raw, kind, m) => {
     if (!raw) return;
     const v = decodeEntities(raw).trim();
     if (!v || v.startsWith('#') || v.startsWith('javascript:') || v.startsWith('mailto:')) return;
@@ -32,14 +49,14 @@ function extractRawLinks(html, baseUrl) {
     const key = canon || abs;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({ url: abs, kind });
+    out.push({ url: abs, kind, context: m ? linkContext(body, m, kind) : undefined });
   };
-  for (const m of body.matchAll(IFRAME_RE)) push(m[1], 'iframe');
-  for (const m of body.matchAll(ATTR_RE)) push(m[1], 'attr');
+  for (const m of body.matchAll(IFRAME_RE)) push(m[1], 'iframe', m);
+  for (const m of body.matchAll(ATTR_RE)) push(m[1], 'attr', m);
   // DooPlayer option triples + NetMozi-style loader/data attrs captured via data-* above;
   // also inline media refs in scripts (packed configs handled in player analysis)
-  for (const m of body.matchAll(/["'](https?:\/\/[^"'\s]+\.(?:m3u8|mp4|mpd)(?:\?[^"'\s]*)?)["']/gi)) push(m[1], 'inline-media');
-  for (const m of body.matchAll(/(?:source|file|url|streaming_url|wurl)\s*[:=]\s*["']([^"']+)["']/gi)) push(m[1], 'player-config');
+  for (const m of body.matchAll(/["'](https?:\/\/[^"'\s]+\.(?:m3u8|mp4|mpd)(?:\?[^"'\s]*)?)["']/gi)) push(m[1], 'inline-media', m);
+  for (const m of body.matchAll(/(?:source|file|url|streaming_url|wurl)\s*[:=]\s*["']([^"']+)["']/gi)) push(m[1], 'player-config', m);
   return out;
 }
 
@@ -48,7 +65,7 @@ const CDN_HINTS = [/cdn/i, /akamai/, /cloudfront/, /googleusercontent/, /fastly/
 const AD_HOST_HINTS = ['doubleclick.net', 'googlesyndication.com', 'a-ads.com', 'popads.net', 'exoclick.com', 'adsterra', 'propellerads', 'onclickads', 'adsrvr.net', 'smartadserver.com', 'amazon-adsystem.com', '/ads/', 'adsbygoogle'];
 const TRACKING_HOST_HINTS = ['googletagmanager.com', 'google-analytics.com', 'connect.facebook.net', 'bat.bing.com', 'hotjar', 'clarity.ms', 'scorecardresearch.com', 'analytics.', '/pixel', 'tr?id='];
 
-function classifyLink(rawUrl, pageUrl) {
+function classifyLink(rawUrl, pageUrl, context = {}) {
   const hoster = classifyHosterUrl(rawUrl);
   const site = classifySiteDomain(rawUrl);
   let pageHost = null, sameRegistrable = false;
@@ -56,9 +73,18 @@ function classifyLink(rawUrl, pageUrl) {
   const host = String(hoster.canonicalHost || '');
   let pathname = '';
   try { pathname = new URL(rawUrl).pathname || ''; } catch {}
+  // Phase 11H: explainable two-axis score (linkScore). Score signals
+  // demote specific cascade verdicts; no single signal promotes.
+  const score = scoreLink(rawUrl, pageUrl, context);
+  const riskIds = new Set(score.signals.filter(s => s.axis === 'risk').map(s => s.id));
   let kind, reason;
   if (hoster.kind === 'download-only') { kind = 'download-only'; reason = 'download-only host list'; }
-  else if (hoster.kind === 'media-endpoint') { kind = 'media-endpoint'; reason = `direct media path (${hoster.mediaFormat || 'media'})`; }
+  else if (riskIds.has('known-shortener')) { kind = 'redirector'; reason = 'known URL shortener/redirector — destination is not classified from this URL'; }
+  else if (riskIds.has('known-ad-registrable') && (hoster.kind === 'media-endpoint' || hoster.kind === 'hoster')) { kind = 'advertisement'; reason = 'known advertising registrable demotes media-shaped URL'; }
+  else if (riskIds.has('nested-url-param') && (hoster.kind === 'media-endpoint' || hoster.kind === 'hoster')) { kind = 'unknown'; reason = 'redirector: destination URL nested in query parameter — never trusted as this link host (must not be fetched automatically)'; }
+  else if (hoster.kind === 'hoster' && riskIds.has('punycode-host') && String(hoster.via || '').includes('substring_legacy')) { kind = 'unknown'; reason = 'punycode host with legacy-substring registry match only — not trusted as hoster (must not be fetched automatically)'; }
+  else if (hoster.kind === 'media-endpoint' && (riskIds.has('anchor-download') || riskIds.has('download-attr') || riskIds.has('host-download-token'))) { kind = 'download-only'; reason = 'download-lure context demotes filename media claim (extension alone is not media evidence)'; }
+  else if (hoster.kind === 'media-endpoint') { kind = 'media-endpoint'; reason = `direct media pathname (${hoster.mediaFormat || 'media'})`; }
   else if (hoster.kind === 'hoster') { kind = 'hoster'; reason = `registered hoster ${hoster.hosterId}`; }
   else if (site && sameRegistrable) { kind = 'site-internal'; reason = 'same-site navigation'; }
   else if (site) { kind = 'site-external'; reason = `known site ${site.id} navigation`; }
@@ -73,12 +99,30 @@ function classifyLink(rawUrl, pageUrl) {
     canonicalHost: hoster.canonicalHost,
     shadowedByOrder: hoster.shadowedByOrder || null,
     url: redactUrl(rawUrl),
+    score: {
+      legitimacy: score.legitimacy.points, legitimacyBreakdown: score.legitimacy.breakdown,
+      risk: score.risk.points, riskBreakdown: score.risk.breakdown,
+      signals: score.signals, missingEvidence: score.missingEvidence,
+    },
   };
 }
 
 function analyzeLinks(html, pageUrl, { limit = 200 } = {}) {
   const raw = extractRawLinks(html, pageUrl);
-  const links = raw.slice(0, limit).map(l => ({ ...classifyLink(l.url, pageUrl), rel: l.kind, _raw: l.url }));
+  // Phase 11H: cohort pass — per-registrable counts feed flood/sanity
+  // signals in the link score.
+  const cohort = new Map();
+  for (const l of raw) {
+    let reg = '';
+    try { reg = registrableDomain(canonicalHost(l.url)); } catch {}
+    if (reg) cohort.set(reg, (cohort.get(reg) || 0) + 1);
+  }
+  const links = raw.slice(0, limit).map(l => {
+    let reg = '';
+    try { reg = registrableDomain(canonicalHost(l.url)); } catch {}
+    const ctx = { ...(l.context || {}), kind: l.kind, cohortCount: cohort.get(reg) || 0 };
+    return { ...classifyLink(l.url, pageUrl, ctx), rel: l.kind, _raw: l.url };
+  });
   const byKind = {};
   for (const l of links) byKind[l.kind] = (byKind[l.kind] || 0) + 1;
   const hosterDomains = [...new Set(links.filter(l => l.kind === 'hoster').map(l => l.canonicalHost))];

@@ -6,6 +6,7 @@
 
 const { webcrypto } = require('node:crypto');
 const { subtle } = webcrypto;
+const { safeFetchText } = require('./safeFetch');
 
 const RPM_CONFIG = {
   baseUrl: 'https://rpmshare.rpmstream.live',
@@ -80,12 +81,13 @@ async function generatePlayerToken(playerId) {
 async function getVideoInfo(videoId) {
   try {
     const url = `${RPM_CONFIG.baseUrl}/api/v1/info?id=${videoId}`;
-    const response = await fetch(url, {
+    const response = await safeFetchText(url, {
       headers: {
         'User-Agent': RPM_CONFIG.userAgent,
         'Referer': `${RPM_CONFIG.baseUrl}/#${videoId}`
       },
-      signal: AbortSignal.timeout(5000)
+      timeoutMs: 5000, maxBytes: 1024 * 1024,
+      allowedHosts: ['rpmstream.live']
     });
 
     if (!response.ok) {
@@ -104,12 +106,13 @@ async function getVideoInfo(videoId) {
 async function extractStreamData(videoId, playerId, token) {
   try {
     const url = `${RPM_CONFIG.baseUrl}/api/v1/video?id=${videoId}&w=1920&h=1080&r=`;
-    const response = await fetch(url, {
+    const response = await safeFetchText(url, {
       headers: {
         'User-Agent': RPM_CONFIG.userAgent,
         'Referer': `${RPM_CONFIG.baseUrl}/#${videoId}`
       },
-      signal: AbortSignal.timeout(5000)
+      timeoutMs: 5000, maxBytes: 1024 * 1024,
+      allowedHosts: ['rpmstream.live']
     });
 
     if (!response.ok) {
@@ -162,16 +165,23 @@ async function extractRpmStream(videoId) {
 
         if (isIpHost || !isRpmDomain) {
           const refererBase = isIpHost ? RPM_CONFIG.baseUrl : baseOrigin;
-          const resp = await fetch(masterUrl, {
-            headers: {
-              'User-Agent': RPM_CONFIG.userAgent,
-              'Referer': refererBase,
-              'Origin': refererBase
-            },
-            signal: AbortSignal.timeout(4000)
-          });
+          // Phase 11I (2C): decrypted master is payload-derived and may
+          // be an IP-literal/off-domain host — Tier-2 pinned safeFetch
+          // with explicit allowHttp (documented RPM behavior). Private
+          // destinations fail closed into the emit-raw-master fallback.
+          let resp = null;
+          try {
+            resp = await safeFetchText(masterUrl, {
+              headers: {
+                'User-Agent': RPM_CONFIG.userAgent,
+                'Referer': refererBase,
+                'Origin': refererBase
+              },
+              timeoutMs: 4000, maxBytes: 1024 * 1024, allowHttp: true
+            });
+          } catch { resp = null; }
 
-          if (resp.ok) {
+          if (resp && resp.ok) {
             const m3u8 = await resp.text();
             const lines = m3u8.split(/\r?\n/);
             let lastInf = null;

@@ -581,9 +581,10 @@ function getMediaKlikkPrograms() {
 
 async function refreshProgramsFromWeb() {
   try {
-    const res = await fetch('https://mediaklikk.hu/musoraink', {
+    const res = await safeFetchText('https://mediaklikk.hu/musoraink', {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-      signal: AbortSignal.timeout(6000)
+      timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+      allowedHosts: ['mediaklikk.hu']
     });
     if (!res.ok) return;
     const html = await res.text();
@@ -682,7 +683,7 @@ async function getMediaKlikkSeriesEpisodes(idOrSlugOrName) {
       getAudioPrograms: 'false'
     });
 
-    const res = await fetch(searchUrl, {
+    const res = await safeFetchText(searchUrl, {
       method: 'POST',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -690,11 +691,12 @@ async function getMediaKlikkSeriesEpisodes(idOrSlugOrName) {
         'Referer': 'https://mediaklikk.hu/'
       },
       body: body.toString(),
-      signal: AbortSignal.timeout(2500)
+      timeoutMs: 2500, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['mediaklikk.hu']
     });
 
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const items = data[0]?.data?.items || [];
       const normProgName = normalize(program.matchWord || program.name);
 
@@ -803,7 +805,7 @@ async function getMediaKlikkSeriesEpisodes(idOrSlugOrName) {
           const nextEpNum = seasonsMap[sKey].length + 1;
           seasonsMap[sKey].push({
             id: `${program.id}:${sKey}:${nextEpNum}`,
-            season: parseInt(sKey, 10) || 1,
+            season: Number.isFinite(parseInt(sKey, 10)) ? parseInt(sKey, 10) : 1,
             episode: nextEpNum,
             name: folkTitle,
             rawTitle: `Magyar népmesék - ${folkTitle}`,
@@ -928,18 +930,29 @@ async function getReorderedMasterPlaylist(streamId, clientIp = null) {
   if (!masterUrl) return null;
 
   try {
-    const res = await fetch(masterUrl, {
+    // Phase 11H: masterUrl is player-extracted — pinned safeFetch
+    // (Tier 2, no allowlist; CDN hosts not enumerable offline). The
+    // player.php fetch in getLiveHlsStream stays unmigrated (XFF-bound
+    // token minting; documented in the security matrix).
+    const res = await safeFetchText(masterUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': 'https://mediaklikk.hu/'
       },
-      signal: AbortSignal.timeout(4000)
+      timeoutMs: 4000, maxBytes: 1024 * 1024
     });
     if (!res.ok) return null;
 
     const text = await res.text();
-    const baseUrl = masterUrl.substring(0, masterUrl.lastIndexOf('/') + 1);
-    const query = masterUrl.includes('?') ? masterUrl.substring(masterUrl.indexOf('?')) : '';
+    // Phase 11K (Agent D): resolve against the master URL properly
+    // (handles ../, /absolute, //protocol-relative, and URIs that
+    // already carry a query) instead of string concatenation; the
+    // master query is only inherited when the resolved URI has none.
+    const masterQuery = masterUrl.includes('?') ? masterUrl.substring(masterUrl.indexOf('?')) : '';
+    const resolveUri = (uri) => {
+      const abs = new URL(uri, masterUrl).href;
+      return abs.includes('?') ? abs : abs + masterQuery;
+    };
 
     const lines = text.split('\n');
     const mediaLines = [];
@@ -952,15 +965,12 @@ async function getReorderedMasterPlaylist(streamId, clientIp = null) {
 
       if (line.startsWith('#EXT-X-MEDIA:')) {
         // Rewrite relative audio/subtitle URIs to absolute ConnectMedia CDN URIs
-        const rewritten = line.replace(/URI="([^"]+)"/, (m, uri) => {
-          const absUri = uri.startsWith('http') ? uri : baseUrl + uri + query;
-          return `URI="${absUri}"`;
-        });
+        const rewritten = line.replace(/URI="([^"]+)"/, (m, uri) => `URI="${resolveUri(uri)}"`);
         mediaLines.push(rewritten);
       } else if (line.startsWith('#EXT-X-STREAM-INF:')) {
         const infLine = line;
         const nextLine = lines[++i]?.trim() || '';
-        const absNext = nextLine.startsWith('http') ? nextLine : baseUrl + nextLine + query;
+        const absNext = resolveUri(nextLine);
         const resMatch = infLine.match(/RESOLUTION=(\d+)x(\d+)/);
         const height = resMatch ? parseInt(resMatch[2], 10) : 0;
         variants.push({ inf: infLine, url: absNext, height });
@@ -972,11 +982,13 @@ async function getReorderedMasterPlaylist(streamId, clientIp = null) {
     // Sort variants strictly DESCENDING by resolution (1080p -> 720p -> 540p -> 480p -> 360p -> 240p)
     variants.sort((a, b) => b.height - a.height);
 
-    let newPlaylist = headerLines.join('\n') + '\n' + mediaLines.join('\n') + '\n';
+    // Phase 11K (Agent D): INDEPENDENT-SEGMENTS belongs with the
+    // header tags, before the first variant — appending it after all
+    // variants may be ignored by strict parsers.
+    let newPlaylist = headerLines.join('\n') + '\n#EXT-X-INDEPENDENT-SEGMENTS\n' + mediaLines.join('\n') + '\n';
     for (const v of variants) {
       newPlaylist += v.inf + '\n' + v.url + '\n';
     }
-    newPlaylist += '#EXT-X-INDEPENDENT-SEGMENTS\n';
 
     return newPlaylist;
   } catch (err) {
@@ -1040,7 +1052,11 @@ async function getLiveChannelStreams(channelIdOrKey, clientIp = null, hostUrl = 
 
 function romanToInt(sStr) {
   const map = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
-  return map[sStr.toUpperCase()] || parseInt(sStr, 10) || 1;
+  // Phase 11O: numeric 0 (specials) is a real season, not a miss.
+  const up = String(sStr).toUpperCase();
+  if (map[up] != null) return map[up];
+  const n = parseInt(sStr, 10);
+  return Number.isFinite(n) ? n : 1;
 }
 
 function parseSeasonEpisode(title) {
@@ -1125,12 +1141,15 @@ async function scrapeMediaKlikk(meta) {
     try {
       const parts = meta.id.split(':');
       let slug = '';
-      let seasonNum = meta.season || 1;
-      let epNum = meta.episode || 1;
+      // Phase 11N: season/episode 0 (specials) must not coerce to 1.
+      let seasonNum = meta.season != null ? meta.season : 1;
+      let epNum = meta.episode != null ? meta.episode : 1;
 
       if (parts.length >= 5) {
-        epNum = parseInt(parts[parts.length - 1], 10) || 1;
-        seasonNum = parseInt(parts[parts.length - 2], 10) || 1;
+        const pEp = parseInt(parts[parts.length - 1], 10);
+        const pS = parseInt(parts[parts.length - 2], 10);
+        if (Number.isFinite(pEp)) epNum = pEp;
+        if (Number.isFinite(pS)) seasonNum = pS;
         slug = sanitizeSlug(parts.slice(2, parts.length - 2).join(':'));
       } else if (parts.length >= 3) {
         slug = sanitizeSlug(parts.slice(2).join(':'));
@@ -1138,8 +1157,10 @@ async function scrapeMediaKlikk(meta) {
 
       const progData = await getMediaKlikkSeriesEpisodes(`mediaklikk:program:${slug}`);
       if (progData && progData.seasons) {
-        const sList = progData.seasons[String(seasonNum)] || progData.seasons['1'] || [];
-        const matchedEp = sList.find(e => e.episode === epNum) || sList[epNum - 1] || sList[0];
+        // Phase 11M: exact season+episode only. Positional/season-1/
+        // episode-1 substitution silently played the wrong episode.
+        const sList = progData.seasons[String(seasonNum)] || [];
+        const matchedEp = sList.find(e => e.episode === epNum);
         if (matchedEp && matchedEp.token) {
           return await scrapeMediaKlikk({
             token: matchedEp.token,
@@ -1163,9 +1184,10 @@ async function scrapeMediaKlikk(meta) {
   if (!hu) return streams;
 
   const normTarget = normalize(hu);
-  const isSeries = meta.type === 'series' || meta.season !== undefined;
-  const season = meta.season ? parseInt(meta.season, 10) : null;
-  const episode = meta.episode ? parseInt(meta.episode, 10) : null;
+  const isSeries = meta.type === 'series' || meta.season != null;
+  // Phase 11M: season/episode 0 (specials) must not coerce to null.
+  const season = meta.season != null ? parseInt(meta.season, 10) : null;
+  const episode = meta.episode != null ? parseInt(meta.episode, 10) : null;
   const epTitle = meta.episodeTitle ? normalize(meta.episodeTitle) : null;
   const clientIp = meta.clientIp || null;
 
@@ -1179,8 +1201,13 @@ async function scrapeMediaKlikk(meta) {
       try {
         const progData = await getMediaKlikkSeriesEpisodes(matchedClassic.id);
         if (progData && progData.seasons) {
-          const sList = progData.seasons[String(season || 1)] || progData.seasons['1'] || [];
-          const matchedEp = sList.find(e => e.episode === (episode || 1)) || sList[0];
+          // Phase 11M: exact season (null defaults to S1 for
+          // season-less requests only; S0 stays S0) + exact episode.
+          const reqSeason = season != null ? season : 1;
+          const sList = progData.seasons[String(reqSeason)] || [];
+          const matchedEp = episode != null
+            ? sList.find(e => e.episode === episode)
+            : sList.find(e => e.episode === 1);
           if (matchedEp && matchedEp.token) {
             const epStreams = await scrapeMediaKlikk({
               token: matchedEp.token,
@@ -1239,7 +1266,7 @@ async function scrapeMediaKlikk(meta) {
         getAudioPrograms: 'false'
       });
 
-      const res = await fetch(searchUrl, {
+      const res = await safeFetchText(searchUrl, {
         method: 'POST',
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -1247,11 +1274,12 @@ async function scrapeMediaKlikk(meta) {
           'Referer': 'https://mediaklikk.hu/talalati-lista/?search_mk=' + encodeURIComponent(q)
         },
         body: body.toString(),
-        signal: combineSignal(meta.signal, 4000)
+        signal: meta.signal, timeoutMs: 4000, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['mediaklikk.hu']
       });
 
       if (!res.ok) continue;
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const items = data[0]?.data?.items || [];
 
       for (const item of items) {
@@ -1305,7 +1333,10 @@ async function scrapeMediaKlikk(meta) {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
               'Referer': 'https://mediaklikk.hu/'
             };
-            if (clientIp) {
+            // Phase 11H: guard with isPublicIp like the other two XFF
+            // sites — previously any caller-supplied value (including a
+            // private/loopback-shaped string) was forwarded verbatim.
+            if (clientIp && isPublicIp(clientIp)) {
               headers['X-Forwarded-For'] = clientIp;
               headers['X-Real-IP'] = clientIp;
               headers['Client-IP'] = clientIp;
@@ -1367,5 +1398,6 @@ module.exports = {
   getMediaKlikkLiveStreams: getLiveChannelStreams,
   getMediaKlikkPrograms,
   getMediaKlikkSeriesEpisodes,
-  scrapeMediaKlikk
+  scrapeMediaKlikk,
+  parseSeasonEpisode
 };

@@ -58,9 +58,9 @@ check('httpRequest caps oversized bodies and passes normal ones', async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   try {
-    const big = await httpRequest(`http://127.0.0.1:${port}/big`);
+    const big = await httpRequest(`http://127.0.0.1:${port}/big`, { allowLoopbackHttp: true });
     assert.strictEqual(big.status, 0, 'oversized body must be rejected, not buffered');
-    const small = await httpRequest(`http://127.0.0.1:${port}/small`);
+    const small = await httpRequest(`http://127.0.0.1:${port}/small`, { allowLoopbackHttp: true });
     assert.strictEqual(small.status, 200);
     assert.strictEqual(small.body, 'hello-phase7');
   } finally {
@@ -76,7 +76,7 @@ check('httpRequest honors external abort signal', async () => {
   try {
     const ctrl = new AbortController();
     const t0 = Date.now();
-    const p = httpRequest(`http://127.0.0.1:${port}/hang`, { signal: ctrl.signal, timeout: 60000 });
+    const p = httpRequest(`http://127.0.0.1:${port}/hang`, { signal: ctrl.signal, timeout: 60000, allowLoopbackHttp: true });
     setTimeout(() => ctrl.abort(), 60);
     const res = await p;
     assert.strictEqual(res.status, 0);

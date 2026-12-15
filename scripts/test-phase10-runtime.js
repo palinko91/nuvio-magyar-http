@@ -14,6 +14,7 @@ const { createLimiter, OverloadError } = require('../src/utils/limiter');
 const { getStreams, ALL_SCRAPERS, __vodCacheTestHooks } = require('../src/addon');
 const { netmoziTitleCache } = require('../src/scrapers/netmozi');
 const { getMediaMeta, __metaTestHooks } = require('../src/utils/meta');
+const { setSafeFetcherForTests, createFetchBackedFetcher } = require('../src/utils/safeFetch');
 const app = require('../server');
 
 let passed = 0;
@@ -255,12 +256,16 @@ check('D3 late provider result is dropped from response and cache stays partial'
 check('D4 meta single-flight: concurrent same-key calls share one loader', async () => {
   let cinemetaCalls = 0;
   const orig = global.fetch;
-  global.fetch = async (url) => {
+  const stubFetch = async (url) => {
     const u = String(url);
     if (u.includes('cinemeta')) cinemetaCalls++;
     await sleep(80);
-    return { ok: true, status: 200, json: async () => ({ meta: { id: 'tt9999991', type: 'movie', name: 'Single Flight Film', releaseInfo: '2020' } }), text: async () => '{}', headers: { get: () => null } };
+    const payload = { meta: { id: 'tt9999991', type: 'movie', name: 'Single Flight Film', releaseInfo: '2020' } };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload), headers: { get: () => null } };
   };
+  global.fetch = stubFetch;
+  // Phase 11I: meta loaders migrated to safeFetchText — inject fetch-backed fetcher.
+  setSafeFetcherForTests(createFetchBackedFetcher(stubFetch));
   try {
     __metaTestHooks.cache.delete('movie:tt9999991');
     const [a, b] = await Promise.all([
@@ -270,7 +275,7 @@ check('D4 meta single-flight: concurrent same-key calls share one loader', async
     assert.strictEqual(a, b, 'both callers receive the shared loader result');
     assert.strictEqual(__metaTestHooks.inflight.size, 0, 'inflight cleaned after settle');
     assert.ok(cinemetaCalls >= 1 && cinemetaCalls <= 2, `cinemeta calls=${cinemetaCalls} (single-flight)`);
-  } finally { global.fetch = orig; }
+  } finally { global.fetch = orig; setSafeFetcherForTests(null); }
 });
 
 check('D4 completeness: partial never downgrades complete; partial TTL is short', async () => {
@@ -305,11 +310,14 @@ check('D4 caller abort does not cancel shared meta loader', async () => {
   // caller B (no signal) still receives the shared result.
   const orig = global.fetch;
   let calls = 0;
-  global.fetch = async () => {
+  const stubFetch2 = async () => {
     calls++;
     await sleep(150);
-    return { ok: true, status: 200, json: async () => ({ meta: { id: 'tt9999992', type: 'movie', name: 'Shared Film', releaseInfo: '2021' } }), text: async () => '{}', headers: { get: () => null } };
+    const payload = { meta: { id: 'tt9999992', type: 'movie', name: 'Shared Film', releaseInfo: '2021' } };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload), headers: { get: () => null } };
   };
+  global.fetch = stubFetch2;
+  setSafeFetcherForTests(createFetchBackedFetcher(stubFetch2));
   try {
     __metaTestHooks.cache.delete('movie:tt9999992');
     const ctrl = new AbortController();
@@ -322,7 +330,7 @@ check('D4 caller abort does not cancel shared meta loader', async () => {
     const rb = await pb;
     assert.ok(rb && (rb.englishTitle || rb.hungarianTitle));
     assert.strictEqual(__metaTestHooks.inflight.size, 0);
-  } finally { global.fetch = orig; }
+  } finally { global.fetch = orig; setSafeFetcherForTests(null); }
 });
 
 // ---------- HTTP integration: disconnect + diag overload ----------

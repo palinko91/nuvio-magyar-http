@@ -15,14 +15,14 @@ try {
   magyarNepmesekData = require('../data/magyar_nepmesek_episodes.json');
 } catch (e) {}
 
-async function resolveHungarianTitle(englishTitle, imdbId, signal) {
+async function resolveHungarianTitle(englishTitle, imdbId, signal, expectedYear = null) {
   // 1. Primary: Query TMDB (Official Hungarian database, 100% accurate, ~100ms)
   if (imdbId && imdbId.startsWith('tt')) {
     try {
       const tmdbUrl = `https://api.themoviedb.org/3/find/${imdbId}?api_key=${TMDB_API_KEY}&external_source=imdb_id&language=hu-HU`;
-      const res = await fetch(tmdbUrl, { signal: combineSignal(signal, 3000) });
+      const res = await safeFetchText(tmdbUrl, { signal, timeoutMs: 3000, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
       if (res.ok) {
-        const data = await res.json();
+        const data = JSON.parse(await res.text());
         const item = data.movie_results?.[0] || data.tv_results?.[0];
         const title = item?.title || item?.name;
         if (title && title.trim()) {
@@ -35,10 +35,25 @@ async function resolveHungarianTitle(englishTitle, imdbId, signal) {
   if (englishTitle && englishTitle.trim()) {
     try {
       const searchUrl = `https://api.themoviedb.org/3/search/multi?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(englishTitle.trim())}&language=hu-HU`;
-      const res = await fetch(searchUrl, { signal: combineSignal(signal, 3000) });
+      const res = await safeFetchText(searchUrl, { signal, timeoutMs: 3000, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
       if (res.ok) {
-        const data = await res.json();
-        const item = data.results?.[0];
+        const data = JSON.parse(await res.text());
+        const results = Array.isArray(data.results) ? data.results : [];
+        // Phase 11K (Agent A): results[0] by popularity is a guess, not
+        // identity. When the caller knows the expected year, accept
+        // only a result agreeing within ±1 year; no agreement means
+        // fall through to the Wikipedia/Wikidata paths instead of
+        // poisoning every scraper with a wrong guessed title.
+        let item = null;
+        const ey = parseInt(expectedYear, 10);
+        if (Number.isFinite(ey)) {
+          item = results.find(r => {
+            const y = parseInt(String(r.release_date || r.first_air_date || '').slice(0, 4), 10);
+            return Number.isFinite(y) && Math.abs(y - ey) <= 1;
+          }) || null;
+        } else {
+          item = results[0] || null;
+        }
         const title = item?.title || item?.name;
         if (title && title.trim()) {
           return title.replace(/\s*\([^)]+\)\s*$/g, '').trim();
@@ -50,12 +65,13 @@ async function resolveHungarianTitle(englishTitle, imdbId, signal) {
   // 2. Secondary fallback: Wikipedia langlinks
   try {
     const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=langlinks&titles=${encodeURIComponent((englishTitle || '').trim().replace(/ /g, '_'))}&lllang=hu&format=json`;
-    const res = await fetch(wikiUrl, {
+    const res = await safeFetchText(wikiUrl, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-      signal: combineSignal(signal, 3000)
+      signal, timeoutMs: 3000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['wikipedia.org']
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const pages = data.query?.pages;
       if (pages) {
         const page = Object.values(pages)[0];
@@ -78,15 +94,16 @@ async function resolveHungarianTitle(englishTitle, imdbId, signal) {
       FILTER (LANG(?label) = "hu")
     } LIMIT 1`;
     const wikiUrl = `https://query.wikidata.org/sparql?query=${encodeURIComponent(sparql)}&format=json`;
-    const res = await fetch(wikiUrl, {
+    const res = await safeFetchText(wikiUrl, {
       headers: {
         'User-Agent': 'NuvioHungarianAddon/1.0',
         'Accept': 'application/json'
       },
-      signal: combineSignal(signal, 4000)
+      signal, timeoutMs: 4000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['wikidata.org']
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const binding = data?.results?.bindings?.[0];
       if (binding && binding.label && binding.label.value) {
         return binding.label.value.trim();
@@ -180,9 +197,9 @@ async function resolveTmdbToImdb(tmdbId, isSeries = false, signal) {
   try {
     const endpoint = isSeries ? `tv/${tmdbId}` : `movie/${tmdbId}`;
     const url = `https://api.themoviedb.org/3/${endpoint}?api_key=${TMDB_API_KEY}&language=hu-HU&append_to_response=external_ids`;
-    const res = await fetch(url, { signal: combineSignal(signal, 3000) });
+    const res = await safeFetchText(url, { signal, timeoutMs: 3000, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const imdbId = data.external_ids?.imdb_id || data.imdb_id || null;
       const huTitle = data.title || data.name || null;
       return { imdbId, huTitle, enTitle: data.original_title || data.original_name || huTitle };
@@ -198,12 +215,13 @@ async function resolveTmdbToImdb(tmdbId, isSeries = false, signal) {
       OPTIONAL { ?item rdfs:label ?label . FILTER(LANG(?label) = "hu") }
     } LIMIT 1`;
     const url = 'https://query.wikidata.org/sparql?query=' + encodeURIComponent(sparql) + '&format=json';
-    const res = await fetch(url, {
+    const res = await safeFetchText(url, {
       headers: { 'User-Agent': 'NuvioAddon/1.0', 'Accept': 'application/json' },
-      signal: combineSignal(signal, 4000)
+      signal, timeoutMs: 4000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['wikidata.org']
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const binding = data?.results?.bindings?.[0];
       const imdbId = binding?.imdb?.value || null;
       const huTitle = binding?.label?.value || null;
@@ -261,12 +279,13 @@ async function resolveTvdbToImdb(tvdbId, signal) {
       OPTIONAL { ?item rdfs:label ?label . FILTER(LANG(?label) = "hu") }
     } LIMIT 1`;
     const url = 'https://query.wikidata.org/sparql?query=' + encodeURIComponent(sparql) + '&format=json';
-    const res = await fetch(url, {
+    const res = await safeFetchText(url, {
       headers: { 'User-Agent': 'NuvioAddon/1.0', 'Accept': 'application/json' },
-      signal: combineSignal(signal, 4000)
+      signal, timeoutMs: 4000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['wikidata.org']
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const binding = data?.results?.bindings?.[0];
       const imdbId = binding?.imdb?.value || null;
       const huTitle = binding?.label?.value || null;
@@ -280,18 +299,19 @@ async function resolveTvdbToImdb(tvdbId, signal) {
 async function resolveKitsuMeta(kitsuId, episode = null, signal) {
   try {
     const url = `https://kitsu.io/api/edge/anime/${kitsuId}`;
-    const res = await fetch(url, {
+    const res = await safeFetchText(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-      signal: combineSignal(signal, 4000)
+      signal, timeoutMs: 4000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['kitsu.io']
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = JSON.parse(await res.text());
       const attrs = data?.data?.attributes;
       if (attrs) {
         const canonical = attrs.canonicalTitle || '';
         const en = attrs.titles?.en || attrs.titles?.en_jp || canonical;
         const year = (attrs.startDate || '').slice(0, 4);
-        const hu = await resolveHungarianTitle(en, undefined, signal);
+        const hu = await resolveHungarianTitle(en, undefined, signal, year || null);
         return {
           imdbId: `kitsu:${kitsuId}`,
           type: 'series',
@@ -309,18 +329,57 @@ async function resolveKitsuMeta(kitsuId, episode = null, signal) {
 
 const META_PARTIAL_TTL_MS = 10 * 60 * 1000;
 const META_LOADER_INFLIGHT = new Map();
+// Phase 11M (Batch 1): normalized identity comparison for TMDB
+// plain-title resolution. Folds case/diacritics/punctuation and a
+// leading article (A/Az/The) so "A vad robot" matches "Vad robot".
+function normalizeTitleForIdentity(s) {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(a|az|the)\s+/, '');
+}
+function titleTokenSetKey(s) {
+  return normalizeTitleForIdentity(s).split(' ').filter(Boolean).sort().join(' ');
+}
+// Pick the TMDB candidate whose localized OR original title actually
+// matches the caller-supplied raw title. Popularity rank (results[0])
+// is a guess, not identity (same lesson as resolveHungarianTitle).
+function pickTmdbPlainTitleCandidate(results, rawTitle, itemType) {
+  if (!Array.isArray(results) || !results.length) return null;
+  const wantType = itemType === 'series' ? 'tv' : itemType === 'movie' ? 'movie' : null;
+  const normRaw = normalizeTitleForIdentity(rawTitle);
+  if (!normRaw) return null;
+  for (const r of results) {
+    if (wantType && r.media_type && r.media_type !== wantType) continue;
+    const titles = [r.title, r.name, r.original_title, r.original_name].filter(Boolean);
+    if (titles.some(t => normalizeTitleForIdentity(t) === normRaw)) return r;
+  }
+  // Phase 11N: no token-set fallback — order-insensitive matching
+  // confirmed word permutations of different titles (false positive).
+  return null;
+}
+// Phase 11N: meta cache epoch — clearMetaCaches bumps it so loads
+// started before a clear cannot repopulate identity caches after.
+let metaCacheEpoch = 0;
 function isCompleteMediaMeta(result) {
   if (!result || typeof result !== 'object') return false;
+  // Phase 11M: producers that explicitly flag guessed/unverified
+  // identity must not be cached as complete (6h) metadata.
+  if (result.complete === false) return false;
   const title = String(result.englishTitle || result.hungarianTitle || '').trim();
   if (!title) return false;
-  if (title === 'NetMozi Média' || title === 'Sorozat.cc Média' || title === 'NetMozi Film' || title === 'NetMozi Sorozat') return false;
+  if (title === 'NetMozi Média' || title === 'Sorozat.cc Média' || title === 'NetMozi Film' || title === 'NetMozi Sorozat' || title === 'MédiaKlikk Videó') return false;
   if (/^tt\d+$/i.test(title)) return false;
   const idLike = String(result.imdbId || '');
   if (title === idLike && (/^tt\d+$/i.test(title) || /^(netmozi|sorozatcc|mediaklikk):/.test(title))) return false;
   return true;
 }
-function cacheMediaMetaResult(cacheKey, result) {
+function cacheMediaMetaResult(cacheKey, result, loadEpoch = metaCacheEpoch) {
   if (!result) return;
+  if (loadEpoch !== metaCacheEpoch) return; // pre-clear load: never repopulate
   const complete = isCompleteMediaMeta(result);
   if (!complete) {
     const existing = metaCache.get(cacheKey);
@@ -342,9 +401,10 @@ async function getMediaMeta(type, rawId, opts = {}) {
   let shared = META_LOADER_INFLIGHT.get(cacheKey);
   if (!shared) {
     const loaderSignal = combineSignal(null, 25000);
+    const loadEpoch = metaCacheEpoch;
     shared = (async () => {
       const result = await getMediaMetaUncached(type, rawId, { signal: loaderSignal });
-      cacheMediaMetaResult(cacheKey, result);
+      cacheMediaMetaResult(cacheKey, result, loadEpoch);
       return result;
     })();
     META_LOADER_INFLIGHT.set(cacheKey, shared);
@@ -404,7 +464,7 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
       episode: sorozatccEpisode,
       episodeTitle: ''
     };
-    if (result.season && result.episode) {
+    if (result.season != null && result.episode != null) {
       result.episodeTitle = `${result.episode}. Rész`;
     }
     return result;
@@ -473,7 +533,7 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
       year: netmoziYear,
       season,
       episode,
-      episodeTitle: season && episode ? `${episode}. Rész` : ''
+      episodeTitle: season != null && episode != null ? `${episode}. Rész` : ''
     };
     return result;
   }
@@ -504,8 +564,8 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     const parts = id.split(':');
     let rawSlug = parts[2] || '';
     if (parts.length >= 5) {
-      season = parseInt(parts[parts.length - 2], 10) || 1;
-      episode = parseInt(parts[parts.length - 1], 10) || 1;
+      { const pS = parseInt(parts[parts.length - 2], 10); season = Number.isFinite(pS) ? pS : 1; }
+      { const pE = parseInt(parts[parts.length - 1], 10); episode = Number.isFinite(pE) ? pE : 1; }
       rawSlug = parts.slice(2, parts.length - 2).join(':');
     } else {
       season = parts[3] && /^\d+$/.test(parts[3]) ? parseInt(parts[3], 10) : 1;
@@ -579,20 +639,27 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
   }
 
   // Helper: Resolve plain Hungarian/English title via TMDB (hu-HU)
+  // Phase 11M: a TMDB hit is adopted only when its HU or original
+  // title actually matches rawTitle (normalized). Otherwise the
+  // caller-supplied title is authoritative, no foreign IMDb id is
+  // propagated, and the result is flagged complete:false so it is
+  // cached at the 10-minute partial TTL, never 6h as verified.
   async function resolvePlainTitleViaTmdb(rawTitle, itemType, sNum, eNum) {
     let huTitle = rawTitle;
     let enTitle = rawTitle;
     let year = '';
     let resolvedImdb = null;
+    let confirmed = false;
 
     try {
       const searchType = itemType === 'series' ? 'tv' : itemType === 'movie' ? 'movie' : 'multi';
       const url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(rawTitle)}&language=hu-HU&include_adult=false`;
-      const res = await fetch(url, { signal: combineSignal(opts.signal, 3000) });
+      const res = await safeFetchText(url, { signal: opts.signal, timeoutMs: 3000, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
       if (res.ok) {
-        const data = await res.json();
-        const top = data.results?.[0];
+        const data = JSON.parse(await res.text());
+        const top = pickTmdbPlainTitleCandidate(data.results, rawTitle, itemType);
         if (top) {
+          confirmed = true;
           huTitle = top.title || top.name || rawTitle;
           enTitle = top.original_title || top.original_name || huTitle;
           year = (top.release_date || top.first_air_date || '').slice(0, 4);
@@ -603,15 +670,19 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
       }
     } catch (e) {}
 
+    const searchTitles = [...new Set([rawTitle, huTitle, enTitle].filter(Boolean))];
     return {
       imdbId: resolvedImdb || id,
-      type: itemType || (sNum ? 'series' : 'movie'),
+      type: itemType || (sNum != null ? 'series' : 'movie'),
       englishTitle: enTitle,
       hungarianTitle: huTitle,
+      searchTitles,
+      titles: searchTitles,
       year,
+      complete: confirmed && !!resolvedImdb,
       season: sNum,
       episode: eNum,
-      episodeTitle: sNum && eNum ? `${eNum}. Rész` : ''
+      episodeTitle: ''
     };
   }
 
@@ -622,7 +693,7 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     season = parts[2] ? parseInt(parts[2], 10) : (type === 'series' ? 1 : null);
     episode = parts[3] ? parseInt(parts[3], 10) : (type === 'series' ? 1 : null);
 
-    const result = await resolvePlainTitleViaTmdb(rawTitle, type || (season ? 'series' : 'movie'), season, episode);
+    const result = await resolvePlainTitleViaTmdb(rawTitle, type || (season != null ? 'series' : 'movie'), season, episode);
     return result;
   }
 
@@ -632,7 +703,7 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     const tmdbId = parts[1];
     season = parts[2] ? parseInt(parts[2], 10) : null;
     episode = parts[3] ? parseInt(parts[3], 10) : null;
-    const isSeries = type === 'series' || type === 'tv' || Boolean(season);
+    const isSeries = type === 'series' || type === 'tv' || season != null;
     const resolved = await resolveTmdbToImdb(tmdbId, isSeries, opts.signal);
     if (resolved) {
       if (resolved.imdbId) imdbId = resolved.imdbId;
@@ -665,7 +736,7 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     season = parts[1] ? parseInt(parts[1], 10) : (type === 'series' ? 1 : null);
     episode = parts[2] ? parseInt(parts[2], 10) : (type === 'series' ? 1 : null);
 
-    const result = await resolvePlainTitleViaTmdb(rawTitle, type || (season ? 'series' : 'movie'), season, episode);
+    const result = await resolvePlainTitleViaTmdb(rawTitle, type || (season != null ? 'series' : 'movie'), season, episode);
     return result;
   } else {
     // 4. Standard IMDb format: tt1234567 or tt1234567:season:episode
@@ -679,13 +750,13 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
   const preloaded = imdbId ? PRELOADED_HUNGARIAN_TITLES[imdbId] : null;
   if (preloaded) {
     let episodeTitle = '';
-    if (imdbId === 'tt0861751' && season && episode && magyarNepmesekData) {
+    if (imdbId === 'tt0861751' && season != null && episode != null && magyarNepmesekData) {
       const sEpisodes = magyarNepmesekData[season] || [];
       const matched = sEpisodes.find(item => item.ep === episode);
       if (matched && matched.title) episodeTitle = matched.title;
     } else if (imdbId === 'tt0056789' && episode && TENKES_KAPITANYA_EPISODES[episode]) {
       episodeTitle = TENKES_KAPITANYA_EPISODES[episode];
-    } else if (imdbId === 'tt0154077' && season && episode && HOHO_HORGASZ_EPISODES[season]?.[episode]) {
+    } else if (imdbId === 'tt0154077' && season != null && episode != null && HOHO_HORGASZ_EPISODES[season]?.[episode]) {
       episodeTitle = HOHO_HORGASZ_EPISODES[season][episode];
     }
 
@@ -713,12 +784,13 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     try {
       const cinemetaType = type === 'series' || type === 'tv' ? 'series' : 'movie';
       const cinemetaUrl = `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbId}.json`;
-      const res = await fetch(cinemetaUrl, {
+      const res = await safeFetchText(cinemetaUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: combineSignal(opts.signal, 4500)
+        signal: opts.signal, timeoutMs: 4500, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['v3-cinemeta.strem.io']
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = JSON.parse(await res.text());
         if (data && data.meta) {
           englishTitle = data.meta.name || '';
           year = (data.meta.year || '').toString().slice(0, 4);
@@ -740,10 +812,10 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
   await Promise.all([cinemetaPromise, tmdbHuPromise]);
 
   // Fallback Hungarian resolution only if neither initialHuTitle nor direct TMDB-by-IMDb succeeded
-  const huTitle = initialHuTitle || tmdbDirectHuTitle || (await resolveHungarianTitle(englishTitle, imdbId, opts.signal));
+  const huTitle = initialHuTitle || tmdbDirectHuTitle || (await resolveHungarianTitle(englishTitle, imdbId, opts.signal, year || null));
 
   let episodeTitle = '';
-  if (imdbId === 'tt0861751' && season && episode && magyarNepmesekData) {
+  if (imdbId === 'tt0861751' && season != null && episode != null && magyarNepmesekData) {
     const sEpisodes = magyarNepmesekData[season] || [];
     const matched = sEpisodes.find(item => item.ep === episode);
     if (matched && matched.title) {
@@ -751,7 +823,7 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     }
   } else if (imdbId === 'tt0056789' && episode && TENKES_KAPITANYA_EPISODES[episode]) {
     episodeTitle = TENKES_KAPITANYA_EPISODES[episode];
-  } else if (imdbId === 'tt0154077' && season && episode && HOHO_HORGASZ_EPISODES[season]?.[episode]) {
+  } else if (imdbId === 'tt0154077' && season != null && episode != null && HOHO_HORGASZ_EPISODES[season]?.[episode]) {
     episodeTitle = HOHO_HORGASZ_EPISODES[season][episode];
   }
 
@@ -780,7 +852,7 @@ function generateSearchQueries(meta) {
   const s = meta.season;
   const e = meta.episode;
 
-  if (meta.season && meta.episode) {
+  if (meta.season != null && meta.episode != null) {
     const sPad = String(s).padStart(2, '0');
     const ePad = String(e).padStart(2, '0');
 
@@ -830,9 +902,9 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
       tvId = cleanId.split(':')[1];
     } else if (cleanId.startsWith('tt')) {
       const findUrl = `https://api.themoviedb.org/3/find/${cleanId}?api_key=${TMDB_API_KEY}&external_source=imdb_id&language=hu-HU`;
-      const fRes = await fetch(findUrl, { signal: AbortSignal.timeout(3500) });
+      const fRes = await safeFetchText(findUrl, { timeoutMs: 3500, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
       if (fRes.ok) {
-        const fData = await fRes.json();
+        const fData = JSON.parse(await fRes.text());
         const topTv = fData.tv_results?.[0];
         if (topTv) {
           tvId = topTv.id;
@@ -847,9 +919,9 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
     if (!tvId) return null;
 
     const tvUrl = `https://api.themoviedb.org/3/tv/${tvId}?api_key=${TMDB_API_KEY}&language=hu-HU`;
-    const tvRes = await fetch(tvUrl, { signal: AbortSignal.timeout(4000) });
+    const tvRes = await safeFetchText(tvUrl, { timeoutMs: 4000, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
     if (!tvRes.ok) return null;
-    const tvData = await tvRes.json();
+    const tvData = JSON.parse(await tvRes.text());
 
     const huName = tvData.name || initialHuTitle || fallbackTitle;
     const enName = tvData.original_name || initialEnTitle || huName;
@@ -859,22 +931,27 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
     const description = tvData.overview || '';
     const genres = (tvData.genres || []).map(g => g.name);
 
+    // Phase 11O: keep Season 0 (specials) — catalog template path
+    // already preserves it; dropping it here made meta and catalog
+    // episode structures disagree.
     const rawSeasons = (tvData.seasons || []).filter(s => s.episode_count > 0);
-    const hasNonZero = rawSeasons.some(s => s.season_number > 0);
-    const validSeasons = rawSeasons.filter(s => !hasNonZero || s.season_number > 0);
+    const validSeasons = rawSeasons;
 
     if (validSeasons.length === 0) return null;
 
     const seasonsMap = {};
+    // Phase 11M: synthesized episode lists (season fetch failed) are
+    // numbering estimates, not verified provider structure.
+    let synthesizedAny = false;
     await Promise.all(validSeasons.map(async s => {
       const sNum = s.season_number;
       const sCount = s.episode_count;
       let fetchedEps = null;
       try {
         const sUrl = `https://api.themoviedb.org/3/tv/${tvId}/season/${sNum}?api_key=${TMDB_API_KEY}&language=hu-HU`;
-        const sRes = await fetch(sUrl, { signal: AbortSignal.timeout(3500) });
+        const sRes = await safeFetchText(sUrl, { timeoutMs: 3500, maxBytes: 2 * 1024 * 1024, allowedHosts: ['themoviedb.org'] });
         if (sRes.ok) {
-          const sData = await sRes.json();
+          const sData = JSON.parse(await sRes.text());
           if (Array.isArray(sData.episodes) && sData.episodes.length > 0) {
             fetchedEps = sData.episodes;
           }
@@ -891,6 +968,7 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
           thumbnail: e.still_path ? `https://image.tmdb.org/t/p/w780${e.still_path}` : ''
         }));
       } else {
+        synthesizedAny = true;
         const genEps = [];
         for (let ep = 1; ep <= sCount; ep++) {
           genEps.push({
@@ -919,6 +997,7 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
       background,
       description,
       genres,
+      complete: !synthesizedAny,
       seasons: seasonsMap
     };
   } catch (err) {
@@ -929,9 +1008,23 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
 const seriesEpisodesCache = createBoundedCache({ maxEntries: 80, ttlMs: META_CACHE_TTL_MS });
 
 const SERIES_EPISODES_INFLIGHT = new Map();
+function seriesEpisodesCacheKey(id) {
+  const s = String(id || '');
+  // Phase 11M (Agent F D3): tmdb:<id> must key on the numeric id, not
+  // the shared 'tmdb' prefix; tt ids key on the bare tt id.
+  // Phase 11N: prefixed ids (netmozi:series:<mid>:S:E...) key on
+  // prefix+series segment — never the bare prefix, which collided
+  // every distinct series into one shared inflight loader.
+  if (s.startsWith('tmdb:')) return `tmdb:${s.split(':')[1] || ''}`;
+  if (s.startsWith('tt')) return s.split(':')[0];
+  if (s.startsWith('netmozi:') || s.startsWith('sorozatcc:') || s.startsWith('mediaklikk:')) {
+    return s.split(':').slice(0, 3).join(':');
+  }
+  return s;
+}
 async function getSeriesEpisodes(imdbId, opts = {}) {
   if (!imdbId) return null;
-  const key = String(imdbId);
+  const key = seriesEpisodesCacheKey(imdbId);
   let shared = SERIES_EPISODES_INFLIGHT.get(key);
   if (!shared) {
     const loaderSignal = combineSignal(null, 25000);
@@ -951,6 +1044,10 @@ async function getSeriesEpisodes(imdbId, opts = {}) {
 
 async function getSeriesEpisodesUncached(imdbId, opts = {}) {
   if (!imdbId) return null;
+  // Phase 11N: writes from loads started before a clearMetaCaches()
+  // epoch bump must not repopulate the series cache afterwards.
+  const startEpoch = metaCacheEpoch;
+  const setEpsCache = (k, v, ttl) => { if (startEpoch === metaCacheEpoch) seriesEpisodesCache.set(k, v, ttl); };
 
   // Handle MédiaKlikk programs
   if (imdbId.startsWith('mediaklikk:program:') || imdbId.startsWith('mediaklikk:series:')) {
@@ -980,7 +1077,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
       const seriesKey = `sorozatcc:${String(imdbId).split(':')[2] || imdbId}`;
       if (seriesEpisodesCache.has(seriesKey)) return seriesEpisodesCache.get(seriesKey);
       const res = await getSorozatCcSeriesEpisodes(imdbId);
-      if (res) seriesEpisodesCache.set(seriesKey, res, res.complete === false ? 10 * 60 * 1000 : undefined);
+      if (res) setEpsCache(seriesKey, res, res.complete === false ? 10 * 60 * 1000 : undefined);
       return res || null;
     } catch (e) {
       return null;
@@ -988,8 +1085,9 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
   }
 
   const cleanId = imdbId.split(':')[0];
-  if (seriesEpisodesCache.has(cleanId)) {
-    return seriesEpisodesCache.get(cleanId);
+  const epsCacheKey = seriesEpisodesCacheKey(imdbId);
+  if (seriesEpisodesCache.has(epsCacheKey)) {
+    return seriesEpisodesCache.get(epsCacheKey);
   }
 
   // Fast-path: Static pre-loaded episodes for A nagy ho-ho-horgász (tt0154077)
@@ -1016,7 +1114,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
       genres: ['Animáció', 'Mese', 'Klasszikus'],
       seasons: seasonsMap
     };
-    seriesEpisodesCache.set(cleanId, result);
+    setEpsCache(cleanId, result);
     return result;
   }
 
@@ -1041,7 +1139,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
       genres: ['Kaland', 'Történelmi', 'Akció'],
       seasons: { '1': s1Eps }
     };
-    seriesEpisodesCache.set(cleanId, result);
+    setEpsCache(cleanId, result);
     return result;
   }
 
@@ -1069,7 +1167,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
       genres: ['Animáció', 'Gyerek', 'Klasszikus'],
       seasons: seasonsMap
     };
-    seriesEpisodesCache.set(cleanId, result);
+    setEpsCache(cleanId, result);
     return result;
   }
 
@@ -1078,7 +1176,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
   if (imdbId.startsWith('tmdb:')) {
     const tmdbRes = await fetchTmdbSeriesEpisodes(imdbId);
     if (tmdbRes) {
-      seriesEpisodesCache.set(imdbId, tmdbRes);
+      setEpsCache(epsCacheKey, tmdbRes, tmdbRes.complete === false ? META_PARTIAL_TTL_MS : undefined);
       return tmdbRes;
     }
   }
@@ -1087,18 +1185,19 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
   if (cleanId.startsWith('tt')) {
     try {
       const cinemetaUrl = `https://v3-cinemeta.strem.io/meta/series/${cleanId}.json`;
-      const res = await fetch(cinemetaUrl, {
+      const res = await safeFetchText(cinemetaUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(6000)
+        signal: opts?.signal || null, timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+        allowedHosts: ['v3-cinemeta.strem.io']
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = JSON.parse(await res.text());
         if (data && data.meta && Array.isArray(data.meta.videos) && data.meta.videos.length > 0) {
           // Preserve season 0 (specials) exactly as the source provides it.
           const validVideos = data.meta.videos;
 
           if (validVideos.length > 0) {
-            const huTitle = await resolveHungarianTitle(data.meta.name, cleanId, opts.signal || null);
+            const huTitle = await resolveHungarianTitle(data.meta.name, cleanId, opts.signal || null, (data.meta.year || '').toString().slice(0, 4) || null);
             const seasonsMap = {};
             for (const v of validVideos) {
               const sNum = v.season != null ? v.season : 1;
@@ -1130,7 +1229,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
               genres: data.meta.genres || [],
               seasons: seasonsMap
             };
-            seriesEpisodesCache.set(cleanId, result);
+            setEpsCache(cleanId, result);
             return result;
           }
         }
@@ -1147,7 +1246,7 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
     if (matchedClassic) {
       const mkData = await getMediaKlikkSeriesEpisodes(matchedClassic.id);
       if (mkData && mkData.seasons && Object.keys(mkData.seasons).length > 0) {
-        seriesEpisodesCache.set(cleanId, mkData);
+        setEpsCache(cleanId, mkData);
         return mkData;
       }
     }
@@ -1156,22 +1255,42 @@ async function getSeriesEpisodesUncached(imdbId, opts = {}) {
   // 4. TMDB Fallback
   const tmdbFallback = await fetchTmdbSeriesEpisodes(cleanId);
   if (tmdbFallback && tmdbFallback.seasons && Object.keys(tmdbFallback.seasons).length > 0) {
-    seriesEpisodesCache.set(cleanId, tmdbFallback);
+    setEpsCache(cleanId, tmdbFallback, tmdbFallback.complete === false ? META_PARTIAL_TTL_MS : undefined);
     return tmdbFallback;
   }
 
   return null;
 }
 
+// Phase 11M (Agent F D1): verification generation rolls must also
+// drop identity caches, or a guessed title survives the roll that
+// was designed to kill it.
+function clearMetaCaches() {
+  metaCacheEpoch++;
+  try { metaCache.clear(); } catch {}
+  try { seriesEpisodesCache.clear(); } catch {}
+  // Phase 11N: drop inflight registrations too, so post-clear
+  // callers start fresh loads instead of joining pre-clear ones.
+  // (Holders of the old promises still receive their results; the
+  // epoch guards above stop those loads repopulating the caches.)
+  try { META_LOADER_INFLIGHT.clear(); } catch {}
+  try { SERIES_EPISODES_INFLIGHT.clear(); } catch {}
+}
+
 module.exports = {
   getMediaMeta,
   generateSearchQueries,
   getSeriesEpisodes,
+  clearMetaCaches,
   __metaTestHooks: {
     inflight: META_LOADER_INFLIGHT,
     seriesInflight: SERIES_EPISODES_INFLIGHT,
     cache: metaCache,
+    seriesCache: seriesEpisodesCache,
     isCompleteMediaMeta,
-    cacheMediaMetaResult
+    cacheMediaMetaResult,
+    pickTmdbPlainTitleCandidate,
+    normalizeTitleForIdentity,
+    seriesEpisodesCacheKey
   }
 };

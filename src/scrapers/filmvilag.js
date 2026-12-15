@@ -4,6 +4,7 @@ const { combineSignal } = require('../utils/deadline');
  * Extracts 1080p and 720p direct streams from Filmvilag2 articles (Videa, Indavideo, OK.ru).
  */
 
+const { safeFetchText } = require('../utils/safeFetch');
 const { extractVideaStreams, isTitleMatch, isValidRuntime, checkPageMetadata } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
 const { resolveVideaEmbed, extractOkRuStreams } = require('./filmezek');
@@ -39,7 +40,9 @@ async function scrapeFilmvilag(meta) {
         key: q
       }).toString();
 
-      const searchRes = await fetch('https://katalog.estranky.cz/', {
+      // Phase 11H: migrated to safeFetch (pinned, manual redirects, cap),
+      // restricted to the constant katalog host.
+      const searchRes = await safeFetchText('https://katalog.estranky.cz/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -47,7 +50,8 @@ async function scrapeFilmvilag(meta) {
           'Referer': 'https://onlinefilmvilag2.eu/'
         },
         body,
-        signal: combineSignal(meta.signal, 4500)
+        signal: meta.signal, timeoutMs: 4500, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['katalog.estranky.cz']
       });
       if (!searchRes.ok) continue;
 
@@ -71,7 +75,7 @@ async function scrapeFilmvilag(meta) {
 
       if (links.length === 0) continue;
 
-      const isSeries = Boolean(meta.season);
+      const isSeries = meta.season != null;
       const candidates = links
         .filter(item => {
           const cleanT = item.title.replace(/\(\s*(?:FHD|HD|SD|CAM|HUN|Sub)\s*\)/gi, '').trim();
@@ -82,15 +86,22 @@ async function scrapeFilmvilag(meta) {
 
       await Promise.all(candidates.map(async (item) => {
         try {
-          const artRes = await fetch(item.url, {
+          // Phase 11H (Tier 2): article URLs are page-extracted and legit
+          // hosts are not enumerable offline, so no allowlist — but the
+          // pinned boundary still blocks private/metadata destinations,
+          // rebinding, and redirect escapes to prohibited hosts. The
+          // existing title-match + candidate caps remain the gate.
+          const artRes = await safeFetchText(item.url, {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-            signal: combineSignal(meta.signal, 5000)
+            signal: meta.signal, timeoutMs: 5000, maxBytes: 4 * 1024 * 1024
           });
           if (!artRes.ok) return;
 
           const artHtml = await artRes.text();
           let pageVerified = false;
-          if (!isSeries) {
+          // Phase 11M: series pages get the IMDb-mismatch reject too
+          // (year branch stays movie-only inside checkPageMetadata).
+          {
             const pageCheck = checkPageMetadata(artHtml, meta);
             if (!pageCheck.match) return;
             pageVerified = pageCheck.verified === true;

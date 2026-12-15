@@ -7,6 +7,7 @@ const { combineSignal } = require('../utils/deadline');
  */
 
 const { extractRpmStream } = require('../utils/rpm');
+const { safeFetchText } = require('../utils/safeFetch');
 const { getStatusContext } = require('../utils/scraper_status');
 const { extractVideaStreams, isValidRuntime, checkPageMetadata } = require('./videa');
 
@@ -93,7 +94,7 @@ function createHdmoziUrl(mediaInfo, season = null, episode = null) {
 
     if (mediaInfo.type === 'movie') {
       return `${HDMOZI_BASE}/movies/${urlTitle}/`;
-    } else if (mediaInfo.type === 'series' && season && episode) {
+    } else if (mediaInfo.type === 'series' && season != null && episode != null) {
       return `${HDMOZI_BASE}/episodes/${urlTitle}-${season}x${episode}/`;
     } else if (mediaInfo.type === 'series') {
       return `${HDMOZI_BASE}/tvshows/${urlTitle}/`;
@@ -104,17 +105,20 @@ function createHdmoziUrl(mediaInfo, season = null, episode = null) {
   }
 }
 
-async function resolveHdmoziUrl(mediaInfo, season = null, episode = null) {
+async function resolveHdmoziUrl(mediaInfo, season = null, episode = null, signal = null) {
   try {
     const query = encodeURIComponent(mediaInfo.title);
     const searchUrl = `${HDMOZI_BASE}/?s=${query}`;
 
-    const resp = await fetch(searchUrl, {
+    // Phase 11H: migrated to safeFetch (pinned DNS, manual validated
+    // redirects, 2 MiB streamed cap), restricted to hdmozi.hu.
+    const resp = await safeFetchText(searchUrl, {
       headers: {
         'User-Agent': HDMOZI_UA,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8'
       },
-      signal: AbortSignal.timeout(4000)
+      signal, timeoutMs: 4000, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['hdmozi.hu']
     });
     if (!resp.ok) return createHdmoziUrl(mediaInfo, season, episode);
 
@@ -178,7 +182,7 @@ async function resolveHdmoziUrl(mediaInfo, season = null, episode = null) {
     }
 
     let finalUrl = best.href;
-    if (mediaInfo.type === 'series' && season && episode) {
+    if (mediaInfo.type === 'series' && season != null && episode != null) {
       const href = best.href.replace(/\/$/, '');
       const lastSeg = href.split('/').pop();
       let seriesSlug;
@@ -201,7 +205,7 @@ async function resolveHdmoziUrl(mediaInfo, season = null, episode = null) {
   }
 }
 
-async function extractRpmIdFromDooPlayer(hdmoziUrl, html) {
+async function extractRpmIdFromDooPlayer(hdmoziUrl, html, signal = null) {
   try {
     const postIdMatch = html.match(/data-post\s*=\s*['"](\d+)['"]/) ||
       html.match(/post_id['"]\s*:\s*['"]*(\d+)['"]*/) ||
@@ -261,7 +265,10 @@ async function extractRpmIdFromDooPlayer(hdmoziUrl, html) {
             nume: nume,
             type: dooType
           });
-          resp = await fetch(apiUrl, {
+          // Phase 11H: apiUrl is page-extracted (dtAjax) — safeFetch
+          // pinned fetch restricted to hdmozi.hu; off-host/http player
+          // APIs fail closed per nume instead of being fetched.
+          resp = await safeFetchText(apiUrl, {
             method: 'POST',
             headers: {
               'User-Agent': HDMOZI_UA,
@@ -270,17 +277,19 @@ async function extractRpmIdFromDooPlayer(hdmoziUrl, html) {
               'X-Requested-With': 'XMLHttpRequest'
             },
             body: body.toString(),
-            signal: AbortSignal.timeout(4000)
+            signal, timeoutMs: 4000, maxBytes: 1024 * 1024,
+            allowedHosts: ['hdmozi.hu']
           });
         } else {
           const target = `${apiUrl.replace(/\/$/, '')}/${postId}/${dooType}/${nume}`;
-          resp = await fetch(target, {
+          resp = await safeFetchText(target, {
             headers: {
               'User-Agent': HDMOZI_UA,
               'Referer': hdmoziUrl,
               'Accept': 'application/json'
             },
-            signal: AbortSignal.timeout(4000)
+            signal, timeoutMs: 4000, maxBytes: 1024 * 1024,
+            allowedHosts: ['hdmozi.hu']
           });
         }
 
@@ -310,12 +319,15 @@ async function extractRpmIdFromDooPlayer(hdmoziUrl, html) {
 
 async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null, verifiedOut = null) {
   try {
-    const response = await fetch(hdmoziUrl, {
+    // Phase 11H: detail URL may originate from search-result hrefs —
+    // safeFetch pinned + hdmozi.hu allowlist (off-host hrefs fail closed).
+    const response = await safeFetchText(hdmoziUrl, {
       headers: {
         'User-Agent': HDMOZI_UA,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8'
       },
-      signal: combineSignal(meta?.signal, 4500)
+      signal: meta?.signal, timeoutMs: 4500, maxBytes: 4 * 1024 * 1024,
+      allowedHosts: ['hdmozi.hu']
     });
 
     if (!response.ok) {
@@ -328,9 +340,10 @@ async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null, verifiedOut = null
         const slugNoYear = seriesSlug.replace(/-\d{4}$/, '');
         if (slugNoYear !== seriesSlug) {
           const noYearUrl = `${HDMOZI_BASE}/episodes/${slugNoYear}-${season}x${episode}/`;
-          const noYearResp = await fetch(noYearUrl, {
+          const noYearResp = await safeFetchText(noYearUrl, {
             headers: { 'User-Agent': HDMOZI_UA },
-            signal: combineSignal(meta?.signal, 3500)
+            signal: meta?.signal, timeoutMs: 3500, maxBytes: 4 * 1024 * 1024,
+            allowedHosts: ['hdmozi.hu']
           });
           if (noYearResp.ok) return await extractRpmIdFromHdmozi(noYearUrl, meta, verifiedOut);
         }
@@ -341,7 +354,7 @@ async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null, verifiedOut = null
     const html = await response.text();
 
     // Verify IMDb ID and release year on the movie page so blind slug guesses never return a wrong-year remake
-    if (meta && !meta.season) {
+    if (meta && meta.season == null) {
       const pageCheck = checkPageMetadata(html, meta);
       if (!pageCheck.match) return null;
       if (verifiedOut) verifiedOut.verified = pageCheck.verified === true;
@@ -367,7 +380,7 @@ async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null, verifiedOut = null
     if (vMatch) return `videa:${vMatch[1]}`;
 
     // 3) DooPlayer API
-    const dooPlayerRpm = await extractRpmIdFromDooPlayer(hdmoziUrl, html);
+    const dooPlayerRpm = await extractRpmIdFromDooPlayer(hdmoziUrl, html, meta?.signal || null);
     if (dooPlayerRpm) return dooPlayerRpm;
 
     return null;
@@ -386,19 +399,19 @@ async function scrapeHDMozi(meta) {
     if (!rawTitle) return streams;
     const title = rawTitle;
 
-    const isSeries = Boolean(meta.season && meta.episode);
+    const isSeries = meta.season != null && meta.episode != null;
     const mediaInfo = {
       title: rawTitle,
       type: isSeries ? 'series' : (meta.type || 'movie'),
       year: meta.year ? parseInt(meta.year, 10) : null
     };
 
-    let hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode);
+    let hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode, meta.signal || null);
     if (!hdmoziUrl && meta.englishTitle) {
       const engTitle = meta.englishTitle.replace(/\+/g, ' ').trim();
       if (engTitle !== rawTitle) {
         mediaInfo.title = engTitle;
-        hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode);
+        hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode, meta.signal || null);
       }
     }
 

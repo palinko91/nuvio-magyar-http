@@ -18,6 +18,7 @@ const {
   sorozatccSlugCache,
 } = require('../src/scrapers/sorozatcc');
 const { parseHlsHeight, probeHlsHeight } = require('../src/utils/crypto_decoders');
+const { setSafeFetcherForTests, createFetchBackedFetcher } = require('../src/utils/safeFetch');
 
 let passed = 0;
 const asyncChecks = [];
@@ -118,14 +119,17 @@ check('parseHlsHeight takes the max variant and 0 for media playlists', () => {
 });
 checkAsync('probeHlsHeight fetches and parses; failures yield 0 (unverified)', async () => {
   const realFetch = global.fetch;
+  // Phase 11I: probeHlsHeight migrated to safeFetchText — inject the
+  // fetch-backed test fetcher delegating to the current global stub.
+  setSafeFetcherForTests(createFetchBackedFetcher((...a) => globalThis.fetch(...a)));
   try {
-    global.fetch = async () => ({ ok: true, text: async () => MASTER });
+    global.fetch = async () => ({ ok: true, status: 200, text: async () => MASTER, headers: { get: () => null } });
     assert.strictEqual(await probeHlsHeight('https://cdn.example/master.m3u8'), 360);
-    global.fetch = async () => ({ ok: false, text: async () => '' });
+    global.fetch = async () => ({ ok: false, status: 503, text: async () => '', headers: { get: () => null } });
     assert.strictEqual(await probeHlsHeight('https://cdn.example/master.m3u8'), 0);
     global.fetch = async () => { throw new Error('down'); };
     assert.strictEqual(await probeHlsHeight('https://cdn.example/master.m3u8'), 0);
-  } finally { global.fetch = realFetch; }
+  } finally { global.fetch = realFetch; setSafeFetcherForTests(null); }
 });
 
 (async () => {

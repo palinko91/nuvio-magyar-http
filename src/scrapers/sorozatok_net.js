@@ -1,4 +1,5 @@
 const { cfRequest } = require('../utils/http');
+const { safeFetchText } = require('../utils/safeFetch');
 const { decodeHunter, extractVoeDirectStreams } = require('../utils/crypto_decoders');
 const { extractVideaStreams } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
@@ -115,17 +116,44 @@ async function resolveHosterStream(rawUrl, epLabel) {
   return streams;
 }
 
+/**
+ * Phase 11K consolidation (Agent A/E): extract season/episode numbers
+ * from a sorozatok.net episode title. Anchored patterns (SxE, NxM,
+ * "N. évad" + "M. rész/epizód", "Episode M") win when present; the
+ * historical last-two-integers heuristic remains ONLY as fallback
+ * (titles with years/part numbers misattribute under it — anchored
+ * forms are unambiguous when the site provides them).
+ */
+function parseSorozatokEpisodeNums(epTitle) {
+  const t = String(epTitle || '');
+  const sx = t.match(/s(\d+)\s*e(\d+)/i) || t.match(/(\d+)\s*x\s*(\d+)/i);
+  if (sx) return { season: parseInt(sx[1], 10), episode: parseInt(sx[2], 10), anchored: true };
+  const ev = t.match(/(\d+)\s*\.?\s*(?:évad|evad)/i) || t.match(/season\s*(\d+)/i);
+  const ep = t.match(/(\d+)\s*\.?\s*(?:rész|resz|epizód|epizod)/i) || t.match(/(?:episode|epizód|epizod)\s*(\d+)/i);
+  if (ev && ep) return { season: parseInt(ev[1], 10), episode: parseInt(ep[1], 10), anchored: true };
+  const nums = [...t.matchAll(/\d+/g)].map((n) => parseInt(n[0], 10));
+  if (nums.length >= 2) {
+    return { season: nums[nums.length - 2], episode: nums[nums.length - 1], anchored: false };
+  }
+  return null;
+}
+
 async function scrapeSorozatokNet(meta) {
   const rawTitles = meta.searchTitles || meta.titles || [meta.hungarianTitle, meta.englishTitle];
   const titles = [...new Set(rawTitles.filter(Boolean))];
   const { type, season, episode } = meta;
-  if (type !== 'series' || !season || !episode) return [];
+  if (type !== 'series' || season == null || episode == null) return [];
 
   const index = await getSorozatokIndex();
   const normTargets = titles.map(normalizeTitle).filter(Boolean);
   let matchedSeries = null;
 
+  const targetYear = meta.year ? parseInt(meta.year, 10) : null;
   for (const item of index) {
+    // Phase 11M: exact-title loop honors the same ±2yr remake guard
+    // as the fallback loop below.
+    const itemYear0 = item.year ? parseInt(item.year, 10) : null;
+    if (targetYear && itemYear0 && Math.abs(targetYear - itemYear0) > 2) continue;
     const huNorm = normalizeTitle(item.cat_name);
     const enNorm = normalizeTitle(item.cat_eng);
     if (normTargets.some((t) => t === huNorm || t === enNorm)) {
@@ -134,7 +162,6 @@ async function scrapeSorozatokNet(meta) {
     }
   }
 
-  const targetYear = meta.year ? parseInt(meta.year, 10) : null;
   if (!matchedSeries) {
     for (const item of index) {
       const itemYear = item.year ? parseInt(item.year, 10) : null;
@@ -173,6 +200,13 @@ async function scrapeSorozatokNet(meta) {
   let targetEpHref = null;
   let targetEmbedId = null;
   let targetEpTitle = '';
+  // Phase 11M: anchored SxE forms win; the last-two-integers
+  // heuristic (anchored:false) is only a fallback and its streams
+  // are explicitly demoted below.
+  let targetAnchored = true;
+  let fallbackHref = null;
+  let fallbackId = null;
+  let fallbackTitle = '';
 
   for (const m of epBlocks) {
     const fullTag = m[0];
@@ -181,17 +215,30 @@ async function scrapeSorozatokNet(meta) {
     if (!hrefMatch) continue;
     const href = hrefMatch[1];
     const epTitle = m[1].trim();
-    const nums = [...epTitle.matchAll(/\d+/g)].map((n) => parseInt(n[0], 10));
-    if (nums.length >= 2) {
-      const sNum = nums[nums.length - 2];
-      const eNum = nums[nums.length - 1];
+    const parsedNums = parseSorozatokEpisodeNums(epTitle);
+    if (parsedNums) {
+      const sNum = parsedNums.season;
+      const eNum = parsedNums.episode;
       if (sNum === Number(season) && eNum === Number(episode)) {
-        targetEpHref = href;
-        targetEmbedId = idMatch ? idMatch[1] : null;
-        targetEpTitle = epTitle;
-        break;
+        if (parsedNums.anchored) {
+          targetEpHref = href;
+          targetEmbedId = idMatch ? idMatch[1] : null;
+          targetEpTitle = epTitle;
+          targetAnchored = true;
+          break;
+        } else if (!fallbackHref) {
+          fallbackHref = href;
+          fallbackId = idMatch ? idMatch[1] : null;
+          fallbackTitle = epTitle;
+        }
       }
     }
+  }
+  if (!targetEpHref && fallbackHref) {
+    targetEpHref = fallbackHref;
+    targetEmbedId = fallbackId;
+    targetEpTitle = fallbackTitle;
+    targetAnchored = false;
   }
 
   if (!targetEpHref) return [];
@@ -201,11 +248,21 @@ async function scrapeSorozatokNet(meta) {
   if (!urlId) return [];
 
   if (!targetEmbedId) {
-    const epPage = await cfRequest(epUrl, { timeoutMs: 6000 });
-    if (!epPage?.text) return [];
+    // Phase 11H: episode href was page-extracted and an absolute href
+    // kept its host — safeFetch pinned + sorozatok.net allowlist closes
+    // that escape (cfRequest fingerprint not needed for this page).
+    let epPageText = '';
+    try {
+      const epRes = await safeFetchText(epUrl, {
+        timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
+        allowedHosts: ['sorozatok.net']
+      });
+      if (epRes.ok) epPageText = await epRes.text();
+    } catch { return []; }
+    if (!epPageText) return [];
     const embedIdMatch =
-      epPage.text.match(new RegExp(`data-id="([^"]+)"[^>]*${urlId}`)) ||
-      epPage.text.match(/data-id="(\d+)"/);
+      epPageText.match(new RegExp(`data-id="([^"]+)"[^>]*${urlId}`)) ||
+      epPageText.match(/data-id="(\d+)"/);
     if (!embedIdMatch) return [];
     targetEmbedId = embedIdMatch[1];
   }
@@ -238,7 +295,14 @@ async function scrapeSorozatokNet(meta) {
     })
   );
 
+  if (!targetAnchored) {
+    for (const s of streams) {
+      s.episodeIdentityAnchored = false;
+      s.yearVerified = false;
+    }
+  }
+
   return streams;
 }
 
-module.exports = { scrapeSorozatokNet, searchSorozatokNet: scrapeSorozatokNet, getSorozatokIndex };
+module.exports = { scrapeSorozatokNet, searchSorozatokNet: scrapeSorozatokNet, getSorozatokIndex, parseSorozatokEpisodeNums };

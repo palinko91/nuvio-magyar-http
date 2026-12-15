@@ -3,6 +3,7 @@
  * Returns direct UTF-8 transcoded .srt subtitle URLs with zero proxying.
  */
 
+const { safeFetchText } = require('./utils/safeFetch');
 const TMDB_API_KEY = process.env.TMDB_API_KEY || 'ffe7ef8916c61835264d2df68276ddc2';
 const SUBTITLES_CACHE = new Map();
 const IMDB_FROM_TMDB_CACHE = new Map();
@@ -40,9 +41,9 @@ async function resolveImdbIdForSubtitles(type, rawId, signal = null) {
     const kind = type === 'series' ? 'tv' : 'movie';
     try {
       const url = `https://api.themoviedb.org/3/${kind}/${tmdbNum}/external_ids?api_key=${TMDB_API_KEY}`;
-      const res = await fetch(url, { signal: combineSignal(signal, 3000) });
+      const res = await safeFetchText(url, { signal, timeoutMs: 3000, maxBytes: 1024 * 1024, allowedHosts: ['themoviedb.org'] });
       if (res.ok) {
-        const data = await res.json();
+        const data = JSON.parse(await res.text());
         if (data?.imdb_id && String(data.imdb_id).startsWith('tt')) {
           imdbBase = String(data.imdb_id);
           setBoundedCache(IMDB_FROM_TMDB_CACHE, mapKey, imdbBase);
@@ -94,16 +95,17 @@ async function getSubtitles(type, rawId, opts = {}) {
 
   try {
     const url = `https://opensubtitles-v3.strem.io/subtitles/${stremioType}/${encodeURIComponent(targetId)}.json`;
-    const res = await fetch(url, {
+    const res = await safeFetchText(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         Accept: 'application/json'
       },
-      signal: combineSignal(callerSignal, 4500)
+      signal: callerSignal, timeoutMs: 4500, maxBytes: 2 * 1024 * 1024,
+      allowedHosts: ['opensubtitles-v3.strem.io']
     });
     if (!res.ok) return [];
 
-    const data = await res.json();
+    const data = JSON.parse(await res.text());
     const rawList = Array.isArray(data?.subtitles) ? data.subtitles : [];
     const seenUrls = new Set();
     const hunSubtitles = [];

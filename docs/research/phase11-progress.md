@@ -547,3 +547,104 @@ candidates would be skipped. Live requests this phase: **0**.
 - 2026-12-15 Phase 11B done: pre-live gate green; bounded live batch
   (17 req) + Sbot probe (3 req, chain reproduced); Sbot prod branch
   implemented + tested; matrices/progress/report updated. No commit.
+- 2026-12-15 Phase 11H (overnight security/discovery/reliability):
+  starting checkpoint `8676c52` was already committed+pushed and the
+  tree clean, so no checkpoint commit was needed. Six read-only agents
+  (A scrapers, B clients/DNS, C discovery, D ad classification, E
+  provider compat, F tests) consolidated in phase11h-findings.md.
+  Implemented: cfRequest/httpRequest/netmoziTlsRequest in-place DNS
+  pinning with ordered-address fallback (soak-proven first-route stall
+  fix); netmozi redirect-wrapper hop validation + T4 cookie-host fix;
+  safeFetch body-phase timeoutMs deadline; Tier-1/2 safeFetch
+  migrations (hdmozi, filmvilag, onlinefilmek, filmezek incl. OK.ru
+  manifests + XFF deletion, catalog-JobbMintATV, videakid, indavideo,
+  mesefilm, jobb mintatv search, mediaklikk master + Mk7 XFF guard,
+  sorozatcc sitemap, sorozatok_net episode page); discovery linkScore
+  two-axis scoring + demotions, parsed-parts registry checks, media.js
+  mixed/unsafe-ref detection + DASH HU pairing fix, static player.js
+  pipeline (packer/b64/hex/JSON/concat, no JS execution). Tests: new
+  phase11h-adversarial (45 checks), benchmark reporting (heapDelta,
+  slowest-5, per-family p50/p95; 530 distinct), soak event-loop-p95
+  gate; full `npm test` green incl. soak. NetMozi TLS verification
+  remains OFF by default (live check required; pinning ≠ auth). No
+  production support status upgraded; no commits/pushes/deployments
+  in 11H. External-request accounting: new tests = 0 external by
+  construction; pre-existing soak meta path (raw TLS to netmozi.com)
+  unchanged in kind from baseline.
+- 2026-12-15 Phase 11I (focused security closure): baseline verified
+  (HEAD 8676c52 == origin, 11H tree intact, full suite green) before
+  any change. Five read-only agents (A safeFetch fallback, B NetMozi
+  TLS/XFF, C remaining fetch paths, D getOrLoad concurrency, E embed
+  dispatch). Implemented: safeFetch bounded ordered-address fallback
+  under one total deadline (cert errors + POST restrictions);
+  NetMozi caller-header stripping/CRLF sanitization + wrapper
+  initial-host restriction (TLS verify default still OFF; live plan
+  documented, not executed); Batch A/B + meta/subtitles/epg fetch
+  migrations (onlinestream/catalog sweeps deferred with evidence);
+  getOrLoad deferred registration + ALS re-entrancy guard;
+  parsed-hostname dispatch via new hostMatch.js across prod +
+  discovery. New suite test-phase11i-fallback-hostgate (37 checks);
+  adversarial cache characterization updated deliberately for the
+  fixed window. No commits/pushes/deployments; no live verification
+  claimed anywhere.
+- 2026-12-15 Phase 11J (TLS architecture, rotation resilience &
+  provider compatibility): baseline verified (HEAD 8676c52 ==
+  origin/main, 44 modified +1512/−474, 6 untracked 11H/11I files
+  intact, full `npm test` green) before any change. Five read-only
+  agents (A transport inventory, B cert/infra rotation, C NetMozi
+  compatibility, D shared-transport design, E regression gaps).
+  Findings: no TLS library exists (hand-rolled Node tls); no
+  leaf/CA pinning anywhere; NetMozi `netmoziTlsRequest` is the sole
+  unauthenticated transport (verification off by default, env-gated,
+  ClientHello-independent — flip still requires a controlled live
+  chain check, not done); root trust follows the Node runtime store
+  (deployment contract now documented). Implemented: explicit
+  verification + ca-only test seam on safeFetch/cfRequest/httpRequest;
+  cert-error fail-fast aligned (cfRequest, NetMozi verify-ON);
+  ordered fallback for cfRequest-HTTP + httpRequest (was
+  first-address-only); NetMozi warn-once while verify off (default
+  unchanged). New offline suite test-phase11j-tls-rotation (43
+  checks, real local TLS + fixture PKI, loopback only) wired into
+  `npm test`. Report: docs/research/phase11j-tls-architecture.md;
+  security matrix + phase11h-findings updated. Evidence capped at
+  Offline fixture verified; no live requests, commits, pushes,
+  Docker rebuilds, or deployments.
+- 2026-12-15 Phase 11K (discovery, hoster extraction & playback
+  reliability): baseline = 11J end state intact (HEAD 8676c52).
+  Baseline `npm test` flaked once (phase10 D1 overload timing under
+  parallel agent launch; passes isolated and in the 11J final run).
+  Five read-only agents (A discovery, B extraction, C media/HU
+  evidence, D playback, E diagnostics). Implemented (offline only,
+  no live requests): matchesEpisode positive-evidence requirement +
+  diacritic-insensitive episode titles; TMDB search[0] year guard in
+  Hungarian-title resolution; NetMozi search type-filter leak fix;
+  packer unpacker bounds (a>=2, c<=10000) in all copies + bounded
+  multi-block unpacker preferred in Packer hoster; VOE probeHlsMaster
+  wiring extinfDrift so proven CMAF mistiming strips hlsVerified
+  (1923 defect class); StreamRuby LANGUAGE-only candidate identity +
+  AUDIO-group preference; Ruby proxy in-place session re-mint on
+  token expiry + position-based playlist rewrite (no signed-URI
+  leaks, all tag URIs blanked) + remux Range NaN fix; NetMozi
+  Mindjart hostUrl pass-through; MediaKlikk master rewrite via
+  new URL(); proxied aggregates at partial VOD TTL; bucketed diag
+  codes at addon chokepoint + secret-safe errDiag in server.js +
+  provider-test timeout status. New suite test-phase11k-reliability
+  (16 checks) wired into npm test. Report:
+  docs/research/phase11k-findings.md. Evidence capped at Offline
+  fixture verified; no live provider or PC-player playback claims.
+- 2026-12-15 Phase 11K consolidation: every 11K claim re-verified
+  against code; confirmed remaining defects fixed — muxed-HU
+  connect-vs-stall timeout separation (was 8 s total-lifetime
+  abort); concurrent re-mint dedupe (one in-flight per session);
+  migrated RPM dispatcher + VOE-direct + Mindjart listing off
+  auto-follow/uncapped fetch (pinned safeFetch / manual mirror
+  policy + reader caps); catalog partial-result short TTL +
+  verification-roll clearing of meta/search caches (bounded-cache
+  clear()+epoch); filmezek anchored season test (substring matched
+  "11." for season 1); sorozatok_net anchored episode parsing with
+  legacy fallback; filemoon/luluvdo packer fallthrough to extra
+  dispatcher. Benchmark RPM scenarios re-pointed to the fetch-backed
+  seam (assertions unchanged). 11K suite extended 16→26 checks.
+  Deferred with reasons: mediaklikk positional numbering (no error
+  evidence), shelves generation scoping, discovery media.js wiring,
+  NetMozi TLS flip. No live requests; no commits/pushes.

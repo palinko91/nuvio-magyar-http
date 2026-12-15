@@ -115,3 +115,22 @@ live HTTP evidence are recorded separately in phase11-progress.md.
 > [scraper-security-matrix.md](./scraper-security-matrix.md). No site
 > behavior/support status changed in 11F; discovery crawler transport
 > migrated to the pinned safeFetch boundary.
+
+## Phase 11H security update (2026-12-15, offline-first)
+
+No site support status changed in 11H (no live verification performed;
+offline tests only). Outbound-request safety migrations landed for:
+hdmozi (search/detail/DooPlayer API, hdmozi.hu-pinned), filmvilag
+(search host-pinned; article fetches pinned without allowlist),
+onlinefilmek (all five fetch sites, site-host allowlisted), filmezek
+(search/detail + Videa fallback; OK.ru see hoster matrix), videakid,
+indavideo, mesefilm, jobb mintatv (search + candidates), catalog
+JobbMintATV (search + candidates — closes the §4 blind-GET), sorozat.cc
+sitemap only (Livewire/session paths unchanged by design), sorozatok.net
+episode page only (go.php/Hunter legs unchanged). Details and residual
+tiers: [scraper-security-matrix.md](./scraper-security-matrix.md) Phase
+11H section + [phase11h-findings.md](./phase11h-findings.md). Tradeoffs
+accepted offline: off-allowlist mirror/API hosts on migrated sites now
+fail closed (e.g. third JobbMintATV mirrors, off-host DooPlayer APIs,
+http:// player APIs); may need live re-verification before any support
+claim changes.

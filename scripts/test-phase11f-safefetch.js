@@ -190,7 +190,10 @@ async function main() {
     const track = classifyLink('https://www.googletagmanager.com/gtm.js', 'https://sorozat.cc/');
     check('tracking iframe classified + reason recorded', track.kind === 'tracking' && /tracking/.test(track.reason), track);
     const fakeDl = classifyLink('https://download-buttons.example/get/movie.mp4', 'https://sorozat.cc/');
-    check('fake download button NOT hoster (media-endpoint path only, no fetch implied)', fakeDl.kind === 'media-endpoint' && fakeDl.hosterId !== 'voe', fakeDl);
+    // Phase 11H: download-lure context demotes filename media claims —
+    // a .mp4 pathname on a download-branded host is download-only, not
+    // a media-endpoint (Agent D W1/W9).
+    check('fake download button NOT hoster/media (download-lure demotion)', fakeDl.kind === 'download-only' && fakeDl.hosterId !== 'voe', fakeDl);
     const dl2 = classifyLink('https://download-buttons.example/get/movie', 'https://sorozat.cc/');
     check('extensionless download lure = unknown with must-not-fetch reason', dl2.kind === 'unknown' && /must not be fetched/.test(dl2.reason), dl2);
     const pa = analyzePlayerPage('<html><body><script>jwplayer.setup({sources:[{file:"https://cdn.example.com/v.m3u8"}]})</script></body></html>', 'https://streamwish.example/e/aa11');
@@ -229,13 +232,13 @@ async function main() {
     await new Promise(r => srv.listen(0, '127.0.0.1', r));
     const port = srv.address().port;
     try {
-      const cf = await cfRequest(`http://127.0.0.1:${port}/redir-private`, {}, 3);
+      const cf = await cfRequest(`http://127.0.0.1:${port}/redir-private`, { allowLoopbackHttp: true }, 3);
       check('cfRequest http branch: redirect to link-local rejected (null), target never hit', cf === null);
-      const cf2 = await cfRequest(`http://127.0.0.1:${port}/redir-loopback`, {}, 3);
+      const cf2 = await cfRequest(`http://127.0.0.1:${port}/redir-loopback`, { allowLoopbackHttp: true }, 3);
       check('cfRequest http branch: redirect to loopback literal rejected', cf2 === null && evilHits === 0, { evilHits });
-      const hr = await httpRequest(`http://127.0.0.1:${port}/redir-private`);
+      const hr = await httpRequest(`http://127.0.0.1:${port}/redir-private`, { allowLoopbackHttp: true });
       check('httpRequest: redirect to link-local rejected (empty, status 0)', hr.status === 0);
-      const hr2 = await httpRequest(`http://127.0.0.1:${port}/redir-loopback`);
+      const hr2 = await httpRequest(`http://127.0.0.1:${port}/redir-loopback`, { allowLoopbackHttp: true });
       check('httpRequest: redirect to loopback literal rejected, /evil never hit', hr2.status === 0 && evilHits === 0, { evilHits });
     } finally {
       await new Promise(r => srv.close(r));

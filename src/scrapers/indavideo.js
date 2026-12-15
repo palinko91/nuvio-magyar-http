@@ -4,6 +4,7 @@ const { combineSignal } = require('../utils/deadline');
  * Extracts direct MP4 streams with authenticated CDN tokens from Indavideo.
  */
 
+const { safeFetchText } = require('../utils/safeFetch');
 const {
   isTitleMatch,
   isValidRuntime,
@@ -26,7 +27,7 @@ const INDA_EXTRACT_CACHE = new Map();
 const INDA_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_INDA_CACHE = 80;
 
-async function extractIndavideoStreams(embHash) {
+async function extractIndavideoStreams(embHash, signal = null) {
   if (!embHash) return null;
   const cached = INDA_EXTRACT_CACHE.get(embHash);
   if (cached && Date.now() - cached.ts < INDA_CACHE_TTL_MS) {
@@ -36,12 +37,13 @@ async function extractIndavideoStreams(embHash) {
     const rnd = Math.floor(Math.random() * 2147483647);
     const dataUrl = `https://amfphp.indavideo.hu/SYm0json.php/player.playerHandler.getVideoData/${embHash}/12/?callback=json&_=${rnd}`;
 
-    const res = await fetch(dataUrl, {
+    const res = await safeFetchText(dataUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Referer': 'https://embed.indavideo.hu/'
       },
-      signal: AbortSignal.timeout(5000)
+      signal, timeoutMs: 5000, maxBytes: 1024 * 1024,
+      allowedHosts: ['indavideo.hu']
     });
 
     if (!res.ok) return null;
@@ -74,15 +76,17 @@ async function extractIndavideoStreams(embHash) {
     for (const vUrl of videoFiles) {
       if (!vUrl || typeof vUrl !== 'string') continue;
       const heightMatch = vUrl.match(/\.(\d{3,4})\.mp4/);
-      const height = heightMatch ? parseInt(heightMatch[1], 10) : 360;
+      // Phase 11M: mirror the fixed utils copy — filename height is
+      // 'declared'; no match is 0/'none' (never invented 360), and
+      // tokens are height-exact only (never borrowed across heights).
+      const height = heightMatch ? parseInt(heightMatch[1], 10) : 0;
+      const heightSource = height > 0 ? 'declared' : 'none';
+      const dedupeKey = height > 0 ? height : 'unknown';
 
-      if (seenHeights.has(height)) continue;
-      seenHeights.add(height);
+      if (seenHeights.has(dedupeKey)) continue;
+      seenHeights.add(dedupeKey);
 
-      let token = filesh[height.toString()] || filesh[height];
-      if (!token) {
-        token = Object.values(filesh)[0] || '';
-      }
+      const token = height > 0 ? (filesh[height.toString()] || filesh[height] || '') : '';
 
       let finalUrl = vUrl.replace('??', '?');
       if (token) {
@@ -91,6 +95,7 @@ async function extractIndavideoStreams(embHash) {
 
       streams.push({
         height,
+        heightSource,
         url: finalUrl,
         title
       });
@@ -114,11 +119,11 @@ async function scrapeIndavideo(meta) {
   const hu = meta.hungarianTitle || meta.englishTitle;
   if (!hu) return streams;
 
-  const isSeries = Boolean(meta.season);
+  const isSeries = meta.season != null;
   const targetYear = meta.year ? parseInt(meta.year, 10) : null;
 
   const searchTerms = [];
-  if (meta.season && meta.episode) {
+  if (meta.season != null && meta.episode != null) {
     const s = meta.season;
     const e = meta.episode;
     const ePad = e.toString().padStart(2, '0');
@@ -141,11 +146,12 @@ async function scrapeIndavideo(meta) {
     searchTerms.slice(0, 3).map(async (term) => {
       try {
         const searchUrl = `https://indavideo.hu/search?search=${encodeURIComponent(term)}&view=detailed&sort_mode=magic`;
-        const res = await fetch(searchUrl, {
+        const res = await safeFetchText(searchUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
           },
-          signal: combineSignal(meta.signal, 4000)
+          signal: meta.signal, timeoutMs: 4000, maxBytes: 4 * 1024 * 1024,
+          allowedHosts: ['indavideo.hu']
         });
         return res.ok ? await res.text() : '';
       } catch {
@@ -169,9 +175,10 @@ async function scrapeIndavideo(meta) {
 
   await Promise.all(urlsToProcess.map(async (videoPageUrl) => {
     try {
-      const pageRes = await fetch(videoPageUrl, {
+      const pageRes = await safeFetchText(videoPageUrl.replace(/^http:\/\//i, 'https://'), {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: combineSignal(meta.signal, 4000)
+        signal: meta.signal, timeoutMs: 4000, maxBytes: 4 * 1024 * 1024,
+        allowedHosts: ['indavideo.hu']
       });
       if (!pageRes.ok) return;
 
@@ -210,13 +217,15 @@ async function scrapeIndavideo(meta) {
       const warnNote = (!yearVerified && !isSeries && targetYear) ? ' • ⚠️ Évszám nincs a címben' : '';
 
       for (const s of vData.streams) {
-        const qualLabel = s.height >= 1080 ? '1080p FHD' : s.height >= 720 ? '720p HD' : `${s.height}p`;
+        const known = s.height > 0 && s.heightSource !== 'none';
+        const qualLabel = !known ? 'MP4' : s.height >= 1080 ? '1080p FHD' : s.height >= 720 ? '720p HD' : `${s.height}p`;
         streams.push({
           name: `[HU] Indavideo ${qualLabel}${warnBadge}`,
           title: `${vData.title}\n🇭🇺 Indavideo.hu • ${qualLabel} • Közvetlen MP4${warnNote}`,
           url: s.url,
-          quality: s.height >= 1080 ? '1080p' : s.height >= 720 ? '720p' : '480p',
-          height: s.height,
+          quality: !known ? 'MP4' : s.height >= 1080 ? '1080p' : s.height >= 720 ? '720p' : '480p',
+          height: known ? s.height : 0,
+          heightSource: known ? 'declared' : 'none',
           source: 'indavideo',
           yearVerified
         });

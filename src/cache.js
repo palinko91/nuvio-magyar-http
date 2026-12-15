@@ -3,9 +3,29 @@
  * Prevents duplicate upstream API/scraper calls ("thundering herd") while bounding RAM usage.
  */
 
+const { AsyncLocalStorage } = require('node:async_hooks');
+
 function createBoundedCache({ maxEntries = 300, ttlMs = 60 * 60 * 1000 } = {}) {
   const store = new Map();
   const inflight = new Map();
+  // Phase 11I (Agent D): per-cache async context tracking in-flight
+  // promises in the current causal chain, to fail fast on re-entrant
+  // same-key awaits instead of duplicate-loading (sync prefix) or
+  // self-deadlocking (post-await). Independent concurrent callers have
+  // no store containing the promise and join normally.
+  const als = new AsyncLocalStorage();
+  // Phase 11K: clear() epoch — loads started before a clear must not
+  // repopulate the cache when they settle afterwards (stale-write race
+  // across generation invalidations, e.g. NetMozi verification rolls).
+  let epoch = 0;
+  function clear() {
+    epoch++;
+    store.clear();
+    // Phase 11N: also drop inflight registrations so post-clear
+    // callers cannot join a pre-clear loader and be served its
+    // stale result (existing holders keep their promise).
+    inflight.clear();
+  }
 
   function get(key) {
     const entry = store.get(key);
@@ -50,8 +70,21 @@ function createBoundedCache({ maxEntries = 300, ttlMs = 60 * 60 * 1000 } = {}) {
     const cached = get(key);
     if (cached !== undefined) return cached;
 
-    if (inflight.has(key)) {
-      return inflight.get(key);
+    const existing = inflight.get(key);
+    if (existing) {
+      // Re-entrant call from within this load's own causal chain:
+      // joining would self-deadlock (the loader await-chain includes
+      // this very promise). Fail fast with a diagnosable error instead.
+      // Note: continuations resumed via resources created OUTSIDE the
+      // loader may lose ALS context (missed detection) — loaders must
+      // still not await same-key getOrLoad in their causal subtree.
+      const store = als.getStore();
+      if (store && store.has(existing)) {
+        const err = new Error(`getOrLoad(${String(key)}): re-entrant call from its own loader`);
+        err.code = 'ERR_CACHE_REENTRANT';
+        throw err;
+      }
+      return existing;
     }
 
     const {
@@ -59,18 +92,31 @@ function createBoundedCache({ maxEntries = 300, ttlMs = 60 * 60 * 1000 } = {}) {
       shouldCache = (val) => val !== undefined
     } = options;
 
-    const promise = (async () => {
-      const result = await loaderFn();
-      if (shouldCache(result)) {
-        const computedTtl = typeof resolveTtl === 'function' ? resolveTtl(result) : resolveTtl;
-        if (computedTtl > 0) {
-          set(key, result, computedTtl);
-        }
-      }
-      return result;
-    })();
-
+    // Phase 11I: register the in-flight promise BEFORE invoking the
+    // loader (previously the IIFE's synchronous prefix ran the loader
+    // before inflight.set, so sync re-entry duplicate-loaded).
+    let resolvePromise, rejectPromise;
+    const promise = new Promise((res, rej) => { resolvePromise = res; rejectPromise = rej; });
     inflight.set(key, promise);
+    const context = new Set(als.getStore());
+    context.add(promise);
+    const loadEpoch = epoch;
+    als.run(context, () => {
+      (async () => {
+        try {
+          const result = await loaderFn();
+          if (shouldCache(result)) {
+            const computedTtl = typeof resolveTtl === 'function' ? resolveTtl(result) : resolveTtl;
+            if (computedTtl > 0 && loadEpoch === epoch) {
+              set(key, result, computedTtl);
+            }
+          }
+          resolvePromise(result);
+        } catch (err) {
+          rejectPromise(err);
+        }
+      })();
+    });
     try {
       return await promise;
     } finally {
@@ -85,6 +131,7 @@ function createBoundedCache({ maxEntries = 300, ttlMs = 60 * 60 * 1000 } = {}) {
     has,
     set,
     delete: del,
+    clear,
     getOrLoad,
     size: () => store.size
   };

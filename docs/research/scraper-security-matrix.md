@@ -217,3 +217,202 @@ unpinned); `cfRequest`/`httpRequest` DNS pinning; NetMozi TLS verify
 Tests: p11f suite 40 checks (incl. provider never-contacted cases for
 Vidmoly DNS-private, cfRequest/httpRequest redirect-to-private on
 loopback); sorozatcc suite 53; streamruby 21; full `npm test` exit 0.
+
+## Phase 11H migration update (2026-12-15, offline-first; see phase11h-findings.md)
+
+**Migrated to safeFetch (pinned DNS, manual validated redirects, streamed caps):**
+- hdmozi: search (`resolveHdmoziUrl`, signal threaded), DooPlayer
+  admin-ajax POST + REST GET (page-extracted `dtAjax` URLs now
+  restricted to hdmozi.hu; off-host/http player APIs fail closed),
+  detail + no-year retry (hdmozi.hu allowlist).
+- filmvilag: katalog.estranky.cz search POST (host-pinned); article
+  fetches Tier-2 (no allowlist — legit hosts not enumerable offline;
+  private/metadata/rebinding/redirect-escape still blocked; title-match
+  + ≤4-candidate caps unchanged).
+- onlinefilmek: DooPlay search API, WP HTML search, detail page
+  (API-supplied `itemUrl` now site-host allowlisted), dooplayer/v2 +
+  admin-ajax player resolution (signal threaded; JSON from capped text).
+- filmezek: OK.ru embed (ok.ru allowlist) + `ondemandHls` /
+  `hlsManifestUrl` manifest fetches (Tier-2 pinned, no allowlist);
+  **caller-IP XFF forwarding deleted** (leaked user IP to manifest
+  hosts; boundary strips regardless). Videa-embed fallback pinned to
+  videa.hu; search/detail pinned to filmezek.com.
+- catalog.js JobbMintATV: AJAX search (safeFetchBytes) + candidate
+  pages (jobbmintatv.org/.pro allowlist, mirroring the scraper).
+- videakid search; indavideo API/search/page (http→https normalized
+  for regex-pinned page URLs); mesefilm search/detail (signal threaded);
+  jobb mintatv AJAX search; mediaklikk master-playlist fetch (Tier-2)
+  and Mk7 XFF now `isPublicIp`-guarded like the other two sites;
+  sorozatcc sitemap (streamed 15 MiB cap replaces post-buffer check);
+  sorozatok_net episode page (closes absolute-href host escape).
+
+**Custom clients DNS-pinned in place (fingerprint-preserving):**
+- `cfRequest` HTTPS: resolve once, validate all answers, dial validated
+  IP(s) with SNI/Host unchanged; ordered multi-address fallback (3s
+  connect attempt) added after soak evidence showed first-route stalls.
+  HTTP branch: pinned `http.request` with per-hop validation (any-port
+  and body-resend semantics preserved; https upgrade delegates to the
+  TLS path). Decompression capped in both branches.
+- `httpRequest`: pinned IP + SNI + explicit Host; abort listener now
+  detached on settle; IPv4-first ordering (full retry = documented
+  residual, same as safeFetch core).
+- `netmoziTlsRequest`: pinned in place with ordered fallback;
+  `NETMOZI_TLS_VERIFY` default **still OFF** (exact obstacle unchanged:
+  chain compatibility through the custom stack needs a controlled live
+  check — pinning ≠ authentication). Wrapper `netmoziFetchWithRedirects`
+  now validates hops (https/no-creds/no-prohibited-literal) and
+  suppresses jar cookies + fabricated XFF cross-host; Mindjart
+  absolute routes to non-Mindjart hosts are skipped before any cookie
+  is sent (T4 fix).
+
+**safeFetch core:** body phase now bounded by `timeoutMs` alone
+(combined signal into `readBodyCapped` + socket wiring in
+`defaultTransport`).
+
+**Still unmigrated (documented, with reasons):** Sorozat.cc Livewire
+(cookie/CSRF session over cfRequest — cfRequest pinning now covers its
+DNS; transport replacement would break the session), sbot chain and
+other Location-without-following probes (safeFetch cannot return an
+unfollowed Location; interim per-hop validation stands), NetMozi
+session transports + fabricated XFF (needs live verification),
+MédiaKlikk player.php XFF token fetches (Mk7 guard fixed; transport
+unchanged pending live check), videa/indavideo player+XML fetches
+(fixed-host; drop-in candidates next), onlinestream probe fetches
+(http/IP-literal/port catalog URLs need explicit exceptions; emitted
+URLs unaffected), StreamRuby muxed streaming passthrough (preflight
+only), Upstash (Authorization would be stripped), hosters.js generic
+embed dispatch (substring routing — discovery-side classification was
+hardened instead; production routing unchanged this phase).
+
+Tests: new `scripts/test-phase11h-adversarial.js` (45 grouped checks:
+encoded-IP literals at fetcher + /proxy/hls with zero-contact counters,
+single-hop rebinding contract, validateUrlAndDns TOCTOU pin, redirect
+branches incl. late-evil hop/307/303/maxRedirects:0, trickle timeout,
+cf/http pinning seams); p11f 40 (loopback seam updated); benchmark
+530 distinct + reporting; soak passes incl. new event-loop-p95 gate.
+No live verification claimed.
+
+## Phase 11I closure update (2026-12-15, offline-first)
+
+**safeFetch fallback (2A):** bounded ordered-address fallback in the
+pinned transport loop only — IPv4-first deduped validated addresses,
+3s per-attempt cap (last address gets the full remaining budget),
+retry only on pre-response transport rejection (connect-phase codes
+always; reset/timeout classes for GET/HEAD only; POST restricted to
+connect-phase), TLS certificate errors never retried, resolved HTTP
+responses never retried, one total deadline across DNS/attempts/
+redirects/body (budgets no longer multiply per hop). Every attempt
+dials an exact validated IP with original SNI/Host; cert verification
+remains bound to the original hostname. Evidence level: **DNS-pinned
+transport** (45→50 adversarial checks + 37 new Phase 11I checks with
+zero-contact counters).
+
+**NetMozi (2B):** TLS verification default **unchanged OFF**
+(`NETMOZI_TLS_VERIFY=1` seam; pinning ≠ authentication — a ≤4-call
+controlled live plan is documented in agent findings, not executed).
+Caller `options.headers` now have XFF-family/Authorization/Forwarded
+stripped and CRLF-sanitized names/values on the raw socket; fabricated
+XFF trio behavior itself unchanged (server-side `clientIp` or
+documented default). Wrapper initial hop restricted to evidenced
+netmozi.com/megnezed.com hosts. Evidence level: **DNS-pinned, not
+TLS-authenticated** for the raw-TLS paths.
+
+**Migrations (2C):** probeHlsHeight internal safeFetch; videa.js
+player/XML/search (signal threaded); videa_indavideo utils copy
+(page leg allowlisted indavideo.hu; literal `'undefined'` UA preserved
+deliberately); hosters.js OK.ru/DTube/Packer extractors; rpm.js APIs +
+master probe (Tier-2 `allowHttp`, fallback preserved); mediaklikk
+Mk1/Mk2/Mk4 fixed-host legs; TVMaze legs (+numeric id validation);
+dmdamedia fallback leg; meta.js fixed-host loaders (TMDB/Wikipedia/
+Wikidata/Kitsu/Cinemeta, caps + allowlists; TVDB deref hop-1 stays
+manual by design); subtitles TMDB/OpenSubtitles legs; epg port.hu
+legs; sorozatcc signal threading on season/series-page defaults.
+Deferred with reasons: catalog.js/catalogs.js mechanical sweep
+(fixed hosts, timeout-only — larger stub churn, next increment);
+onlinestream probes (catalog evidences many non-default ports —
+safeFetch would break those entries; emitted URLs untouched);
+extractVoe/extractVoeDirectStreams pinning (needs host-predicate
+extension); sbot/TVDB-hop-1/Location probes (need `returnRedirect`);
+mediaklikk player.php + NetMozi session legs (cookie/XFF-bound);
+Livewire (cfRequest pinned already); Upstash (Authorization).
+
+**getOrLoad (2D):** deferred registered before loader invocation +
+AsyncLocalStorage re-entrancy guard (`ERR_CACHE_REENTRANT`): sync and
+post-await same-key re-entry fail fast instead of duplicate-load /
+self-deadlock; independent joiners unchanged; rejection cleanup and
+retry preserved; caller signal remains ignored by design (shared
+loader-owned work). No production loader recurses same-key (9 call
+sites traced).
+
+**Embed dispatch (2E):** new shared `src/utils/hostMatch.js`;
+`resolveAnyEmbed`, `resolveExtraNetMoziHoster`, `addonRejectReason`
++ sorter directness, onlinefilmek dispatch, sorozatcc VOE-final/DTube
+gates, and discovery `hostMatches` wildcard all use parsed-hostname
+rules (registrable/SLD), hard gate on credentials/non-default
+port/non-ASCII hosts for trusted dispatch; direct-media passthrough
+now requires pathname extension (query/fragment extensions no longer
+count, in prod and registry). VOE Tier-2 mirror words are
+hostname-SLD-scoped only (transitional; exact journaled hosts are a
+Phase-II item). VOE-guess fallback kept behind parsed-shape + https/
+default-port/no-download-only gates (documented residual). Evidence:
+**static extraction / URL+DNS validation**, not media or playback proof.
+
+Validation levels used in this matrix from now on: URL-validation-only
+/ DNS-validated / DNS-pinned transport / TLS-authenticated transport /
+static extraction / media validation / HU-audio evidence / LG playback
+— never conflated. No path is described as fully secure on offline
+tests alone.
+
+## Phase 11J update — TLS architecture (2026-12-15)
+
+Full analysis: `docs/research/phase11j-tls-architecture.md`. Concerns are
+kept separate: DNS-pinned transport ≠ TLS-authenticated transport ≠
+custom ClientHello ≠ provider compatibility ≠ certificate-rotation
+resilience ≠ live provider verification ≠ LG playback.
+
+- **Transport inventory (T1–T9)** re-verified across the tree. No TLS
+  impersonation library exists (deps: `cors`, `express` only); every
+  custom stack is hand-rolled Node `tls`/`https`. **No leaf/CA/SPKI
+  pinning anywhere** — "pinned" means DNS-pinned (dial validated IP,
+  SNI/Host keep the original hostname).
+- **TLS-authenticated transports:** T1 `safeFetch`, T2 `cfRequest`
+  (fingerprinted ClientHello, verification on), T4 `httpRequest`
+  (NetMozi hosters). 11J made `rejectUnauthorized: true` explicit in
+  all three (was Node's implicit default; semantics unchanged) and
+  added a `ca`-only test seam (production passes none).
+- **Not TLS-authenticated:** T3 `netmoziTlsRequest` (NetMozi +
+  DMDAmedia primary) — verification **OFF by default**, env
+  `NETMOZI_TLS_VERIFY=1` opts in. 11J did **not** flip the default:
+  verification is ClientHello-neutral (offline-fixture verified: same
+  no-ALPN hello with verification on/off), but the live cert chain is
+  unproven, so a controlled live check is required first. 11J added a
+  warn-once log while verification is off, and cert-error fail-fast
+  on the verify-ON path. T3 must never be described as
+  TLS-authenticated while the default is off.
+- **Certificate rotation (offline fixture verified):** new leaf (same
+  SAN/issuer) and intermediate replacement are accepted with zero code
+  change on verified transports; expired / wrong-host / untrusted-root
+  / missing-intermediate are rejected fail-closed in exactly one
+  attempt, with no insecure retry. Root-store rotation is a Node
+  runtime/deployment item (no `ca:` is passed anywhere; OS store
+  updates alone do nothing) — now documented in the 11J report.
+- **DNS/IP rotation (offline fixture verified):** per-hop re-resolution,
+  IPv4-first ordered fallback, dead-IPv4→IPv6, redirect re-resolution,
+  SNI/Host preservation under pinning, one total deadline on T1.
+  11J fixes: `cfRequest` HTTP branch and `httpRequest` were
+  first-address-only — both now iterate all validated addresses under
+  the T1 retry policy (cert-never, POST connect-phase-only).
+  `cfRequest` HTTPS also now fails fast on certificate errors
+  (previously retried every address).
+- **Custom ClientHello:** T2 pins ALPN/ciphers/curves/versions/
+  NO_TICKET (unchanged); T3 sets only `SSL_OP_NO_TICKET`, no ALPN
+  (unchanged). ClientHello characterization at the negotiated-options
+  level is now pinned by the 11J suite (ALPN observability, SNI).
+- **Residuals unchanged by 11J:** Undici T5–T9 paths remain unpinned
+  with auto-redirect/uncapped-body caveats; XFF fabrication +
+  unvalidated inbound `clientIp` on NetMozi paths; T2/T3/T4 composite
+  (non-total) deadlines; floating Node/OpenSSL versions.
+- Evidence level for every 11J claim: **Code verified** or **Offline
+  fixture verified** (`scripts/test-phase11j-tls-rotation.js`, 43
+  checks, loopback-only). No live provider, external-TLS, or LG
+  playback verification was performed or is claimed.
