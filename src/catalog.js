@@ -4,6 +4,7 @@
  */
 
 const { getMediaMeta } = require('./utils/meta');
+const { catalogLimiter, metaLimiter } = require('./utils/limiter');
 const {
   LIVE_CHANNELS,
   VERIFIED_MEDIAKLIKK_CLASSICS,
@@ -469,7 +470,7 @@ async function searchCatalog(type, query, catalogId = null, extra = {}) {
     const cacheKey = `${type || 'all'}:${catalogId || 'all'}:${trimmedQuery.toLowerCase()}:${skipNum}`;
     return CATALOG_SEARCH_CACHE.getOrLoad(
       cacheKey,
-      runUncachedCatalog,
+      () => catalogLimiter.run(runUncachedCatalog),
       {
         ttlMs: (arr) => (Array.isArray(arr) && arr.length > 0 ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_CACHE_TTL_MS),
         shouldCache: (arr) => Array.isArray(arr)
@@ -477,7 +478,7 @@ async function searchCatalog(type, query, catalogId = null, extra = {}) {
     );
   }
 
-  return runUncachedCatalog();
+  return catalogLimiter.run(runUncachedCatalog);
 }
 
 const TMDB_API_KEY = 'ffe7ef8916c61835264d2df68276ddc2';
@@ -794,7 +795,7 @@ async function getMeta(type, id, hostUrl = null) {
     const liveKey = `${type || 'movie'}:${id}:${baseHost}`;
     return LIVE_META_CACHE.getOrLoad(
       liveKey,
-      () => fetchMetaUncached(type, id, baseHost),
+      () => metaLimiter.run(() => fetchMetaUncached(type, id, baseHost)),
       {
         ttlMs: (res) => (res?.meta ? LIVE_META_CACHE_TTL_MS : 30 * 1000),
         shouldCache: (res) => Boolean(res?.meta)
@@ -805,7 +806,7 @@ async function getMeta(type, id, hostUrl = null) {
   const vodKey = `${type || 'movie'}:${id}`;
   return VOD_META_CACHE.getOrLoad(
     vodKey,
-    () => fetchMetaUncached(type, id, baseHost),
+    () => metaLimiter.run(() => fetchMetaUncached(type, id, baseHost)),
     {
       ttlMs: (res) => vodMetaTtlMs(res),
       shouldCache: (res) => res === null || Boolean(res?.meta)
@@ -909,7 +910,7 @@ async function fetchMetaUncached(type, id, baseHost) {
     const genres = prog?.categories || ['MTVA Archívum'];
 
     return {
-      meta: {
+      meta: attachCompleteness({
         id,
         type: 'series',
         name: progName,
@@ -929,7 +930,7 @@ async function fetchMetaUncached(type, id, baseHost) {
             thumbnail: poster
           }
         ]
-      }
+      }, false)
     };
   }
 
@@ -970,12 +971,12 @@ async function fetchMetaUncached(type, id, baseHost) {
         return { meta: movieMeta };
       }
       return {
-        meta: {
+        meta: attachCompleteness({
           id,
           type: 'movie',
           name: 'NetMozi Film',
           description: 'NetMozi magyar szinkronos film'
-        }
+        }, false)
       };
     }
   }

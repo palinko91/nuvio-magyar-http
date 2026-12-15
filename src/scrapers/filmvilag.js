@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 /**
  * Filmvilag2 Scraper (onlinefilmvilag2.eu)
  * Extracts 1080p and 720p direct streams from Filmvilag2 articles (Videa, Indavideo, OK.ru).
@@ -46,7 +47,7 @@ async function scrapeFilmvilag(meta) {
           'Referer': 'https://onlinefilmvilag2.eu/'
         },
         body,
-        signal: AbortSignal.timeout(4500)
+        signal: combineSignal(meta.signal, 4500)
       });
       if (!searchRes.ok) continue;
 
@@ -83,14 +84,16 @@ async function scrapeFilmvilag(meta) {
         try {
           const artRes = await fetch(item.url, {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-            signal: AbortSignal.timeout(5000)
+            signal: combineSignal(meta.signal, 5000)
           });
           if (!artRes.ok) return;
 
           const artHtml = await artRes.text();
+          let pageVerified = false;
           if (!isSeries) {
             const pageCheck = checkPageMetadata(artHtml, meta);
             if (!pageCheck.match) return;
+            pageVerified = pageCheck.verified === true;
           }
           const iframes = [...artHtml.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map(m => m[1]);
 
@@ -99,7 +102,7 @@ async function scrapeFilmvilag(meta) {
 
             // 1. Videa embed (supports both v= and f=)
             if (iframeSrc.includes('videa.hu')) {
-              const vSources = await resolveVideaEmbed(iframeSrc);
+              const vSources = await resolveVideaEmbed(iframeSrc, meta.signal);
               for (const vs of vSources) {
                 if (!isValidRuntime(vs.duration, meta)) continue;
                 if (seenUrls.has(vs.url)) continue;
@@ -107,12 +110,12 @@ async function scrapeFilmvilag(meta) {
                 const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
                 streams.push({
                   name: `[HU] Filmvilág2 ${qualLabel}`,
-                  title: `${item.title}\n🇭🇺 Filmvilág2 (Videa) • ${qualLabel} • Szinkron`,
+                  title: `${item.title}\n🇭🇺 Filmvilág2 (Videa) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                   url: vs.url,
                   quality: vs.height >= 1080 ? '1080p' : vs.height >= 720 ? '720p' : '480p',
                   height: vs.height,
                   source: 'filmvilag2',
-                  yearVerified: true
+                  yearVerified: pageVerified
                 });
               }
               continue;
@@ -132,12 +135,12 @@ async function scrapeFilmvilag(meta) {
                   const qualLabel = is.height >= 1080 ? '1080p FHD' : is.height >= 720 ? '720p HD' : `${is.height}p`;
                   streams.push({
                     name: `[HU] Filmvilág2 ${qualLabel}`,
-                    title: `${item.title}\n🇭🇺 Filmvilág2 (Indavideo) • ${qualLabel} • Szinkron`,
+                    title: `${item.title}\n🇭🇺 Filmvilág2 (Indavideo) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                     url: is.url,
                     quality: is.height >= 1080 ? '1080p' : is.height >= 720 ? '720p' : '480p',
                     height: is.height,
                     source: 'filmvilag2',
-                    yearVerified: true
+                    yearVerified: pageVerified
                   });
                 }
               }
@@ -151,7 +154,7 @@ async function scrapeFilmvilag(meta) {
                 if (seenUrls.has(os.url)) continue;
                 seenUrls.add(os.url);
                 os.source = 'filmvilag2';
-                os.yearVerified = true;
+                os.yearVerified = pageVerified;
                 streams.push(os);
               }
             }

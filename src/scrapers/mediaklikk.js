@@ -1,3 +1,24 @@
+const { combineSignal } = require('../utils/deadline');
+const { parseHlsHeight } = require('../utils/crypto_decoders');
+const { safeFetchText } = require('../utils/safeFetch');
+
+// Phase 9 (C-F2): MTVA VOD streams must not be labelled 1080p without
+// evidence. Probe the master playlist (bounded) and label from it.
+async function probeMediaKlikkHeight(url, signal) {
+  try {
+    // Phase 11G: player-HTML-extracted master URL goes through the
+    // pinned safe boundary (https/public only, 1 MiB cap). Failure
+    // still yields height 0 / 'none' — never an invented label.
+    const res = await safeFetchText(url, { signal, timeoutMs: 2500, maxBytes: 1024 * 1024, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } });
+    if (!res.ok) return 0;
+    return parseHlsHeight(await res.text());
+  } catch { return 0; }
+}
+function mediaKlikkStreamFields(height) {
+  return height > 0
+    ? { name: `🔴 MédiaKlikk (MTVA) ${height}p`, quality: `${height}p`, height, heightSource: 'probe', hlsVerified: true, isHls: true, huEvidence: 'none' }
+    : { name: '🔴 MédiaKlikk (MTVA) HLS', quality: 'HLS', height: 0, heightSource: 'none', hlsVerified: false, isHls: true, huEvidence: 'none' };
+}
 /**
  * MédiaKlikk (MTVA) Scraper & Live TV Stream Provider
  * Provides:
@@ -1076,20 +1097,20 @@ async function scrapeMediaKlikk(meta) {
         headers['X-Real-IP'] = meta.clientIp;
         headers['Client-IP'] = meta.clientIp;
       }
-      const plRes = await fetch(playerUrl, { headers, signal: AbortSignal.timeout(4000) });
+      const plRes = await fetch(playerUrl, { headers, signal: combineSignal(meta.signal, 4000) });
       if (plRes.ok) {
         const plHtml = await plRes.text();
         const m3u8Match = plHtml.match(/"file":\s*"([^"]+\.m3u8[^"]*)"/i);
         if (m3u8Match) {
           const streamUrl = m3u8Match[1].replace(/\\\//g, '/');
           const epLabel = meta.title ? `${meta.title}\n` : '';
+          const probedHeight = await probeMediaKlikkHeight(streamUrl, meta.signal);
+          const fields = mediaKlikkStreamFields(probedHeight);
           return [{
-            name: '🔴 MédiaKlikk (MTVA) 1080p FHD',
+            ...fields,
             title: `${epLabel}🇭🇺 MédiaKlikk HLS Közvetlen Lejátszás • MTVA Archívum`,
             url: streamUrl,
             playerUrl: meta.permalink || `https://mediaklikk.hu/`,
-            quality: '1080p',
-            height: 1080,
             source: 'mediaklikk',
             behaviorHints: { notWebReady: false }
           }];
@@ -1226,7 +1247,7 @@ async function scrapeMediaKlikk(meta) {
           'Referer': 'https://mediaklikk.hu/talalati-lista/?search_mk=' + encodeURIComponent(q)
         },
         body: body.toString(),
-        signal: AbortSignal.timeout(4000)
+        signal: combineSignal(meta.signal, 4000)
       });
 
       if (!res.ok) continue;
@@ -1292,7 +1313,7 @@ async function scrapeMediaKlikk(meta) {
 
             const plRes = await fetch(playerUrl, {
               headers,
-              signal: AbortSignal.timeout(3500)
+              signal: combineSignal(meta.signal, 3500)
             });
 
             if (plRes.ok) {
@@ -1301,13 +1322,12 @@ async function scrapeMediaKlikk(meta) {
               if (m3u8Match) {
                 const streamUrl = m3u8Match[1].replace(/\\\//g, '/');
                 if (!streams.some(s => s.url === streamUrl)) {
+                  const probedHeight = await probeMediaKlikkHeight(streamUrl, meta.signal);
                   streams.push({
-                    name: '🔴 MédiaKlikk (MTVA) 1080p FHD',
+                    ...mediaKlikkStreamFields(probedHeight),
                     title: `${rawTitle}\n🇭🇺 MédiaKlikk HLS Közvetlen Lejátszás • MTVA Archívum`,
                     url: streamUrl,
                     playerUrl: permalink,
-                    quality: '1080p',
-                    height: 1080,
                     source: 'mediaklikk',
                     behaviorHints: {
                       notWebReady: false

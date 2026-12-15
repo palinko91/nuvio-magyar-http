@@ -1,4 +1,6 @@
 const { UA } = require('./meta');
+const { combineSignal } = require('./deadline');
+const { safeFetchText } = require('./safeFetch');
 
 const STATIC_SECRET = 'xHb0ZvME5q8CBcoQi6AngerDu3FGO9fkUlwPmLVY_RTzj2hJIS4NasXWKy1td7p';
 
@@ -85,8 +87,16 @@ function parseVideaXmlToStreams(xmlStr, sourceLabel = 'Videa.hu', customTitle = 
     const expMatch = attrs.match(/exp="([^"]+)"/);
 
     const name = nameMatch ? nameMatch[1] : 'unknown';
-    const height = heightMatch ? parseInt(heightMatch[1], 10) : (name.includes('1080') ? 1080 : name.includes('720') ? 720 : 480);
+    // Phase 9 (B1/E6): heights come from the height attr or the source
+    // name only; otherwise unknown (0/'none') — never an invented 480.
+    let height = 0;
+    let heightSource = 'none';
+    if (heightMatch) { height = parseInt(heightMatch[1], 10) || 0; heightSource = height > 0 ? 'declared' : 'none'; }
+    else if (name.includes('1080')) { height = 1080; heightSource = 'declared'; }
+    else if (name.includes('720')) { height = 720; heightSource = 'declared'; }
     const exp = expMatch ? expMatch[1] : '';
+    // Phase 9 (E6): an already-expired signed URL is not emitted.
+    if (exp && /^\d+$/.test(exp) && parseInt(exp, 10) <= Math.floor(Date.now() / 1000)) continue;
 
     const hashMatch = xmlStr.match(new RegExp(`<hash_value_${name}>([^<]+)<\\/hash_value_${name}>`));
     if (hashMatch && exp) {
@@ -94,13 +104,17 @@ function parseVideaXmlToStreams(xmlStr, sourceLabel = 'Videa.hu', customTitle = 
       url = `${url}${sep}md5=${hashMatch[1]}&expires=${exp}`;
     }
 
-    const resBadge = height >= 1080 ? '1080p' : height >= 720 ? '720p' : `${height}p`;
+    const resBadge = height >= 1080 ? '1080p' : height >= 720 ? '720p' : height > 0 ? `${height}p` : 'MP4';
     const mins = duration ? ` • ${Math.round(duration / 60)} perc` : '';
     streams.push({
       name: `🇭🇺 ${sourceLabel}\n${resBadge}`,
-      title: `🎬 ${videoTitle}\n📺 ${resBadge} MP4${mins} • 🔊 Magyar • 🌐 ${sourceLabel}`,
+      // Phase 9 (B1): no Hungarian-audio claim without evidence.
+      title: `🎬 ${videoTitle}\n📺 ${resBadge} MP4${mins} • 🔊 Nyelv ismeretlen • 🌐 ${sourceLabel}`,
       url,
-      quality: height,
+      quality: height > 0 ? height : 'MP4',
+      height,
+      heightSource,
+      huEvidence: 'none',
       duration,
       videoTitle,
       headers: {
@@ -111,15 +125,15 @@ function parseVideaXmlToStreams(xmlStr, sourceLabel = 'Videa.hu', customTitle = 
     });
   }
 
-  streams.sort((a, b) => b.quality - a.quality);
+  streams.sort((a, b) => (b.height || 0) - (a.height || 0));
   return { duration, videoTitle, streams };
 }
 
-async function fetchAndDecryptVideaQuery(queryParam, baseDomain = 'https://videa.hu') {
+async function fetchAndDecryptVideaQuery(queryParam, baseDomain = 'https://videa.hu', signal = null) {
   const playerUrl = `${baseDomain}/player?${queryParam}`;
   const resp = await fetch(playerUrl, {
     headers: { 'User-Agent': UA, Referer: `${baseDomain}/` },
-    signal: AbortSignal.timeout(6000)
+    signal: combineSignal(signal, 6000)
   });
   if (!resp.ok) return null;
 
@@ -131,7 +145,7 @@ async function fetchAndDecryptVideaQuery(queryParam, baseDomain = 'https://videa
   const xmlUrl = `${baseDomain}/player/xml?${queryParam}&_s=${encodeURIComponent(_s)}&_t=${encodeURIComponent(_t)}`;
   const xmlResp = await fetch(xmlUrl, {
     headers: { 'User-Agent': UA, Referer: playerUrl },
-    signal: AbortSignal.timeout(6000)
+    signal: combineSignal(signal, 6000)
   });
   if (!xmlResp.ok) return null;
 
@@ -143,14 +157,14 @@ async function fetchAndDecryptVideaQuery(queryParam, baseDomain = 'https://videa
   return rc4Decrypt(Buffer.from(raw, 'base64'), key);
 }
 
-async function extractVideaStreams(vcodeOrUrl, sourceLabel = 'Videa.hu', customTitle = '') {
+async function extractVideaStreams(vcodeOrUrl, sourceLabel = 'Videa.hu', customTitle = '', signal = null) {
   try {
     const input = String(vcodeOrUrl || '').trim();
     const baseDomain = input.includes('videakid.hu') ? 'https://videakid.hu' : 'https://videa.hu';
 
     const fParamMatch = input.match(/[?&]f=([a-zA-Z0-9._-]+)/);
     if (fParamMatch) {
-      const xml = await fetchAndDecryptVideaQuery(`f=${encodeURIComponent(fParamMatch[1])}&s=%7B%22loc%22%3A1%7D`, baseDomain);
+      const xml = await fetchAndDecryptVideaQuery(`f=${encodeURIComponent(fParamMatch[1])}&s=%7B%22loc%22%3A1%7D`, baseDomain, signal);
       return parseVideaXmlToStreams(xml, sourceLabel, customTitle).streams;
     }
 
@@ -162,21 +176,24 @@ async function extractVideaStreams(vcodeOrUrl, sourceLabel = 'Videa.hu', customT
       else if (slugMatch) vcode = slugMatch[1];
     }
 
-    let xml = await fetchAndDecryptVideaQuery(`v=${encodeURIComponent(vcode)}`, baseDomain);
+    let xml = await fetchAndDecryptVideaQuery(`v=${encodeURIComponent(vcode)}`, baseDomain, signal);
 
     if (xml && xml.includes('panelstyle="noembed"')) {
       const pageUrlMatch = xml.match(/<error[^>]*>(https?:\/\/[^<]+)<\/error>/);
       const pageTarget = pageUrlMatch ? pageUrlMatch[1] : (input.startsWith('http') ? input : null);
       if (pageTarget) {
-        const pageRes = await fetch(pageTarget, {
+        // Phase 11G: XML-error-extracted page URL is untrusted — pinned
+        // safe fetch restricted to the Videa/Videakid hosts.
+        const pageRes = await safeFetchText(pageTarget, {
           headers: { 'User-Agent': UA, Referer: `${baseDomain}/` },
-          signal: AbortSignal.timeout(5000)
+          signal, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024,
+          allowedHosts: ['videa.hu', 'videakid.hu'],
         });
         if (pageRes.ok) {
           const pageHtml = await pageRes.text();
           const fMatch = pageHtml.match(/\/player\?f=([a-zA-Z0-9_.]+)/);
           if (fMatch) {
-            xml = await fetchAndDecryptVideaQuery(`f=${encodeURIComponent(fMatch[1])}&s=%7B%22loc%22%3A1%7D`, baseDomain);
+            xml = await fetchAndDecryptVideaQuery(`f=${encodeURIComponent(fMatch[1])}&s=%7B%22loc%22%3A1%7D`, baseDomain, signal);
           }
         }
       }
@@ -188,7 +205,7 @@ async function extractVideaStreams(vcodeOrUrl, sourceLabel = 'Videa.hu', customT
   }
 }
 
-async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', customTitle = '') {
+async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', customTitle = '', signal = null) {
   const streams = [];
   const input = String(urlOrHash || '').trim();
   if (!input) return streams;
@@ -204,7 +221,7 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
       const pageUrl = input.startsWith('http') ? input : `https://indavideo.hu/video/${input}`;
       const pageRes = await fetch(pageUrl, {
         headers: { 'User-Agent': UA, Referer: 'https://indavideo.hu/' },
-        signal: AbortSignal.timeout(5000)
+        signal: combineSignal(signal, 5000)
       });
       if (pageRes.ok) {
         const pHtml = await pageRes.text();
@@ -222,7 +239,7 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
     const dataUrl = `https://amfphp.indavideo.hu/SYm0json.php/player.playerHandler.getVideoData/${embHash}/12/?callback=json&_=${rnd}`;
     const res = await fetch(dataUrl, {
       headers: { 'User-Agent': UA, Referer: 'https://embed.indavideo.hu/' },
-      signal: AbortSignal.timeout(5000)
+      signal: combineSignal(signal, 5000)
     });
     if (!res.ok) return streams;
 
@@ -244,21 +261,29 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
     for (const vUrl of videoFiles) {
       if (!vUrl || typeof vUrl !== 'string') continue;
       const hm = vUrl.match(/\.(\d{3,4})\.mp4/);
-      const height = hm ? parseInt(hm[1], 10) : 360;
-      if (seenHeights.has(height)) continue;
-      seenHeights.add(height);
+      // Phase 9 (B1/E6): filename height is 'declared'; no match means
+      // unknown (0/'none'), never an invented 360. Tokens are height-exact
+      // only — another height's token must never be borrowed.
+      const height = hm ? parseInt(hm[1], 10) : 0;
+      const heightSource = height > 0 ? 'declared' : 'none';
+      const dedupeKey = height > 0 ? height : 'unknown';
+      if (seenHeights.has(dedupeKey)) continue;
+      seenHeights.add(dedupeKey);
 
-      const token = filesh[String(height)] || filesh[height] || Object.values(filesh)[0] || '';
+      const token = height > 0 ? (filesh[String(height)] || filesh[height] || '') : '';
       let finalUrl = vUrl.startsWith('//') ? 'https:' + vUrl : vUrl;
       finalUrl = finalUrl.replace('??', '?');
       if (token) finalUrl += (finalUrl.includes('?') ? '&' : '?') + `token=${token}`;
 
-      const resBadge = height >= 1080 ? '1080p' : height >= 720 ? '720p' : `${height}p`;
+      const resBadge = height >= 1080 ? '1080p' : height >= 720 ? '720p' : height > 0 ? `${height}p` : 'MP4';
       streams.push({
         name: `🇭🇺 ${sourceLabel}\n${resBadge}`,
-        title: `🎬 ${title}\n📺 ${resBadge} MP4 • 🔊 Magyar • 🌐 ${sourceLabel}`,
+        title: `🎬 ${title}\n📺 ${resBadge} MP4 • 🔊 Nyelv ismeretlen • 🌐 ${sourceLabel}`,
         url: finalUrl,
-        quality: height,
+        quality: height > 0 ? height : 'MP4',
+        height,
+        heightSource,
+        huEvidence: 'none',
         headers: {
           Referer: 'https://indavideo.hu/',
           Origin: 'https://indavideo.hu',
@@ -267,12 +292,13 @@ async function extractIndavideoStreams(urlOrHash, sourceLabel = 'Indavideo.hu', 
       });
     }
 
-    streams.sort((a, b) => b.quality - a.quality);
+    streams.sort((a, b) => (b.height || 0) - (a.height || 0));
   } catch {}
   return streams;
 }
 
 module.exports = {
   extractVideaStreams,
-  extractIndavideoStreams
+  extractIndavideoStreams,
+  parseVideaXmlToStreams
 };

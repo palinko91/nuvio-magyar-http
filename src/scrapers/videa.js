@@ -1,10 +1,13 @@
+const { combineSignal } = require('../utils/deadline');
+const { safeFetchText } = require('../utils/safeFetch');
 /**
  * Videa.hu Scraper & Direct Stream Extractor
  * Extracts 1080p, 720p, etc. direct MP4 streams using native RC4 XML decryption.
  * Features strict duration, category, and title matching so only real, full movies/episodes are returned.
  */
 
-const STATIC_SECRET = 'xHb0ZvME5q8CBcoQi6AngerDu3FGO9fkUlwPmLVY_RTzj2hJIS4NasXWKy1td7p';
+// (STATIC_SECRET lives in src/utils/videa_indavideo.js, its only user;
+// an unused duplicate constant previously sat here.)
 
 function rc4Decrypt(cipherBuf, keyStr) {
   const key = Buffer.from(keyStr, 'utf-8');
@@ -263,9 +266,10 @@ async function _extractVideaStreamsUncached(vcode) {
       const pageUrlMatch = xmlStr.match(/<error[^>]*>(https?:\/\/videa\.hu\/videok\/[^<]+)<\/error>/);
       if (pageUrlMatch) {
         try {
-          const pageRes = await fetch(pageUrlMatch[1], {
+          const pageRes = await safeFetchText(pageUrlMatch[1], {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-            signal: AbortSignal.timeout(5000)
+            timeoutMs: 5000, maxBytes: 2 * 1024 * 1024,
+            allowedHosts: ['videa.hu'],
           });
           if (pageRes.ok) {
             const pageHtml = await pageRes.text();
@@ -632,7 +636,7 @@ async function scrapeVidea(meta) {
         const searchUrl = `https://videa.hu/kereses/${encodeURIComponent(term)}`;
         const res = await fetch(searchUrl, {
           headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-          signal: AbortSignal.timeout(4000)
+          signal: combineSignal(meta.signal, 4000)
         });
         return res.ok ? await res.text() : '';
       } catch {

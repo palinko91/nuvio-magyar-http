@@ -1,3 +1,5 @@
+const { combineSignal } = require('../utils/deadline');
+const { safeFetchText } = require('../utils/safeFetch');
 /**
  * JobbMintATV Scraper
  * Extracts direct Videa, Indavideo, and OK.ru streams from jobbmintatv.org / jobbmintatv.pro.
@@ -52,7 +54,7 @@ async function scrapeJobbMintATV(meta) {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
           },
-          signal: AbortSignal.timeout(4000)
+          signal: combineSignal(meta.signal, 4000)
         });
         if (!res.ok) continue;
 
@@ -128,20 +130,27 @@ async function scrapeJobbMintATV(meta) {
           }
 
           try {
-            const pageRes = await fetch(targetUrl, {
+            // Phase 11G: HTML-extracted candidate URLs are untrusted —
+            // pinned safe fetch restricted to the JobbMintATV hosts
+            // (the only bases this scraper queries). Off-host candidates
+            // fail closed instead of being fetched.
+            const pageRes = await safeFetchText(targetUrl, {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
               },
-              signal: AbortSignal.timeout(5000)
+              signal: meta.signal, timeoutMs: 5000, maxBytes: 4 * 1024 * 1024,
+              allowedHosts: ['jobbmintatv.org', 'jobbmintatv.pro'],
             });
             if (!pageRes.ok) return;
 
             const pageHtml = await pageRes.text();
 
             // Verify IMDb ID and release year on candidate page so remakes (e.g. 1960 vs 2016) are never merged
+            let pageVerified = false;
             if (!isSeries) {
               const pageCheck = checkPageMetadata(pageHtml, meta);
               if (!pageCheck.match) return;
+              pageVerified = pageCheck.verified === true;
             }
 
             const iframes = [...pageHtml.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map(m => m[1]);
@@ -153,7 +162,7 @@ async function scrapeJobbMintATV(meta) {
 
               // 1. Videa embed (both v= and f=) -> decode direct MP4s
               if (iframeSrc.includes('videa.hu')) {
-                const vStreams = await resolveVideaEmbed(iframeSrc);
+                const vStreams = await resolveVideaEmbed(iframeSrc, meta.signal);
                 for (const vs of vStreams) {
                   if (vs.duration && vs.duration > 0 && vs.duration < (isSeries ? 480 : 2400)) continue;
                   if (seenUrls.has(vs.url)) continue;
@@ -161,12 +170,12 @@ async function scrapeJobbMintATV(meta) {
                   const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
                   streams.push({
                     name: `[HU] JobbMintATV (Videa) ${qualLabel}`,
-                    title: `${candidate.title}\n🇭🇺 JobbMintATV (Videa) • ${qualLabel} • Szinkron`,
+                    title: `${candidate.title}\n🇭🇺 JobbMintATV (Videa) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                     url: vs.url,
                     quality: vs.height >= 1080 ? '1080p' : vs.height >= 720 ? '720p' : '480p',
                     height: vs.height,
                     source: 'jobbmintatv',
-                    yearVerified: true
+                    yearVerified: pageVerified
                   });
                 }
               }
@@ -185,12 +194,12 @@ async function scrapeJobbMintATV(meta) {
                     const qualLabel = is.height >= 1080 ? '1080p FHD' : is.height >= 720 ? '720p HD' : `${is.height}p`;
                     streams.push({
                       name: `[HU] JobbMintATV (Inda) ${qualLabel}`,
-                      title: `${candidate.title}\n🇭🇺 JobbMintATV (Indavideo) • ${qualLabel} • Szinkron`,
+                      title: `${candidate.title}\n🇭🇺 JobbMintATV (Indavideo) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                       url: is.url,
                       quality: is.height >= 1080 ? '1080p' : is.height >= 720 ? '720p' : '480p',
                       height: is.height,
                       source: 'jobbmintatv',
-                      yearVerified: true
+                      yearVerified: pageVerified
                     });
                   }
                 }
@@ -202,7 +211,7 @@ async function scrapeJobbMintATV(meta) {
                 for (const os of okStreams) {
                   if (seenUrls.has(os.url)) continue;
                   seenUrls.add(os.url);
-                  os.yearVerified = true;
+                  os.yearVerified = pageVerified;
                   streams.push(os);
                 }
               }

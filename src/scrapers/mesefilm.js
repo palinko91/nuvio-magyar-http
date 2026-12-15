@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 /**
  * MeseKincstár.tv & MeseFilmek.hu Scraper
  * Searches Hungarian cartoon/animation portals and extracts Videa/Indavideo direct MP4 streams
@@ -90,7 +91,7 @@ async function scrapeMeseFilm(meta) {
     try {
       const pageRes = await fetch(item.url, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(4500)
+        signal: combineSignal(meta.signal, 4500)
       });
       if (!pageRes.ok) return;
 

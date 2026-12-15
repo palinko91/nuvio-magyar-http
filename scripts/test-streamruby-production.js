@@ -24,6 +24,11 @@ const {
 } = require('../src/utils/streamruby');
 const { resolveExtraNetMoziHoster } = require('../src/utils/netmozi_hosters');
 const { resolveAnyEmbed } = require('../src/utils/hosters');
+// Phase 11G: StreamRuby resolution/proxy fetches use the pinned
+// safeFetch boundary; this fixture server is loopback HTTP, so inject
+// the test-only loopback fetcher (production default stays https-only).
+const { createSafeFetcher, setSafeFetcherForTests } = require('../src/utils/safeFetch');
+setSafeFetcherForTests(createSafeFetcher({ defaults: { allowLoopbackHttp: true } }));
 
 let passed = 0;
 const asyncChecks = [];

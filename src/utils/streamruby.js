@@ -29,6 +29,8 @@
  * falls back to the plain master, never a mislabeled stream.
  */
 const { Readable } = require('node:stream');
+const { combineSignal } = require('./deadline');
+const { safeFetchText, safeFetchBytes, getSafeFetcher } = require('./safeFetch');
 
 const RUBY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const RUBY_HEADERS = { 'User-Agent': RUBY_UA, 'Accept-Language': '*' };
@@ -56,8 +58,9 @@ function parseMasterPlaylists(text) {
       const name = ((lines[i].match(/NAME="([^"]+)"/) || [])[1] || '').toLowerCase();
       const uri = (lines[i].match(/URI="([^"]+)"/) || [])[1] || '';
       if (type === 'AUDIO' && uri) {
-        const key = (lang === 'hu' || name === 'magyar' || name === 'hungarian') ? 'hu'
-          : (lang === 'en' || name === 'english') ? 'en' : null;
+        // Phase 9 (B10): ISO-639-2 codes hun/eng are valid LANGUAGE values.
+        const key = (lang === 'hu' || lang === 'hun' || name === 'magyar' || name === 'hungarian') ? 'hu'
+          : (lang === 'en' || lang === 'eng' || name === 'english') ? 'en' : null;
         if (key && !renditions[key]) renditions[key] = { uri, lang, name };
       }
     }
@@ -281,7 +284,9 @@ const rubySessions = new Map();
 function pruneRubySessions() {
   const now = Date.now();
   for (const [k, s] of rubySessions) if (now - s.created > 2 * 60 * 60 * 1000) rubySessions.delete(k);
-  while (rubySessions.size > 100) rubySessions.delete(rubySessions.keys().next().value);
+  // Phase 9 (soak): prune runs before insert, so bound at >=cap to
+  // never exceed 100 sessions (previously stabilized at 101).
+  while (rubySessions.size >= 100) rubySessions.delete(rubySessions.keys().next().value);
 }
 function registerRubySession(session) {
   pruneRubySessions();
@@ -302,17 +307,22 @@ async function handleRubyProxy(req, res) {
   const sm = u.pathname.match(/^\/proxy-ruby-seg\/([0-9a-f]+)\/(\d+)$/);
   if (!pm && !sm) return false;
   const sendText = (code, text) => {
-    res.writeHead(code, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
-    res.end(text);
+    // Phase 10 (D2): never write after the client is gone.
+    if (res.writableEnded || res.destroyed) return;
+    try {
+      res.writeHead(code, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      res.end(text);
+    } catch {}
   };
   if (pm) {
     const sess = rubySessions.get(pm[1]);
     if (!sess || Date.now() - sess.created > 2 * 60 * 60 * 1000) { sendText(410, 'diag session expired - refresh stream list'); return true; }
     sess.created = Date.now();
+    rubySessions.delete(pm[1]); rubySessions.set(pm[1], sess);
     const ctrl = new AbortController();
     res.on('close', () => { try { ctrl.abort(); } catch {} });
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
-    const up = await fetch(sess.variantUrl, { method, headers: sess.headers, signal: ctrl.signal }).catch(() => null);
+    const up = await safeFetchText(sess.variantUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
     if (!up || (up.status !== 200 && up.status !== 206)) { sendText(502, 'upstream playlist failed - refresh stream list'); return true; }
     if (method === 'HEAD') {
       const oh = { 'Content-Type': up.headers.get('content-type') || 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' };
@@ -349,6 +359,7 @@ async function handleRubyProxy(req, res) {
     sendText(410, 'diag session expired - refresh stream list'); return true;
   }
   sess.created = Date.now();
+  rubySessions.delete(sm[1]); rubySessions.set(sm[1], sess);
   const ctrl = new AbortController();
   res.on('close', () => { try { ctrl.abort(); } catch {} });
   req.on('aborted', () => { try { ctrl.abort(); } catch {} });
@@ -358,7 +369,7 @@ async function handleRubyProxy(req, res) {
     let upstreamType = null;
     if (sess.mode === 'remux') {
       if (huTailMissing) {
-        const vr = await fetch(vUrl, { headers: sess.headers, signal: ctrl.signal });
+        const vr = await safeFetchBytes(vUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
         if (vr.status !== 200) throw new Error(`upstream-${vr.status}`);
         const vBuf = Buffer.from(await vr.arrayBuffer());
         out = remuxSegment(vBuf, null);
@@ -366,8 +377,8 @@ async function handleRubyProxy(req, res) {
       } else {
         const hUrl = new URL(hRel, sess.huUrl).href;
         const [vr, hr] = await Promise.all([
-          fetch(vUrl, { headers: sess.headers, signal: ctrl.signal }),
-          fetch(hUrl, { headers: sess.headers, signal: ctrl.signal })
+          safeFetchBytes(vUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 }),
+          safeFetchBytes(hUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 })
         ]);
         if (vr.status !== 200 || hr.status !== 200) throw new Error(`upstream-${vr.status}/${hr.status}`);
         const vBuf = Buffer.from(await vr.arrayBuffer());
@@ -377,10 +388,14 @@ async function handleRubyProxy(req, res) {
       }
     } else {
       // muxed-hu passthrough: stream segment without buffering it whole.
+      // Phase 11G: URL+DNS validated via the shared fetcher before the
+      // streaming fetch (streaming preserved; fetch re-resolves — the
+      // documented residual, unlike the pinned buffered paths above).
+      await getSafeFetcher().validateUrlAndDns(vUrl, { signal: ctrl.signal });
       const hh = { ...sess.headers };
       if (req.headers.range) hh.Range = req.headers.range;
       const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
-      const up = await fetch(vUrl, { method, headers: hh, signal: ctrl.signal });
+      const up = await fetch(vUrl, { method, headers: hh, signal: combineSignal(ctrl.signal, FETCH_TIMEOUT_MS) });
       if (up.status !== 200 && up.status !== 206) { sendText(502, 'upstream segment failed'); return true; }
       const outH = { 'Cache-Control': 'no-store' };
       const ct = up.headers.get('content-type'); if (ct) outH['Content-Type'] = ct;
@@ -391,6 +406,9 @@ async function handleRubyProxy(req, res) {
       if (method === 'HEAD' || !up.body) { res.end(); return true; }
       const nodeStream = Readable.fromWeb(up.body);
       nodeStream.on('error', () => { try { res.destroy(); } catch {} });
+      // Phase 10 (D2): downstream disconnect destroys the upstream
+      // stream explicitly (ctrl.abort above also cancels the fetch).
+      res.once('close', () => { try { nodeStream.destroy(); } catch {} });
       nodeStream.pipe(res);
       return true;
     }
@@ -422,21 +440,26 @@ async function handleRubyProxy(req, res) {
     res.end(sliceBuf);
     return true;
   } catch (e) {
-    if (!res.headersSent) sendText(502, 'upstream segment failed');
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) sendText(502, 'upstream segment failed');
     return true;
   }
 }
 
-async function rubyFetchText(url) {
-  const r = await fetch(url, { headers: RUBY_HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+// Phase 11G: all StreamRuby resolution fetches go through the pinned
+// safeFetch boundary (validated+pinned DNS, manual redirects, byte
+// caps). The fixed (UA, Accept-Language) mint pair is preserved —
+// safeFetch only strips Authorization/Cookie/IP-identity/Host.
+// PTS classification and remux decisions below are unchanged.
+async function rubyFetchText(url, signal) {
+  const r = await safeFetchText(url, { headers: RUBY_HEADERS, signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 });
   return { status: r.status, finalUrl: r.url, text: await r.text() };
 }
-async function rubyFetchSeg0(playlistUrl) {
-  const r = await fetch(playlistUrl, { headers: RUBY_HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+async function rubyFetchSeg0(playlistUrl, signal) {
+  const r = await safeFetchText(playlistUrl, { headers: RUBY_HEADERS, signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 });
   const text = await r.text();
   const segs = text.split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
   if (!segs[0]) throw new Error('no-segments');
-  const sr = await fetch(new URL(segs[0], playlistUrl).href, { headers: RUBY_HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const sr = await safeFetchBytes(new URL(segs[0], playlistUrl).href, { headers: RUBY_HEADERS, signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
   return { status: sr.status, buf: Buffer.from(await sr.arrayBuffer()), playlistText: text, segs };
 }
 
@@ -448,11 +471,11 @@ async function rubyFetchSeg0(playlistUrl) {
  * or null when no master playlist could be obtained at all.
  * Never throws.
  */
-async function prepareStreamRuby(embedUrl) {
+async function prepareStreamRuby(embedUrl, signal) {
   try {
     const url = String(embedUrl || '').trim();
     if (!url) return null;
-    let page = await rubyFetchText(url);
+    let page = await rubyFetchText(url, signal);
     let refUrl = page.finalUrl || url;
     let masterUrl = (page.text.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/i) || [])[0];
     if (!masterUrl) {
@@ -460,7 +483,7 @@ async function prepareStreamRuby(embedUrl) {
         const code = new URL(refUrl).pathname.replace(/^\/+/, '').replace(/\.html$/i, '').replace(/^embed-/, '');
         if (code) {
           const embedPageUrl = `${new URL(refUrl).origin}/embed-${code}.html`;
-          const ep = await rubyFetchText(embedPageUrl);
+          const ep = await rubyFetchText(embedPageUrl, signal);
           const m2 = (ep.text.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/i) || [])[0];
           if (m2) { masterUrl = m2; page = ep; refUrl = ep.finalUrl || embedPageUrl; }
         }
@@ -468,7 +491,7 @@ async function prepareStreamRuby(embedUrl) {
     }
     if (!masterUrl) return null;
     const pageTitle = (page.text.match(/<title>([^<]+)<\/title>/i) || [])[1] || '';
-    const mr = await rubyFetchText(masterUrl);
+    const mr = await rubyFetchText(masterUrl, signal);
     if (mr.status !== 200) return { mode: 'fallback', masterUrl, height: 0, pageTitle, refUrl };
     const { variants, renditions } = parseMasterPlaylists(mr.text);
     if (!variants.length) return { mode: 'fallback', masterUrl, height: 0, pageTitle, refUrl };
@@ -478,11 +501,19 @@ async function prepareStreamRuby(embedUrl) {
     const variantUrl = new URL(top.uri, masterUrl).href;
     const huUrl = new URL(renditions.hu.uri, masterUrl).href;
     const enUrl = new URL(renditions.en.uri, masterUrl).href;
-    const [vseg, hseg, eseg] = await Promise.all([
-      rubyFetchSeg0(variantUrl),
-      rubyFetchSeg0(huUrl),
-      rubyFetchSeg0(enUrl)
-    ]);
+    // Phase 9 (C-F4): a seg0 fetch failure must degrade to the honest
+    // master fallback, not lose the stream entirely via the outer catch.
+    let vseg, hseg, eseg;
+    try {
+      [vseg, hseg, eseg] = await Promise.all([
+        rubyFetchSeg0(variantUrl, signal),
+        rubyFetchSeg0(huUrl, signal),
+        rubyFetchSeg0(enUrl, signal)
+      ]);
+    } catch {
+      if (signal && signal.aborted) return null;
+      return { mode: 'fallback', ...base };
+    }
     const av = tsHasAv(vseg.buf);
     if (!av.v || !av.a) return { mode: 'fallback', ...base };
     const vPts = tsAudioPts(vseg.buf);

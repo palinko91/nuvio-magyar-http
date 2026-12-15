@@ -3,6 +3,8 @@
  */
 
 const { createBoundedCache } = require('../cache');
+const { combineSignal } = require('./deadline');
+const { safeFetchText } = require('./safeFetch');
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY || 'ffe7ef8916c61835264d2df68276ddc2';
 const META_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -13,12 +15,12 @@ try {
   magyarNepmesekData = require('../data/magyar_nepmesek_episodes.json');
 } catch (e) {}
 
-async function resolveHungarianTitle(englishTitle, imdbId) {
+async function resolveHungarianTitle(englishTitle, imdbId, signal) {
   // 1. Primary: Query TMDB (Official Hungarian database, 100% accurate, ~100ms)
   if (imdbId && imdbId.startsWith('tt')) {
     try {
       const tmdbUrl = `https://api.themoviedb.org/3/find/${imdbId}?api_key=${TMDB_API_KEY}&external_source=imdb_id&language=hu-HU`;
-      const res = await fetch(tmdbUrl, { signal: AbortSignal.timeout(3000) });
+      const res = await fetch(tmdbUrl, { signal: combineSignal(signal, 3000) });
       if (res.ok) {
         const data = await res.json();
         const item = data.movie_results?.[0] || data.tv_results?.[0];
@@ -33,7 +35,7 @@ async function resolveHungarianTitle(englishTitle, imdbId) {
   if (englishTitle && englishTitle.trim()) {
     try {
       const searchUrl = `https://api.themoviedb.org/3/search/multi?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(englishTitle.trim())}&language=hu-HU`;
-      const res = await fetch(searchUrl, { signal: AbortSignal.timeout(3000) });
+      const res = await fetch(searchUrl, { signal: combineSignal(signal, 3000) });
       if (res.ok) {
         const data = await res.json();
         const item = data.results?.[0];
@@ -50,7 +52,7 @@ async function resolveHungarianTitle(englishTitle, imdbId) {
     const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=langlinks&titles=${encodeURIComponent((englishTitle || '').trim().replace(/ /g, '_'))}&lllang=hu&format=json`;
     const res = await fetch(wikiUrl, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-      signal: AbortSignal.timeout(3000)
+      signal: combineSignal(signal, 3000)
     });
     if (res.ok) {
       const data = await res.json();
@@ -81,7 +83,7 @@ async function resolveHungarianTitle(englishTitle, imdbId) {
         'User-Agent': 'NuvioHungarianAddon/1.0',
         'Accept': 'application/json'
       },
-      signal: AbortSignal.timeout(4000)
+      signal: combineSignal(signal, 4000)
     });
     if (res.ok) {
       const data = await res.json();
@@ -171,14 +173,14 @@ const PRELOADED_HUNGARIAN_TITLES = {
   'tt0848228': { hu: 'Bosszúállók', en: 'The Avengers', year: '2012', runtime: 143 }
 };
 
-async function resolveTmdbToImdb(tmdbId, isSeries = false) {
+async function resolveTmdbToImdb(tmdbId, isSeries = false, signal) {
   if (!tmdbId) return null;
 
   // 1. Direct TMDB external_ids lookup (Fast, accurate)
   try {
     const endpoint = isSeries ? `tv/${tmdbId}` : `movie/${tmdbId}`;
     const url = `https://api.themoviedb.org/3/${endpoint}?api_key=${TMDB_API_KEY}&language=hu-HU&append_to_response=external_ids`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    const res = await fetch(url, { signal: combineSignal(signal, 3000) });
     if (res.ok) {
       const data = await res.json();
       const imdbId = data.external_ids?.imdb_id || data.imdb_id || null;
@@ -198,7 +200,7 @@ async function resolveTmdbToImdb(tmdbId, isSeries = false) {
     const url = 'https://query.wikidata.org/sparql?query=' + encodeURIComponent(sparql) + '&format=json';
     const res = await fetch(url, {
       headers: { 'User-Agent': 'NuvioAddon/1.0', 'Accept': 'application/json' },
-      signal: AbortSignal.timeout(4000)
+      signal: combineSignal(signal, 4000)
     });
     if (res.ok) {
       const data = await res.json();
@@ -212,7 +214,7 @@ async function resolveTmdbToImdb(tmdbId, isSeries = false) {
   return null;
 }
 
-async function resolveTvdbToImdb(tvdbId) {
+async function resolveTvdbToImdb(tvdbId, signal) {
   if (!tvdbId) return null;
 
   // 1. First try TheTVDB dereferrer (Fast redirect ~200ms directly to show slug / page)
@@ -221,13 +223,16 @@ async function resolveTvdbToImdb(tvdbId) {
     const res = await fetch(derefUrl, {
       redirect: 'manual',
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-      signal: AbortSignal.timeout(3000)
+      signal: combineSignal(signal, 3000)
     });
     const location = res.headers.get('location');
     if (location) {
-      const pageRes = await fetch(location, {
+      // Phase 11G: dereferrer Location is untrusted input — pinned safe
+      // fetch restricted to thetvdb.com (the only legitimate target).
+      const pageRes = await safeFetchText(location, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(3500)
+        signal, timeoutMs: 3500, maxBytes: 2 * 1024 * 1024,
+        allowedHosts: ['thetvdb.com'],
       });
       if (pageRes.ok) {
         const html = await pageRes.text();
@@ -258,7 +263,7 @@ async function resolveTvdbToImdb(tvdbId) {
     const url = 'https://query.wikidata.org/sparql?query=' + encodeURIComponent(sparql) + '&format=json';
     const res = await fetch(url, {
       headers: { 'User-Agent': 'NuvioAddon/1.0', 'Accept': 'application/json' },
-      signal: AbortSignal.timeout(4000)
+      signal: combineSignal(signal, 4000)
     });
     if (res.ok) {
       const data = await res.json();
@@ -272,12 +277,12 @@ async function resolveTvdbToImdb(tvdbId) {
   return null;
 }
 
-async function resolveKitsuMeta(kitsuId, episode = null) {
+async function resolveKitsuMeta(kitsuId, episode = null, signal) {
   try {
     const url = `https://kitsu.io/api/edge/anime/${kitsuId}`;
     const res = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-      signal: AbortSignal.timeout(4000)
+      signal: combineSignal(signal, 4000)
     });
     if (res.ok) {
       const data = await res.json();
@@ -286,7 +291,7 @@ async function resolveKitsuMeta(kitsuId, episode = null) {
         const canonical = attrs.canonicalTitle || '';
         const en = attrs.titles?.en || attrs.titles?.en_jp || canonical;
         const year = (attrs.startDate || '').slice(0, 4);
-        const hu = await resolveHungarianTitle(en);
+        const hu = await resolveHungarianTitle(en, undefined, signal);
         return {
           imdbId: `kitsu:${kitsuId}`,
           type: 'series',
@@ -302,15 +307,68 @@ async function resolveKitsuMeta(kitsuId, episode = null) {
   return null;
 }
 
-async function getMediaMeta(type, rawId) {
+const META_PARTIAL_TTL_MS = 10 * 60 * 1000;
+const META_LOADER_INFLIGHT = new Map();
+function isCompleteMediaMeta(result) {
+  if (!result || typeof result !== 'object') return false;
+  const title = String(result.englishTitle || result.hungarianTitle || '').trim();
+  if (!title) return false;
+  if (title === 'NetMozi Média' || title === 'Sorozat.cc Média' || title === 'NetMozi Film' || title === 'NetMozi Sorozat') return false;
+  if (/^tt\d+$/i.test(title)) return false;
+  const idLike = String(result.imdbId || '');
+  if (title === idLike && (/^tt\d+$/i.test(title) || /^(netmozi|sorozatcc|mediaklikk):/.test(title))) return false;
+  return true;
+}
+function cacheMediaMetaResult(cacheKey, result) {
+  if (!result) return;
+  const complete = isCompleteMediaMeta(result);
+  if (!complete) {
+    const existing = metaCache.get(cacheKey);
+    if (existing && isCompleteMediaMeta(existing)) return; // never downgrade
+    metaCache.set(cacheKey, result, META_PARTIAL_TTL_MS);
+    return;
+  }
+  metaCache.set(cacheKey, result);
+}
+// Phase 10 (D4): per-key single-flight with a loader-owned signal; a
+// caller's own abort races the shared promise but never cancels the
+// shared load for other callers.
+async function getMediaMeta(type, rawId, opts = {}) {
+  if (!rawId) return { type, hungarianTitle: '', englishTitle: '' };
+  let id;
+  try { id = decodeURIComponent(rawId); } catch { id = String(rawId); }
+  const cacheKey = `${type}:${id}`;
+  if (metaCache.has(cacheKey)) return metaCache.get(cacheKey);
+  let shared = META_LOADER_INFLIGHT.get(cacheKey);
+  if (!shared) {
+    const loaderSignal = combineSignal(null, 25000);
+    shared = (async () => {
+      const result = await getMediaMetaUncached(type, rawId, { signal: loaderSignal });
+      cacheMediaMetaResult(cacheKey, result);
+      return result;
+    })();
+    META_LOADER_INFLIGHT.set(cacheKey, shared);
+    const cleanup = () => { if (META_LOADER_INFLIGHT.get(cacheKey) === shared) META_LOADER_INFLIGHT.delete(cacheKey); };
+    shared.then(cleanup, cleanup);
+  }
+  const callerSignal = opts && opts.signal ? opts.signal : null;
+  if (!callerSignal) return shared;
+  // Caller abort returns the id-fallback object (pre-Phase-10 contract:
+  // aborted meta fetches degrade to id-as-title) WITHOUT cancelling
+  // the shared loader, which continues for other callers.
+  const fallback = { imdbId: id, type, englishTitle: id, hungarianTitle: id, year: '', season: null, episode: null, episodeTitle: '' };
+  if (callerSignal.aborted) return fallback;
+  let onAbort = null;
+  const abortedP = new Promise(res => { onAbort = () => res(fallback); callerSignal.addEventListener('abort', onAbort, { once: true }); });
+  try { return await Promise.race([shared, abortedP]); }
+  finally { try { callerSignal.removeEventListener('abort', onAbort); } catch {} }
+}
+
+async function getMediaMetaUncached(type, rawId, opts = {}) {
   if (!rawId) return { type, hungarianTitle: '', englishTitle: '' };
 
   const id = decodeURIComponent(rawId);
   const cacheKey = `${type}:${id}`;
-  if (metaCache.has(cacheKey)) {
-    const cached = metaCache.get(cacheKey);
-    return cached;
-  }
 
   let imdbId = null;
   let season = null;
@@ -349,7 +407,6 @@ async function getMediaMeta(type, rawId) {
     if (result.season && result.episode) {
       result.episodeTitle = `${result.episode}. Rész`;
     }
-    metaCache.set(cacheKey, result);
     return result;
   }
 
@@ -391,14 +448,14 @@ async function getMediaMeta(type, rawId) {
       try {
         const { getNetMoziMovieMeta, getNetMoziSeriesEpisodes, netmoziTitleCache } = require('../scrapers/netmozi');
         if (itemType === 'series') {
-          const seriesData = await getNetMoziSeriesEpisodes(`netmozi:series:${mid}`);
+          const seriesData = await getNetMoziSeriesEpisodes(`netmozi:series:${mid}`, { signal: opts.signal || null });
           if (seriesData && seriesData.name) {
             netmoziTitle = seriesData.name;
             netmoziYear = seriesData.year || '';
             netmoziTitleCache.set(String(mid), netmoziTitle);
           }
         } else {
-          const movieMeta = await getNetMoziMovieMeta(`netmozi:movie:${mid}`);
+          const movieMeta = await getNetMoziMovieMeta(`netmozi:movie:${mid}`, { signal: opts.signal || null });
           if (movieMeta && movieMeta.name && movieMeta.name !== 'NetMozi Film') {
             netmoziTitle = movieMeta.name;
             netmoziYear = movieMeta.year ? String(movieMeta.year) : '';
@@ -418,7 +475,6 @@ async function getMediaMeta(type, rawId) {
       episode,
       episodeTitle: season && episode ? `${episode}. Rész` : ''
     };
-    metaCache.set(cacheKey, result);
     return result;
   }
 
@@ -440,7 +496,6 @@ async function getMediaMeta(type, rawId) {
       episode: 1,
       episodeTitle: '1. Rész'
     };
-    metaCache.set(cacheKey, result);
     return result;
   }
 
@@ -520,7 +575,6 @@ async function getMediaMeta(type, rawId) {
       episode,
       episodeTitle: epTitle
     };
-    metaCache.set(cacheKey, result);
     return result;
   }
 
@@ -534,7 +588,7 @@ async function getMediaMeta(type, rawId) {
     try {
       const searchType = itemType === 'series' ? 'tv' : itemType === 'movie' ? 'movie' : 'multi';
       const url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(rawTitle)}&language=hu-HU&include_adult=false`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+      const res = await fetch(url, { signal: combineSignal(opts.signal, 3000) });
       if (res.ok) {
         const data = await res.json();
         const top = data.results?.[0];
@@ -543,7 +597,7 @@ async function getMediaMeta(type, rawId) {
           enTitle = top.original_title || top.original_name || huTitle;
           year = (top.release_date || top.first_air_date || '').slice(0, 4);
           const mType = top.media_type === 'tv' || itemType === 'series' ? 'tv' : 'movie';
-          const ext = await resolveTmdbToImdb(top.id, mType === 'tv');
+          const ext = await resolveTmdbToImdb(top.id, mType === 'tv', opts.signal);
           if (ext?.imdbId) resolvedImdb = ext.imdbId;
         }
       }
@@ -569,7 +623,6 @@ async function getMediaMeta(type, rawId) {
     episode = parts[3] ? parseInt(parts[3], 10) : (type === 'series' ? 1 : null);
 
     const result = await resolvePlainTitleViaTmdb(rawTitle, type || (season ? 'series' : 'movie'), season, episode);
-    metaCache.set(cacheKey, result);
     return result;
   }
 
@@ -580,7 +633,7 @@ async function getMediaMeta(type, rawId) {
     season = parts[2] ? parseInt(parts[2], 10) : null;
     episode = parts[3] ? parseInt(parts[3], 10) : null;
     const isSeries = type === 'series' || type === 'tv' || Boolean(season);
-    const resolved = await resolveTmdbToImdb(tmdbId, isSeries);
+    const resolved = await resolveTmdbToImdb(tmdbId, isSeries, opts.signal);
     if (resolved) {
       if (resolved.imdbId) imdbId = resolved.imdbId;
       if (resolved.huTitle) initialHuTitle = resolved.huTitle;
@@ -591,7 +644,7 @@ async function getMediaMeta(type, rawId) {
     const tvdbId = parts[1];
     season = parts[2] ? parseInt(parts[2], 10) : null;
     episode = parts[3] ? parseInt(parts[3], 10) : null;
-    const resolved = await resolveTvdbToImdb(tvdbId);
+    const resolved = await resolveTvdbToImdb(tvdbId, opts.signal);
     if (resolved) {
       if (resolved.imdbId) imdbId = resolved.imdbId;
       if (resolved.huTitle) initialHuTitle = resolved.huTitle;
@@ -601,9 +654,8 @@ async function getMediaMeta(type, rawId) {
     const parts = id.split(':');
     const kitsuId = parts[1];
     episode = parts[2] ? parseInt(parts[2], 10) : null;
-    const resKitsu = await resolveKitsuMeta(kitsuId, episode);
+    const resKitsu = await resolveKitsuMeta(kitsuId, episode, opts.signal);
     if (resKitsu) {
-      metaCache.set(cacheKey, resKitsu);
       return resKitsu;
     }
   } else if (!id.startsWith('tt')) {
@@ -614,7 +666,6 @@ async function getMediaMeta(type, rawId) {
     episode = parts[2] ? parseInt(parts[2], 10) : (type === 'series' ? 1 : null);
 
     const result = await resolvePlainTitleViaTmdb(rawTitle, type || (season ? 'series' : 'movie'), season, episode);
-    metaCache.set(cacheKey, result);
     return result;
   } else {
     // 4. Standard IMDb format: tt1234567 or tt1234567:season:episode
@@ -649,7 +700,6 @@ async function getMediaMeta(type, rawId) {
       episode,
       episodeTitle
     };
-    metaCache.set(cacheKey, result);
     return result;
   }
 
@@ -665,7 +715,7 @@ async function getMediaMeta(type, rawId) {
       const cinemetaUrl = `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbId}.json`;
       const res = await fetch(cinemetaUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(4500)
+        signal: combineSignal(opts.signal, 4500)
       });
       if (res.ok) {
         const data = await res.json();
@@ -684,13 +734,13 @@ async function getMediaMeta(type, rawId) {
   })() : Promise.resolve();
 
   const tmdbHuPromise = (!initialHuTitle && imdbId && imdbId.startsWith('tt')) ? (async () => {
-    tmdbDirectHuTitle = await resolveHungarianTitle('', imdbId);
+    tmdbDirectHuTitle = await resolveHungarianTitle('', imdbId, opts.signal);
   })() : Promise.resolve();
 
   await Promise.all([cinemetaPromise, tmdbHuPromise]);
 
   // Fallback Hungarian resolution only if neither initialHuTitle nor direct TMDB-by-IMDb succeeded
-  const huTitle = initialHuTitle || tmdbDirectHuTitle || (await resolveHungarianTitle(englishTitle, imdbId));
+  const huTitle = initialHuTitle || tmdbDirectHuTitle || (await resolveHungarianTitle(englishTitle, imdbId, opts.signal));
 
   let episodeTitle = '';
   if (imdbId === 'tt0861751' && season && episode && magyarNepmesekData) {
@@ -716,8 +766,6 @@ async function getMediaMeta(type, rawId) {
     episode,
     episodeTitle
   };
-
-  metaCache.set(cacheKey, result);
   return result;
 }
 
@@ -880,7 +928,28 @@ async function fetchTmdbSeriesEpisodes(cleanId, fallbackTitle = '') {
 
 const seriesEpisodesCache = createBoundedCache({ maxEntries: 80, ttlMs: META_CACHE_TTL_MS });
 
-async function getSeriesEpisodes(imdbId) {
+const SERIES_EPISODES_INFLIGHT = new Map();
+async function getSeriesEpisodes(imdbId, opts = {}) {
+  if (!imdbId) return null;
+  const key = String(imdbId);
+  let shared = SERIES_EPISODES_INFLIGHT.get(key);
+  if (!shared) {
+    const loaderSignal = combineSignal(null, 25000);
+    shared = getSeriesEpisodesUncached(imdbId, { signal: loaderSignal });
+    SERIES_EPISODES_INFLIGHT.set(key, shared);
+    const cleanup = () => { if (SERIES_EPISODES_INFLIGHT.get(key) === shared) SERIES_EPISODES_INFLIGHT.delete(key); };
+    shared.then(cleanup, cleanup);
+  }
+  const callerSignal = opts && opts.signal ? opts.signal : null;
+  if (!callerSignal) return shared;
+  if (callerSignal.aborted) return null;
+  let onAbort = null;
+  const abortedP = new Promise(res => { onAbort = () => res(null); callerSignal.addEventListener('abort', onAbort, { once: true }); });
+  try { return await Promise.race([shared, abortedP]); }
+  finally { try { callerSignal.removeEventListener('abort', onAbort); } catch {} }
+}
+
+async function getSeriesEpisodesUncached(imdbId, opts = {}) {
   if (!imdbId) return null;
 
   // Handle MédiaKlikk programs
@@ -897,7 +966,7 @@ async function getSeriesEpisodes(imdbId) {
   if (imdbId.startsWith('netmozi:')) {
     try {
       const { getNetMoziSeriesEpisodes } = require('../scrapers/netmozi');
-      return await getNetMoziSeriesEpisodes(imdbId);
+      return await getNetMoziSeriesEpisodes(imdbId, { signal: opts.signal || null });
     } catch (e) {
       return null;
     }
@@ -1029,7 +1098,7 @@ async function getSeriesEpisodes(imdbId) {
           const validVideos = data.meta.videos;
 
           if (validVideos.length > 0) {
-            const huTitle = await resolveHungarianTitle(data.meta.name, cleanId);
+            const huTitle = await resolveHungarianTitle(data.meta.name, cleanId, opts.signal || null);
             const seasonsMap = {};
             for (const v of validVideos) {
               const sNum = v.season != null ? v.season : 1;
@@ -1097,5 +1166,12 @@ async function getSeriesEpisodes(imdbId) {
 module.exports = {
   getMediaMeta,
   generateSearchQueries,
-  getSeriesEpisodes
+  getSeriesEpisodes,
+  __metaTestHooks: {
+    inflight: META_LOADER_INFLIGHT,
+    seriesInflight: SERIES_EPISODES_INFLIGHT,
+    cache: metaCache,
+    isCompleteMediaMeta,
+    cacheMediaMetaResult
+  }
 };

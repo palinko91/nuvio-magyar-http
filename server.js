@@ -5,6 +5,9 @@ const fs = require('fs');
 const crypto = require('node:crypto');
 const pkg = require('./package.json');
 const { createBoundedCache } = require('./src/cache');
+const { diagLimiter, liveLimiter, getProviderLimiter } = require('./src/utils/limiter');
+const { isProhibitedIp, isLoopbackHost } = require('./src/utils/safeFetch');
+function isClientGone(req, res) { return Boolean((req && req.clientSignal && req.clientSignal.aborted) || (res && (res.writableEnded || res.destroyed))); }
 const {
   getManifest,
   handleStreamRequest,
@@ -14,7 +17,8 @@ const {
   getRuntimeNoticeMeta,
   getCdnPublicBaseUrl,
   rewriteStaticAssetUrl,
-  rewriteMetaMediaUrls
+  rewriteMetaMediaUrls,
+  getVodCacheLastInvalidatedAt
 } = require('./src/addon');
 const { getOnlineStreamMeta } = require('./src/scrapers/onlinestream');
 const { generateTvPosterSvg, generateTvBackgroundSvg, generateTvLogoSvg } = require('./src/tv_graphics');
@@ -155,6 +159,18 @@ function isVercelRequest(req) {
 
 // Block author's retired public hosts while allowing private user-hosted / own Vercel forks
 app.use((req, res, next) => {
+  // Phase 10 (D2): per-request disconnect signal, minted earliest so
+  // every route (including early returns below) can consult it.
+  // res 'close' fires on premature termination AND normal completion,
+  // hence the writableEnded guard + detach on 'finish'.
+  {
+    const ctrl = new AbortController();
+    req.clientSignal = ctrl.signal;
+    const onClose = () => { if (!res.writableEnded) { try { ctrl.abort(); } catch {} } };
+    const detachClose = () => { try { res.removeListener('close', onClose); } catch {} };
+    res.once('close', onClose);
+    res.once('finish', detachClose);
+  }
   if (isLegacyAuthorPublicHost(req)) {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -476,6 +492,7 @@ async function handleCatalog(req, res) {
       }
     );
 
+    if (isClientGone(req, res)) return;
     res.setHeader('Cache-Control', entry.cacheControl);
     res.setHeader('ETag', entry.etag);
     const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
@@ -485,6 +502,13 @@ async function handleCatalog(req, res) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     return res.send(entry.json);
   } catch (err) {
+    if (isClientGone(req, res)) return;
+    if (err && err.code === 'OVERLOAD') {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((err.retryAfterMs || 3000) / 1000))));
+      res.setHeader('Cache-Control', 'no-store');
+      console.log(`[Overload] route=catalog limiter=${err.limiter} reason=${err.reason}`);
+      return res.json({ metas: [] });
+    }
     console.error('[Server] Catalog error:', err);
     res.json({ metas: [] });
   }
@@ -522,6 +546,7 @@ async function handleMeta(req, res) {
       } catch {}
     }
     if (!merged) {
+      if (isClientGone(req, res)) return;
       res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800');
       return res.redirect(302, `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbBaseMatch[1]}.json`);
     }
@@ -577,11 +602,19 @@ async function handleMeta(req, res) {
               ? 'public, max-age=60, s-maxage=120, stale-while-revalidate=300'
               : 'public, max-age=7200, s-maxage=86400, stale-while-revalidate=604800'
       );
+      if (isClientGone(req, res)) return;
       return res.json({ meta: rewriteMetaMediaUrls(m, getCdnPublicBaseUrl()) });
     }
     res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300');
     res.json({ meta: null });
   } catch (err) {
+    if (isClientGone(req, res)) return;
+    if (err && err.code === 'OVERLOAD') {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((err.retryAfterMs || 3000) / 1000))));
+      res.setHeader('Cache-Control', 'no-store');
+      console.log(`[Overload] route=meta limiter=${err.limiter} reason=${err.reason}`);
+      return res.json({ meta: null });
+    }
     console.error('[Server] Meta error:', err);
     res.json({ meta: null });
   }
@@ -612,7 +645,8 @@ async function handleSubtitles(req, res) {
   } catch {}
 
   try {
-    const subtitles = await getSubtitles(type, cleanId);
+    const subtitles = await getSubtitles(type, cleanId, { signal: req.clientSignal });
+    if (isClientGone(req, res)) return;
     res.setHeader(
       'Cache-Control',
       subtitles.length > 0
@@ -621,6 +655,13 @@ async function handleSubtitles(req, res) {
     );
     res.json({ subtitles });
   } catch (err) {
+    if (isClientGone(req, res)) return;
+    if (err && err.code === 'OVERLOAD') {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((err.retryAfterMs || 2000) / 1000))));
+      res.setHeader('Cache-Control', 'no-store');
+      console.log(`[Overload] route=subtitles limiter=${err.limiter} reason=${err.reason}`);
+      return res.json({ subtitles: [] });
+    }
     console.error('[Server] Subtitles error:', err);
     res.json({ subtitles: [] });
   }
@@ -657,6 +698,7 @@ async function handleStream(req, res) {
     const config = parseConfig(configParam, req.query);
     config.hostUrl = getHostUrl(req);
     config.clientIp = getClientIp(req);
+    config.signal = req.clientSignal;
     const result = await handleStreamRequest(type, cleanId, config);
     const cleanStreams = (result.streams || []).map(s => {
       const copy = { ...s };
@@ -688,12 +730,26 @@ async function handleStream(req, res) {
       res.setHeader('Cache-Control', 'private, max-age=60');
     } else if (isLive) {
       res.setHeader('Cache-Control', 'public, max-age=180, s-maxage=300, stale-while-revalidate=600');
+    } else if (typeof getVodCacheLastInvalidatedAt === 'function' && getVodCacheLastInvalidatedAt() > 0 && Date.now() - getVodCacheLastInvalidatedAt() < 1800 * 1000) {
+      // A NetMozi verification just rolled the in-process generation; for
+      // 30 min past a roll, shared caches must not pin the pre-verification
+      // aggregate (which lacks the newly verified streams).
+      res.setHeader('Cache-Control', 'private, max-age=60');
     } else {
       res.setHeader('Cache-Control', 'public, max-age=600, s-maxage=1800, stale-while-revalidate=3600');
     }
 
+    if (isClientGone(req, res)) return;
     res.json({ streams: cleanStreams });
   } catch (err) {
+    if (isClientGone(req, res)) return;
+    if (err && err.code === 'OVERLOAD') {
+      const retryAfterSec = Math.max(1, Math.ceil((err.retryAfterMs || 5000) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('Cache-Control', 'no-store');
+      console.log(`[Overload] route=stream limiter=${err.limiter} reason=${err.reason} type=${type} id=${cleanId}`);
+      return res.status(503).json({ streams: [], error: 'Server busy, retry shortly', retryAfterMs: err.retryAfterMs || 5000 });
+    }
     console.error('[Server] Stream error:', err);
     res.json({ streams: [] });
   }
@@ -727,7 +783,22 @@ app.all(['/proxy/hls.m3u8', '/proxy/hls'], (req, res) => {
   }
 
   const targetUrl = String(req.query.url || '').trim();
-  if (!/^https?:\/\//i.test(targetUrl)) {
+  // Phase 11F: this redirector must not bounce clients to private/
+  // loopback/link-local destinations or credentialed URLs. The player
+  // fetches the target directly (zero server transfer), so port policy
+  // is intentionally not applied here — only scheme/credentials and
+  // literal-host/IP prohibitions (DNS names are resolved by the client;
+  // server-side pinning is N/A for a redirect-only endpoint).
+  let parsedTarget = null;
+  try { parsedTarget = new URL(targetUrl); } catch {}
+  const targetHost = parsedTarget ? parsedTarget.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '') : '';
+  if (!parsedTarget
+    || (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:')
+    || parsedTarget.username || parsedTarget.password
+    || !targetHost
+    || isLoopbackHost(targetHost)
+    || targetHost.endsWith('.local')
+    || (require('node:net').isIP(targetHost) && isProhibitedIp(targetHost))) {
     return res.status(400).send('#EXTM3U\n#EXT-X-ERROR: Missing or invalid url param\n');
   }
 
@@ -747,7 +818,7 @@ app.all(['/proxy-ruby/:sid.m3u8', '/proxy-ruby-seg/:sid/:n'], async (req, res) =
     const handled = await handleRubyProxy(req, res);
     if (!handled) return res.status(404).send('Unknown ruby proxy path');
   } catch {
-    if (!res.headersSent) res.status(502).send('ruby proxy failed');
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) res.status(502).send('ruby proxy failed');
   }
 });
 
@@ -903,6 +974,14 @@ app.get(['/api/live/:streamId', '/hls/live/:streamId'], async (req, res) => {
   const quality = req.query.q || '1080p';
   const clientIp = getClientIp(req);
 
+  let releaseLive = null;
+  try {
+    releaseLive = await liveLimiter.acquire({ signal: req.clientSignal });
+  } catch (e) {
+    if (isClientGone(req, res)) return;
+    res.setHeader('Retry-After', '2');
+    return res.status(503).send('#EXTM3U\n#EXT-X-ERROR: Server busy\n');
+  }
   try {
     const playlist = await getRewrittenMasterPlaylist(rawStreamId, quality, clientIp);
     if (playlist) {
@@ -917,8 +996,11 @@ app.get(['/api/live/:streamId', '/hls/live/:streamId'], async (req, res) => {
 
     res.status(404).send('#EXTM3U\n#EXT-X-ERROR: Stream not found\n');
   } catch (err) {
+    if (isClientGone(req, res)) return;
     console.error(`[Server] Live stream error for ${rawStreamId}:`, err);
     res.status(500).send('#EXTM3U\n#EXT-X-ERROR: Failed to load stream\n');
+  } finally {
+    if (releaseLive) { try { releaseLive(); } catch {} }
   }
 });
 
@@ -1082,6 +1164,7 @@ app.get('/api/test', async (req, res) => {
   const config = parseConfig(null, req.query);
   config.hostUrl = getHostUrl(req);
   config.clientIp = getClientIp(req);
+  config.signal = req.clientSignal;
 
   const startMs = Date.now();
 
@@ -1226,6 +1309,21 @@ app.get('/api/provider-test', async (req, res) => {
   }
 
   const t0 = Date.now();
+  // Phase 10 (D1): diagnostic traffic gets its own small limiter plus
+  // the shared per-provider cap, so it can neither starve player
+  // traffic nor double-dip a provider already saturated by streams.
+  let releaseDiag = null;
+  let releaseProvider = null;
+  try {
+    releaseDiag = await diagLimiter.acquire({ signal: req.clientSignal });
+    releaseProvider = getProviderLimiter(providerId).acquireNow();
+  } catch (err) {
+    if (releaseDiag) { try { releaseDiag(); } catch {} }
+    if (isClientGone(req, res)) return;
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil(((err && err.retryAfterMs) || 2000) / 1000))));
+    console.log(`[Overload] route=provider-test limiter=${err && err.limiter} reason=${err && err.reason} provider=${providerId}`);
+    return res.status(503).json({ ok: false, provider: providerId, status: 'overloaded', error: 'Server busy', count: 0, durationMs: Date.now() - t0, streams: [] });
+  }
   try {
     const meta = {
       hungarianTitle: rawTitle,
@@ -1235,7 +1333,8 @@ app.get('/api/provider-test', async (req, res) => {
       season,
       episode,
       hostUrl: getHostUrl(req),
-      clientIp
+      clientIp,
+      signal: req.clientSignal
     };
 
     // Each diagnostic runs inside its own AsyncLocalStorage status context,
@@ -1245,10 +1344,11 @@ app.get('/api/provider-test', async (req, res) => {
     // the context before it is destroyed. Nothing internal leaks out except
     // the whitelisted `status`/`detail` fields below.
     const runResult = await runWithScraperStatus(providerId, async () => {
+      let raceTimer = null;
       const s = await Promise.race([
         scraper.fn(meta),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Időtúllépés (15s)')), 15000))
-      ]);
+        new Promise((_, reject) => { raceTimer = setTimeout(() => reject(new Error('Időtúllépés (15s)')), 15000); if (raceTimer.unref) raceTimer.unref(); })
+      ]).finally(() => { if (raceTimer) clearTimeout(raceTimer); });
 
       let status = 'success';
       let detail = null;
@@ -1298,6 +1398,9 @@ app.get('/api/provider-test', async (req, res) => {
       error: err.message,
       streams: []
     });
+  } finally {
+    if (releaseProvider) { try { releaseProvider(); } catch {} }
+    if (releaseDiag) { try { releaseDiag(); } catch {} }
   }
 });
 

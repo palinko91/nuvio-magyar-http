@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 const { extractVoeDirectStreams } = require('../utils/crypto_decoders');
 /**
  * NetMozi Scraper (Kodi NetMozi Addon Port for Nuvio & Stremio)
@@ -173,12 +174,28 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
     const method = options.method || 'GET';
     const postBody = options.body ? Buffer.from(options.body) : null;
 
+    // Phase 10 (D3): honor caller abort — destroy socket and settle
+    // with AbortError; plus an absolute lifetime cap so a trickling
+    // socket (resetting the idle timer) cannot live unboundedly.
+    const extSignal = options.signal || null;
+    let onExtAbort = null;
+    let absoluteTimer = null;
+    const cleanupExt = () => {
+      if (absoluteTimer) { clearTimeout(absoluteTimer); absoluteTimer = null; }
+      if (extSignal && onExtAbort) { try { extSignal.removeEventListener('abort', onExtAbort); } catch {} onExtAbort = null; }
+    };
     const socket = tls.connect({
       host: host,
       port: port,
       servername: host,
       secureOptions: crypto.constants.SSL_OP_NO_TICKET,
-      rejectUnauthorized: false
+      // Phase 11G: certificate verification stays OFF by default — the
+      // exact obstacle is that compatibility with netmozi.com's chain
+      // through this custom TLS stack cannot be proven offline (no live
+      // requests this phase). Set NETMOZI_TLS_VERIFY=1 to opt into
+      // verification for a future controlled live check; default
+      // behavior is unchanged.
+      rejectUnauthorized: process.env.NETMOZI_TLS_VERIFY === '1'
     }, () => {
       let pathAndQuery = parsed.pathname || '/';
       if (parsed.search) pathAndQuery += parsed.search;
@@ -241,7 +258,19 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
       chunks.push(d);
     });
 
+    if (extSignal) {
+      if (extSignal.aborted) {
+        try { socket.destroy(); } catch {}
+        return reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      }
+      onExtAbort = () => { cleanupExt(); try { socket.destroy(); } catch {} reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })); };
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+    absoluteTimer = setTimeout(() => { cleanupExt(); try { socket.destroy(); } catch {} reject(new Error('NetMozi TLS timeout (absolute)')); }, 25000);
+    if (absoluteTimer.unref) absoluteTimer.unref();
+
     socket.on('end', () => {
+      cleanupExt();
       const fullBuf = Buffer.concat(chunks);
       chunks.length = 0;
       let headerEnd = -1;
@@ -322,8 +351,9 @@ function netmoziTlsRequest(targetUrl, options = {}, cookieJar = new Map()) {
       resolve({ statusCode, headers, body: bodyStr });
     });
 
-    socket.on('error', reject);
+    socket.on('error', (e) => { cleanupExt(); reject(e); });
     socket.setTimeout(6500, () => {
+      cleanupExt();
       socket.destroy();
       reject(new Error('NetMozi TLS timeout'));
     });
@@ -762,126 +792,6 @@ function supersedeNetMoziGate(info = {}) {
   }
 }
 
-function formatNetMoziStream(loc, cleanTitle) {
-  if (!loc) return null;
-  const locLower = loc.toLowerCase();
-
-  // Skip search fallbacks and file download hosts
-  if (
-    locLower.includes('videa.hu/kereses/') ||
-    locLower.includes('katfile') ||
-    locLower.includes('rapidgator') ||
-    locLower.includes('nitroflare') ||
-    locLower.includes('turbobit') ||
-    locLower.includes('1fichier') ||
-    locLower.includes('filefactory') ||
-    locLower.includes('limewire.com')
-  ) {
-    return null;
-  }
-
-  let hosterName = 'Hoster';
-  let height = 720;
-  let finalUrl = loc;
-
-  // 1. Filemoon
-  const fMatch = loc.match(/filemoon\.(?:to|sx|org|me)\/(?:d\/|e\/)?([a-zA-Z0-9]+)/i);
-  if (fMatch) {
-    hosterName = 'Filemoon';
-    height = 720;
-    finalUrl = `https://filemoon.to/e/${fMatch[1]}`;
-  }
-  // 2. VOE
-  else if (locLower.includes('voe.sx') || locLower.includes('voe.')) {
-    const voeMatch = loc.match(/voe\.(?:sx|net|to|org)\/(?:e\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'VOE';
-    height = 1080;
-    if (voeMatch) finalUrl = `https://voe.sx/e/${voeMatch[1]}`;
-  }
-  // 3. Vidmoly
-  else if (locLower.includes('vidmoly')) {
-    const vMatch = loc.match(/vidmoly\.(?:me|to|net|biz|org)\/(?:embed-|w\/|v\/|dl\/)?([0-9a-zA-Z]+)/i);
-    hosterName = 'Vidmoly';
-    height = 720;
-    if (vMatch) finalUrl = `https://vidmoly.me/embed-${vMatch[1]}.html`;
-  }
-  // 4. StreamRuby / RubyStream
-  else if (locLower.includes('streamruby') || locLower.includes('rubystream') || locLower.includes('rubyvidhub')) {
-    const sMatch = loc.match(/(?:streamruby|sruby|rubystream|rubyvidhub)\.(?:com|xyz|buzz)\/(?:embed-|e\/|d\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'StreamRuby';
-    height = 720;
-    if (sMatch) finalUrl = `https://streamruby.com/embed-${sMatch[1]}.html`;
-  }
-  // 5. Vinovo
-  else if (locLower.includes('vinovo')) {
-    const vinMatch = loc.match(/vinovo\.(?:to|com|net)\/(?:d\/|e\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Vinovo';
-    height = 720;
-    if (vinMatch) finalUrl = `https://vinovo.to/e/${vinMatch[1]}`;
-  }
-  // 6. Vidara
-  else if (locLower.includes('vidara')) {
-    const vidaraMatch = loc.match(/vidara\.(?:to|com)\/(?:v\/|e\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Vidara';
-    height = 720;
-    if (vidaraMatch) finalUrl = `https://vidara.to/e/${vidaraMatch[1]}`;
-  }
-  // 7. Mixdrop / Mxdrop
-  else if (locLower.includes('mixdrop') || locLower.includes('mxdrop')) {
-    const mxMatch = loc.match(/(?:mixdrop|mxdrop)\.(?:co|to|ch|bz|sx)\/(?:e\/|f\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Mixdrop';
-    height = 720;
-    if (mxMatch) finalUrl = `https://mixdrop.co/e/${mxMatch[1]}`;
-  }
-  // 8. Upstream
-  else if (locLower.includes('upstream')) {
-    const upMatch = loc.match(/upstream\.(?:to)\/(?:embed-)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Upstream';
-    height = 720;
-    if (upMatch) finalUrl = `https://upstream.to/embed-${upMatch[1]}.html`;
-  }
-  // 9. Waaw / Netu
-  else if (locLower.includes('waaw') || locLower.includes('netu')) {
-    const wMatch = loc.match(/(?:waaw|netu)\.(?:to|tv)\/(?:watch_video\.php\?v=|e\/|f\/)([a-zA-Z0-9]+)/i);
-    hosterName = 'Netu / Waaw';
-    height = 720;
-    if (wMatch) finalUrl = `https://waaw.to/e/${wMatch[1]}`;
-  }
-  // 10. DoodStream
-  else if (locLower.includes('dood') || locLower.includes('byselapuix')) {
-    const dMatch = loc.match(/(?:doodstream|dood|ds2play)\.(?:com|to|so|cx|watch)\/(?:e\/|d\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'DoodStream';
-    height = 720;
-    if (dMatch) finalUrl = `https://doodstream.com/e/${dMatch[1]}`;
-  }
-  // 11. Direct MP4 (frdl.io or direct cdn .mp4)
-  else if (locLower.includes('frdl.io') || locLower.endsWith('.mp4') || locLower.includes('.mp4?')) {
-    hosterName = 'Direct MP4';
-    height = 1080;
-  }
-  // 12. Generic Hoster
-  else {
-    try {
-      const uObj = new URL(loc);
-      hosterName = uObj.hostname.replace(/^www\./, '');
-    } catch (e) {
-      hosterName = 'Hoster';
-    }
-  }
-
-  const qualityBadge = height >= 1080 ? '1080p FHD' : '720p HD';
-  return {
-    name: `[HU] NetMozi (${hosterName}) ${qualityBadge}`,
-    title: `${cleanTitle} [${qualityBadge}]\n🇭🇺 NetMozi / ${hosterName} • Szinkron • Közvetlen Lejátszó`,
-    url: finalUrl,
-    playerUrl: finalUrl,
-    quality: height >= 1080 ? '1080p' : '720p',
-    height: height,
-    source: 'netmozi',
-    behaviorHints: { bingeGroup: `hu-netmozi-${hosterName.toLowerCase()}` }
-  };
-}
-
 /**
  * Searches and scrapes NetMozi for a specific title candidate.
  */
@@ -892,7 +802,7 @@ async function searchAndScrapeNetMozi(cleanTitle, targetYear, isSeries, season, 
   const clientIp = opts.clientIp || null;
   const streams = [];
   const cookieJar = getSessionJar();
-  const reqOpts = { clientIp };
+  const reqOpts = { clientIp, signal: opts.signal || null };
 
   try {
     const normTarget = normalize(cleanTitle);
@@ -993,6 +903,7 @@ async function scrapeNetMozi(metaOrTitle, year = null, season = null, episode = 
   let clientIp = null;
   let hostUrl = null;
   let imdbId = '';
+  let metaSignal = null;
 
   if (typeof metaOrTitle === 'object' && metaOrTitle !== null) {
     cleanTitle = metaOrTitle.hungarianTitle || metaOrTitle.englishTitle || '';
@@ -1003,11 +914,12 @@ async function scrapeNetMozi(metaOrTitle, year = null, season = null, episode = 
     clientIp = metaOrTitle.clientIp || null;
     hostUrl = metaOrTitle.hostUrl || null;
     imdbId = metaOrTitle.imdbId || metaOrTitle.id || '';
+    metaSignal = metaOrTitle.signal || null;
   } else {
     cleanTitle = (metaOrTitle || '').trim();
   }
 
-  const scrapeOpts = { clientIp, hostUrl, yearVerified: true };
+  const scrapeOpts = { clientIp, hostUrl, yearVerified: true, signal: metaSignal };
 
   // Fast-path: If ID is directly a NetMozi identifier (e.g. netmozi:series:42579:1:1 or netmozi:movie:35134)
   if (imdbId && imdbId.startsWith('netmozi:')) {
@@ -1191,8 +1103,12 @@ function parseMindjartRows(html, opts = {}) {
     const hasAlert = body.includes('alert_icon.png');
     const colQual = body.match(/col-quality[^>]*>([^<]+)/i)?.[1]?.trim() || '';
 
-    let langType = 'foreign';
-    let langLabel = 'Külföldi';
+    // Phase 9 (B2): absence of a language signal is UNKNOWN, never a
+    // positive 'foreign' claim. The old default promoted no-signal rows
+    // to huEvidence 'en' in the finalizer and deprioritised them (rank 2)
+    // in the 12-row selection.
+    let langType = 'unknown';
+    let langLabel = 'Nyelv ismeretlen';
     let langRank = 2;
     if (linkLang === 'dubbed' || body.includes('hungary.gif') || /magyar szinkron/i.test(body)) {
       langType = 'dub';
@@ -1250,8 +1166,8 @@ function parseMindjartRows(html, opts = {}) {
         host: '',
         family: 'unknown',
         tier: 2,
-        langType: 'dub',
-        langLabel: 'Magyar Szinkron',
+        langType: 'unknown',
+        langLabel: 'Nyelv ismeretlen',
         langRank: 0,
         tableQuality: '',
         hasAlert: false
@@ -1272,8 +1188,8 @@ function parseMindjartRows(html, opts = {}) {
                 host: '',
                 family: 'unknown',
                 tier: 2,
-                langType: 'dub',
-                langLabel: 'Magyar Szinkron',
+                langType: 'unknown',
+                langLabel: 'Nyelv ismeretlen',
                 langRank: 0,
                 tableQuality: '',
                 hasAlert: false
@@ -1289,14 +1205,42 @@ function parseMindjartRows(html, opts = {}) {
 
 function finalizeNetMoziStream(s, rowMeta, cleanTitle, opts = {}) {
   if (!s || !s.url) return null;
-  const h = Number.isFinite(s.height)
+  const noHeightEvidence = s.heightSource === 'none' || s.heightSource === 'invented' || s.hlsVerified === false;
+  // Phase 9 (C-F2): never invent 720 for a stream with no height evidence.
+  const h = noHeightEvidence ? 0 : (Number.isFinite(s.height)
     ? s.height
-    : (typeof s.quality === 'number' ? s.quality : parseInt(String(s.quality || ''), 10) || 720);
-  const qStr = `${h}p`;
+    : (typeof s.quality === 'number' ? s.quality : parseInt(String(s.quality || ''), 10) || 0));
   const kindLabel = (s.isHls || String(s.url).includes('.m3u8')) ? 'HLS' : 'MP4';
+  const qStr = h > 0 ? `${h}p` : kindLabel;
   const hosterName = s.hoster || (rowMeta?.host ? rowMeta.host.replace(/^www\./, '') : 'NetMozi');
-  const langLabel = rowMeta?.langLabel || 'Magyar';
-  const langShort = rowMeta?.langType === 'sub' ? ' • Felirat' : (rowMeta?.langType === 'foreign' ? ' • ENG' : '');
+  // Evidence composition (Phase 5): resolver media evidence (pts/en) beats
+  // the site row claim; a dub row is a 'row' claim; sub/foreign rows are
+  // positively non-HU-dub ('en'); anything else is honestly 'none'.
+  // Phase 9 (B4): inband/rendition are media evidence too (sorter tiers
+  // 1/2) — preserve them instead of collapsing to 'none'.
+  let huEvidence;
+  if (['pts', 'inband', 'rendition', 'en'].includes(s.huEvidence)) huEvidence = s.huEvidence;
+  else if (rowMeta?.langType === 'dub') huEvidence = 'row';
+  else if (rowMeta?.langType === 'sub' || rowMeta?.langType === 'foreign') huEvidence = 'en';
+  else huEvidence = 'none';
+  let langLabel; let langShort = ''; let langIcon = '🔊';
+  if (['pts', 'inband', 'rendition'].includes(huEvidence)) {
+    langLabel = 'Magyar Szinkron';
+  } else if (huEvidence === 'row') {
+    // Phase 9 (B6): a site-row claim must not display identically to
+    // PTS-proven Hungarian audio.
+    langLabel = 'Magyar Szinkron (forrás szerint)';
+  } else if (rowMeta?.langType === 'sub') {
+    langLabel = rowMeta.langLabel || 'Magyar Felirat'; langShort = ' • Felirat'; langIcon = '💬';
+  } else if (huEvidence === 'en') {
+    langLabel = 'Nem magyar szinkron'; langIcon = '🌐';
+    if (rowMeta?.langType === 'foreign') langShort = ' • ENG';
+  } else if (rowMeta?.langLabel) {
+    langLabel = rowMeta.langLabel;
+    if (rowMeta.langType === 'foreign') langShort = ' • ENG';
+  } else {
+    langLabel = 'Nyelv ismeretlen';
+  }
   const rawUrl = String(s.url).trim();
   const reqHeaders = s.behaviorHints?.proxyHeaders?.request || s.headers || {};
   const referer = reqHeaders.Referer || reqHeaders.referer || s.playerUrl || '';
@@ -1326,12 +1270,17 @@ function finalizeNetMoziStream(s, rowMeta, cleanTitle, opts = {}) {
   normalized.playerUrl = normalized.playerUrl || rawUrl;
   normalized.url = finalUrl;
   normalized.isProxied = isProxied;
+  normalized.huEvidence = huEvidence;
   normalized.name = `🇭🇺 NetMozi${langShort}\n${qStr} ${kindLabel}`;
-  const langIcon = rowMeta?.langType === 'sub' ? '💬' : (rowMeta?.langType === 'foreign' ? '🌐' : '🔊');
   const modeTag = isProxied ? ' • 🔒 Proxy' : '';
   normalized.title = `🎬 ${cleanTitle || 'NetMozi'}\n📺 ${qStr} ${kindLabel} • ${langIcon} ${langLabel} • 🌐 ${hosterName}${modeTag}`;
 
-  const bingeId = opts.mid ? `netmozi-${opts.mid}-${rowMeta?.langType || 'dub'}-${rowMeta?.family || hosterName.toLowerCase()}` : undefined;
+  // Phase 9 (B5): binge token derives from COMPOSED evidence, not the
+  // raw row language (media evidence overrides the row claim).
+  const bingeLang = ['pts', 'inband', 'rendition', 'row'].includes(huEvidence) ? 'dub'
+    : huEvidence === 'en' ? (rowMeta?.langType === 'sub' ? 'sub' : 'foreign')
+    : 'unknown';
+  const bingeId = opts.mid ? `netmozi-${opts.mid}-${bingeLang}-${rowMeta?.family || hosterName.toLowerCase()}` : undefined;
   normalized.behaviorHints = {
     notWebReady: false,
     ...(normalized.behaviorHints || {}),
@@ -1385,7 +1334,7 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
           const r = await fetch(fullUrl, {
             redirect: 'manual',
             headers: openHeaders,
-            signal: AbortSignal.timeout(4500)
+            signal: combineSignal(opts.signal, 4500)
           });
           loc = r.headers.get('location') || '';
         }
@@ -1416,7 +1365,7 @@ async function resolveMindjartHtml(html, mindjartUrl, cleanTitle, opts = {}, coo
       if (vidmolyWatchMatch) {
         targetEmbed = `https://vidmoly.biz/embed-${vidmolyWatchMatch[1]}.html`;
       }
-      const embeddedStreams = await resolveAnyEmbed(targetEmbed, 'NetMozi', cleanTitle, opts.clientIp);
+      const embeddedStreams = await resolveAnyEmbed(targetEmbed, 'NetMozi', cleanTitle, opts.clientIp, null, opts.signal || null);
       if (Array.isArray(embeddedStreams)) {
         for (const s of embeddedStreams) {
           const fin = finalizeNetMoziStream(s, rowMeta, cleanTitle, opts);
@@ -1472,7 +1421,7 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
 
     const pageRes = await fetch(mindjartUrl, {
       headers: listingHeaders,
-      signal: AbortSignal.timeout(5000)
+      signal: combineSignal(opts.signal, 5000)
     });
     if (!pageRes.ok) {
       const errBody = await pageRes.text().catch(() => '');
@@ -2145,7 +2094,7 @@ async function searchNetMozi(query, type = null) {
 /**
  * Fetches episode structure for a NetMozi series (e.g. netmozi:series:42579).
  */
-async function getNetMoziSeriesEpisodes(netmoziId) {
+async function getNetMoziSeriesEpisodes(netmoziId, opts = {}) {
   if (!netmoziId) return null;
   const parts = netmoziId.split(':');
   const mid = parts[2] || parts[1];
@@ -2157,9 +2106,9 @@ async function getNetMoziSeriesEpisodes(netmoziId) {
     const slug = getNetMoziSlug(mid) || (titleHint ? normalize(titleHint).replace(/\s+/g, '-') : '') || '_';
     
     // Prefer /adatlap/ which contains the complete series index without redirecting to a single episode
-    let res = await netmoziFetchWithRedirects(`https://netmozi.com/adatlap/${mid}/${slug}`, { referer: 'https://netmozi.com/' }, cookieJar);
+    let res = await netmoziFetchWithRedirects(`https://netmozi.com/adatlap/${mid}/${slug}`, { referer: 'https://netmozi.com/', signal: opts.signal || null }, cookieJar);
     if (!res.body || res.body.length < 500) {
-      res = await netmoziFetchWithRedirects(`https://netmozi.com/sorozatok/${mid}/${slug}`, { referer: 'https://netmozi.com/' }, cookieJar);
+      res = await netmoziFetchWithRedirects(`https://netmozi.com/sorozatok/${mid}/${slug}`, { referer: 'https://netmozi.com/', signal: opts.signal || null }, cookieJar);
     }
     if (!res.body) return null;
 
@@ -2325,7 +2274,7 @@ async function getNetMoziSeriesEpisodes(netmoziId) {
 /**
  * Fetches rich metadata for a NetMozi movie (e.g. netmozi:movie:35134).
  */
-async function getNetMoziMovieMeta(netmoziId) {
+async function getNetMoziMovieMeta(netmoziId, opts = {}) {
   if (!netmoziId) return null;
   const parts = String(netmoziId).split(':');
   const mid = parts[2] || parts[1] || parts[0];
@@ -2343,9 +2292,9 @@ async function getNetMoziMovieMeta(netmoziId) {
   let imdbId = '';
 
   try {
-    let res = await netmoziFetchWithRedirects(`https://netmozi.com/filmek/${mid}/${slug}`, { referer: 'https://netmozi.com/' }, cookieJar);
+    let res = await netmoziFetchWithRedirects(`https://netmozi.com/filmek/${mid}/${slug}`, { referer: 'https://netmozi.com/', signal: opts.signal || null }, cookieJar);
     if (!res.body || res.body.length < 500) {
-      res = await netmoziFetchWithRedirects(`https://netmozi.com/adatlap/${mid}/${slug}`, { referer: 'https://netmozi.com/' }, cookieJar);
+      res = await netmoziFetchWithRedirects(`https://netmozi.com/adatlap/${mid}/${slug}`, { referer: 'https://netmozi.com/', signal: opts.signal || null }, cookieJar);
     }
     if (res && res.body) {
       const ldMatch = res.body.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/i);
@@ -2437,6 +2386,7 @@ module.exports = {
   parseCandidatesFromHtml,
   parseAjaxVariants,
   parseMindjartRows,
+  finalizeNetMoziStream,
   classifyLoadLinksBody,
   isMindjartMissingTokenPage,
   classifyMindjartGate,

@@ -1,109 +1,8 @@
 const crypto = require('node:crypto');
 const { UA } = require('./meta');
-
-/**
- * 1. NetMozi LinkPayload Decoder (FNV-1a + xorshift32 v2 & v1)
- * Used by NetMozi and mindjart.megnezed.com redirect wrappers.
- */
-function _seed(value) {
-  let state = 2166136261 >>> 0;
-  for (let i = 0; i < value.length; i++) {
-    state ^= value.charCodeAt(i);
-    state = (state + (state << 1) + (state << 4) + (state << 7) + (state << 8) + (state << 24)) >>> 0;
-  }
-  return state >>> 0;
-}
-
-function _generator(state) {
-  let s = state >>> 0;
-  return function nxt() {
-    s ^= (s << 13) >>> 0;
-    s ^= s >>> 17;
-    s ^= (s << 5) >>> 0;
-    return s >>> 0;
-  };
-}
-
-function unpackNetMoziPayload(value, token) {
-  if (!value || typeof token !== 'string' || !token) return [];
-  if (value.v === 2) {
-    try {
-      if (!value.s || !Array.isArray(value.d) || typeof value.m !== 'string') return [];
-      const manifest = Buffer.from(value.m, 'base64').toString('binary');
-      if (!manifest.length || manifest.length % 4) return [];
-      const order = _generator(_seed(token + '|' + value.s + '|v2/positions') || 1);
-      let encoded = '';
-      for (let i = 0; i < manifest.length; i += 4) {
-        const entry = (((manifest.charCodeAt(i) << 24) | (manifest.charCodeAt(i + 1) << 16)
-          | (manifest.charCodeAt(i + 2) << 8) | manifest.charCodeAt(i + 3))) >>> 0;
-        const position = (entry ^ order()) >>> 0;
-        const bin = position % 4;
-        const index = Math.floor(position / 4);
-        if (!Array.isArray(value.d[bin]) || typeof value.d[bin][index] !== 'string') return [];
-        encoded += value.d[bin][index];
-      }
-      const state = _seed('v2|' + value.s + '|' + token) || 1;
-      let previous = state & 255;
-      const bytes = Buffer.from(encoded, 'base64').toString('binary');
-      const next = _generator(state);
-      let escaped = '';
-      for (let i = 0; i < bytes.length; i++) {
-        const cipher = bytes.charCodeAt(i);
-        const code = ((cipher ^ (next() & 255)) - previous - (i % 251)) & 255;
-        previous = cipher;
-        escaped += '%' + ('0' + code.toString(16)).slice(-2);
-      }
-      const routes = JSON.parse(decodeURIComponent(escaped));
-      return Array.isArray(routes) ? routes : [routes];
-    } catch {
-      return [];
-    }
-  }
-  if (value.r && value.p) {
-    try {
-      const order = _generator(_seed(token + '|' + value.n + '|order') || 1);
-      let encoded = '';
-      for (const r of value.r) {
-        const position = (Number(r) ^ order()) >>> 0;
-        encoded += value.p[position % 3][Math.floor(position / 3)];
-      }
-      const raw = Buffer.from(encoded, 'base64');
-      const nxt = _generator(_seed(token + '|' + value.n) || 1);
-      const plain = Buffer.alloc(raw.length);
-      for (let i = 0; i < raw.length; i++) {
-        plain[i] = raw[i] ^ (nxt() & 255);
-      }
-      return JSON.parse(plain.toString('utf8'));
-    } catch {
-      return [];
-    }
-  }
-  return [];
-}
-
-function resolveNetMoziContent(html) {
-  if (!html || typeof html !== 'string') return '';
-  for (let iter = 0; iter < 3; iter++) {
-    if (!html.includes('data-content-payload')) break;
-    const regex = /<script[^>]*data-content-payload[^>]*data-content-context="([^"]+)"[^>]*>(.*?)<\/script>/gs;
-    let match;
-    let replacedAny = false;
-    while ((match = regex.exec(html)) !== null) {
-      try {
-        const context = match[1];
-        const payload = JSON.parse(match[2]);
-        const decodedArr = unpackNetMoziPayload(payload.value, context);
-        const decoded = Array.isArray(decodedArr) ? decodedArr.join('') : String(decodedArr);
-        const scopeRegex = new RegExp('<div[^>]*data-content-scope="' + payload.scope.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '"[^>]*>.*?<\\/div>', 's');
-        html = html.replace(scopeRegex, decoded);
-        html = html.replace(match[0], '');
-        replacedAny = true;
-      } catch {}
-    }
-    if (!replacedAny) break;
-  }
-  return html;
-}
+const { combineSignal } = require('./deadline');
+// NOTE: the NetMozi linkpayload decoder lives only in ./linkpayload (live copy);
+// a duplicate copy previously here had zero callers and was removed (Phase 7).
 
 /**
  * 2. RPMStream / HDMozi AES-CBC-128 Stream Decryptor
@@ -111,7 +10,7 @@ function resolveNetMoziContent(html) {
 const RPM_KEY = Buffer.from('6b69656d7469656e6d75613931316361', 'hex');
 const RPM_IV = Buffer.from('123456789oiuytr\0', 'utf8').subarray(0, 16);
 
-async function resolveRpmStream(rpmUrlOrId, referer = 'https://hdmozi.hu/') {
+async function resolveRpmStream(rpmUrlOrId, referer = 'https://hdmozi.hu/', signal = null) {
   let videoId = String(rpmUrlOrId || '').trim();
   const hashMatch = videoId.match(/#([a-zA-Z0-9]+)/);
   if (hashMatch) videoId = hashMatch[1];
@@ -136,7 +35,7 @@ async function resolveRpmStream(rpmUrlOrId, referer = 'https://hdmozi.hu/') {
           Referer: `${host}/#${videoId}`,
           Origin: host
         },
-        signal: AbortSignal.timeout(5500)
+        signal: combineSignal(signal, 5500)
       });
       if (!r.ok) continue;
       const hexCipher = (await r.text()).trim();
@@ -249,17 +148,85 @@ function decodeVoePayload(encoded) {
  * On Self-Host (!process.env.VERCEL), the server shares the user's home IP so VOE streams play natively at full speed.
  * On Vercel, VOE URLs are skipped because Vercel's datacenter IP differs from the viewer's home IP.
  */
-/** Max RESOLUTION height declared in an HLS master playlist (0 if none). */
+/** Max RESOLUTION height declared in an HLS master playlist (0 if none).
+ * Phase 9 (C-F7): only #EXT-X-STREAM-INF lines count — I-FRAME-STREAM-INF
+ * thumbnails must not inflate the played variant height. */
 function parseHlsHeight(playlistText) {
   let max = 0;
-  const re = /RESOLUTION=\d+x(\d+)/g;
-  let m;
-  const text = String(playlistText || '');
-  while ((m = re.exec(text)) !== null) {
-    const h = parseInt(m[1], 10);
+  for (const line of String(playlistText || '').split(/\r?\n/)) {
+    if (!/^#EXT-X-STREAM-INF:/i.test(line)) continue;
+    const m = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+    if (!m) continue;
+    const h = parseInt(m[2], 10);
     if (h > max) max = h;
   }
   return max;
+}
+
+/**
+ * Sum EXTINF durations in a media playlist. Pure/offline helper for the
+ * CMAF mistiming detector below; returns null for unparseable input.
+ */
+function sumExtinf(playlistText) {
+  const text = String(playlistText || '');
+  let total = 0;
+  let count = 0;
+  for (const m of text.matchAll(/#EXTINF:([\d.]+)/g)) {
+    const v = parseFloat(m[1]);
+    if (Number.isFinite(v)) { total += v; count++; }
+  }
+  return count > 0 ? { total, count } : null;
+}
+
+/**
+ * Strict media-playlist parse for extinfDrift (Phase 9, C-F1). Returns
+ * null when the text is not a well-formed VOD media playlist: missing
+ * #EXTM3U header, malformed EXTINF token, EXTINF/URI count mismatch,
+ * missing ENDLIST, or a non-zero/mismatched MEDIA-SEQUENCE. Any of
+ * those previously produced a false mistimed verdict via undercounting.
+ */
+function parseMediaPlaylistStrict(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const first = lines.find(l => l.trim() !== '');
+  if (!first || first.trim() !== '#EXTM3U') return null;
+  let total = 0; let count = 0; let uriCount = 0; let seq = 0; let endlist = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF:')) {
+      const m = line.match(/^#EXTINF:(\d+(?:\.\d+)?)(,.*)?$/i);
+      if (!m) return null;
+      total += parseFloat(m[1]); count++;
+    } else if (/^#EXT-X-MEDIA-SEQUENCE:/i.test(line)) {
+      const n = parseInt(line.split(':')[1], 10);
+      seq = Number.isFinite(n) ? n : 0;
+    } else if (/^#EXT-X-ENDLIST/i.test(line)) {
+      endlist = true;
+    } else if (!line.startsWith('#')) {
+      uriCount++;
+    }
+  }
+  if (count === 0 || count !== uriCount || !endlist) return null;
+  return { total, count, uriCount, seq };
+}
+
+/**
+ * Compare video vs audio media-playlist EXTINF sums (the documented VOE
+ * CMAF defect: video rendition EXTINF mistimed vs audio). Returns null
+ * when inapplicable or incomparable (not a strict VOD playlist, live
+ * window, mismatched sequence) — unknown, never a drift verdict.
+ * Still NOT wired to demotion: the total-sum comparison cannot see
+ * per-segment mistiming with equal totals, and thresholds remain
+ * uncalibrated against live fixtures (Phase 6/9 offline-only slice).
+ */
+function extinfDrift(videoText, audioText) {
+  const v = parseMediaPlaylistStrict(videoText);
+  const a = parseMediaPlaylistStrict(audioText);
+  if (!v || !a) return null;
+  if (v.seq !== a.seq) return null;
+  const delta = Math.abs(v.total - a.total);
+  const threshold = Math.max(2, 0.01 * Math.max(v.total, a.total));
+  return { videoTotal: v.total, audioTotal: a.total, delta, threshold, mistimed: delta > threshold };
 }
 
 /**
@@ -270,12 +237,12 @@ function parseHlsHeight(playlistText) {
  * labelling + ordering (MP4 sibling first when heights tie) is the fix:
  * unverified HLS is tagged hlsVerified:false and demoted by the sort.
  */
-async function probeHlsHeight(url, headers = {}, timeoutMs = 2500) {
+async function probeHlsHeight(url, headers = {}, timeoutMs = 2500, signal = null) {
   try {
     if (!url) return 0;
     const res = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', ...headers },
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: combineSignal(signal, timeoutMs)
     });
     if (!res.ok) return 0;
     return parseHlsHeight(await res.text());
@@ -284,7 +251,7 @@ async function probeHlsHeight(url, headers = {}, timeoutMs = 2500) {
   }
 }
 
-async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
+async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, signal = null) {
   if (process.env.VERCEL || process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.NETMOZI_REMOTE === '1') {
     return [];
   }
@@ -303,13 +270,32 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
           'Referer': 'https://voe.sx/'
         },
-        signal: AbortSignal.timeout(4500)
+        signal: combineSignal(signal, 4500)
       });
       if (!res.ok) break;
       const html = await res.text();
       const redirectMatch = html.match(/window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
       if (redirectMatch) {
-        currentUrl = redirectMatch[1];
+        // Phase 11E mirror policy (parity with hosters.js extractVoe):
+        // JS-redirect targets are untrusted — https only, no credentials,
+        // no non-default ports, no private hosts, and only same-host /
+        // voe-family / established-mirror (susanexpectcare.com) hosts.
+        // The Phase 11D-observed allisonargueworker.com stays blocked
+        // (no in-tree trust evidence). No JS is executed.
+        let target = null;
+        try {
+          const tu = new URL(redirectMatch[1]);
+          const th = tu.hostname.toLowerCase();
+          let ch = null;
+          try { ch = new URL(currentUrl).hostname.toLowerCase(); } catch {}
+          const isPrivate = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(th);
+          if (tu.protocol === 'https:' && !tu.username && !tu.password && (!tu.port || tu.port === '443') && !isPrivate
+            && (th === ch || th === 'susanexpectcare.com' || /(^|\.)voe\./.test(th) || /(^|\.)voe-/.test(th))) {
+            target = tu.href;
+          }
+        } catch {}
+        if (!target) break;
+        currentUrl = target;
         continue;
       }
       const scriptMatch = html.match(/<script[^>]*type=["']application\/json["'][^>]*>\s*\["([^"]+)"\]\s*<\/script>/i);
@@ -321,8 +307,16 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
           // Probe the master only when an MP4 sibling exists (the case
           // where ordering matters); label from the playlist, never invent.
           let hlsHeight = 0;
-          if (hlsUrl && hlsUrl.startsWith('http') && mp4Url) {
-            hlsHeight = await probeHlsHeight(hlsUrl);
+          // Phase 11E: probe only public https sources (no private/
+          // credentialed payload URLs); failure stays height 0.
+          let probeUrl = null;
+          try {
+            const pu = new URL(hlsUrl);
+            const ph = pu.hostname.toLowerCase();
+            if (pu.protocol === 'https:' && !pu.username && !pu.password && !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(ph)) probeUrl = pu.href;
+          } catch {}
+          if (probeUrl && mp4Url) {
+            hlsHeight = await probeHlsHeight(probeUrl);
           }
           if (hlsUrl && hlsUrl.startsWith('http')) {
             const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
@@ -332,22 +326,27 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
               url: hlsUrl,
               quality: label,
               height: hlsHeight,
+              heightSource: hlsHeight > 0 ? 'probe' : 'none',
+              huEvidence: 'none',
               hlsVerified: hlsHeight > 0,
               source: sourceId || providerName.toLowerCase(),
-              yearVerified: true,
+              yearVerified: false,
               behaviorHints: { bingeGroup: `hu-${sourceId || providerName.toLowerCase()}-voe-hls` }
             });
           }
           if (mp4Url) {
-            const mp4Height = hlsHeight || 720;
+            const mp4Height = hlsHeight;
+            const mp4Label = mp4Height > 0 ? `${mp4Height}p` : 'MP4';
             streams.push({
-              name: `[HU] ${providerName} (VOE MP4) ${mp4Height}p HD`,
-              title: `${title}\n🇭🇺 ${providerName} • VOE MP4 • ${mp4Height}p • Self-Host Közvetlen Stream`,
+              name: `[HU] ${providerName} (VOE MP4) ${mp4Label}`,
+              title: `${title}\n🇭🇺 ${providerName} • VOE MP4 • ${mp4Label} • Self-Host Közvetlen Stream`,
               url: mp4Url,
-              quality: `${mp4Height}p`,
+              quality: mp4Label,
               height: mp4Height,
+              heightSource: mp4Height > 0 ? 'probe' : 'none',
+              huEvidence: 'none',
               source: sourceId || providerName.toLowerCase(),
-              yearVerified: true,
+              yearVerified: false,
               behaviorHints: { bingeGroup: `hu-${sourceId || providerName.toLowerCase()}-voe-mp4` }
             });
           }
@@ -361,12 +360,13 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
 
 module.exports = {
   extractVoeDirectStreams,
-  unpackNetMoziPayload,
-  resolveNetMoziContent,
   resolveRpmStream,
   unpackPacker,
   decodeHunter,
   decodeVoePayload,
   parseHlsHeight,
-  probeHlsHeight
+  probeHlsHeight,
+  sumExtinf,
+  extinfDrift,
+  parseMediaPlaylistStrict
 };

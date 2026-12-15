@@ -74,7 +74,9 @@ function createBoundedCache({ maxEntries = 300, ttlMs = 60 * 60 * 1000 } = {}) {
     try {
       return await promise;
     } finally {
-      inflight.delete(key);
+      // Identity-checked delete (Phase 10, D4): never evict a newer
+      // in-flight entry for the same key.
+      if (inflight.get(key) === promise) inflight.delete(key);
     }
   }
 

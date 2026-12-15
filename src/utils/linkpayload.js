@@ -5,8 +5,6 @@
  * Supports both v2 (current NetMozi standard) and v1 (legacy).
  */
 
-const M = BigInt(0xFFFFFFFF);
-
 function _seed(value) {
   let state = 2166136261 >>> 0;
   for (let i = 0; i < value.length; i++) {

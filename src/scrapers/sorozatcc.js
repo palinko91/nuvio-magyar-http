@@ -14,6 +14,8 @@
  */
 const { cfRequest } = require('../utils/http');
 const { resolveAnyEmbed, extractDtube } = require('../utils/hosters');
+const { decodeHunter } = require('../utils/crypto_decoders');
+const { combineSignal } = require('../utils/deadline');
 
 const BASE = 'https://sorozat.cc';
 const MAX_LINKS_PER_EPISODE = 4;
@@ -327,12 +329,12 @@ function buildLivewireHeaders(state, pageUrl) {
  * a freshly fetched page before giving up. Returns
  * { snapshot, html, session } or null. Never throws.
  */
-async function livewireCall(pageUrl, componentName, { method = null, params = [], updates = {}, session = null, maxAttempts = 2 } = {}) {
+async function livewireCall(pageUrl, componentName, { method = null, params = [], updates = {}, session = null, maxAttempts = 2, signal = null } = {}) {
   let state = normalizeLivewireSession(session);
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       if (!state) {
-        const pageRes = await cfRequest(pageUrl, { timeoutMs: PAGE_TIMEOUT_MS });
+        const pageRes = await cfRequest(pageUrl, { timeoutMs: PAGE_TIMEOUT_MS, signal });
         if (!pageRes || !pageRes.text) return null;
         const extracted = extractLivewireState(pageRes.text, componentName);
         if (!extracted) return null;
@@ -344,6 +346,7 @@ async function livewireCall(pageUrl, componentName, { method = null, params = []
         method: 'POST',
         body,
         timeoutMs: LW_TIMEOUT_MS,
+        signal,
         headers: buildLivewireHeaders(state, pageUrl)
       });
       if (postRes && postRes.status === 200 && postRes.text) {
@@ -540,14 +543,14 @@ async function resolveSeriesSlug(seriesId, cachedTitle = '') {
  * trusted across calls: every Livewire interaction re-extracts state from
  * HTML and retries once with a fresh fetch on failure.
  */
-async function fetchSeasonPageRaw(seriesId, slug, season, { force = false } = {}) {
+async function fetchSeasonPageRaw(seriesId, slug, season, { force = false, signal = null } = {}) {
   const key = `${seriesId}:${season}`;
   if (!force) {
     const cached = seasonPageCache.get(key);
     if (cached && Date.now() - cached.ts < PAGE_CACHE_TTL_MS) return { status: 200, html: cached.html };
   }
   const url = `${BASE}/sorozat/${seriesId}/${slug}/evad/${season}`;
-  const res = await cfRequest(url, { timeoutMs: PAGE_TIMEOUT_MS }).catch(() => null);
+  const res = await cfRequest(url, { timeoutMs: PAGE_TIMEOUT_MS, signal }).catch(() => null);
   const status = res && Number.isFinite(res.status) ? res.status : null;
   const html = status === 200 && res && res.text ? res.text : null;
   if (html) setBoundedCache(seasonPageCache, key, { ts: Date.now(), html }, MAX_PAGE_CACHE);
@@ -758,7 +761,7 @@ function parseDirectLinkTables(html) {
 function selectEpisodeLinks(iframeLinks, tableLinks, targetEpisode, maxLinks) {
   try {
     const rankOf = (t) => {
-      if (t && t.lang && /magyar|szinkron|hungarian/i.test(t.lang)) return 0;
+      if (t && t.lang && classifyLangHint(t.lang) === 'dub') return 0;
       if (t && t.lang) return 2;
       return 1;
     };
@@ -798,21 +801,149 @@ function extractEmbedUrl(snapshotStr) {
 }
 
 /**
- * Hosts that must never be fetched or resolved. sbot/streambot are
- * human-gated interstitial pages (no server-side playable URL exists for
- * them); bigwarp watch pages expose no episode media server-side either —
- * their sole `sources` MP4 is a ~1MB ad clip while the player declares the
- * real episode duration. resolveAnyEmbed would already fail closed on all
- * of these, but an explicit skip avoids wasted requests and states the
- * policy.
+ * Hosts that must never be fetched or resolved. Bigwarp watch pages
+ * expose no episode media server-side — their sole `sources` MP4 is a
+ * ~1MB ad clip while the player declares the real episode duration.
+ * resolveAnyEmbed would already fail closed, but an explicit skip avoids
+ * wasted requests and states the policy.
+ *
+ * Sbot/Streambot (Phase 11B, live-verified 2026-12-15 + journal x5):
+ * `sbot.cf/?k=<row>` 302s to a `streambot.click` landing whose statically
+ * Hunter-obfuscated script decodes (decodeHunter, no JS execution) to a
+ * `videoplayback.php?hash=<rotating>` URL, which 302s to a VOE slug.
+ * resolveSbotToVoeUrl follows exactly that chain (max 3 fetches) and the
+ * VOE URL is delegated to the existing VOE extractor. The rotating hash
+ * is used immediately in the same request flow and never persisted.
+ * Challenge pages fail closed. No XFF spoofing is added here.
  */
-const UNSUPPORTED_DIRECT_HOSTS = ['bigwarp', 'sbot.cf', 'streambot.click', 'streambot.'];
+const UNSUPPORTED_DIRECT_HOSTS = ['bigwarp'];
+
+// Phase 11C hardening: every hop of the sbot chain is validated BEFORE
+// fetching (https only, no credentials, no private/loopback hosts, no
+// non-default ports, per-hop host allowlists). DNS rebinding cannot be
+// solved at this layer and is a documented residual risk.
+const SBOT_ENTRY_HOSTS = ['sbot.cf', 'streambot.click'];
+const VOE_FINAL_MIRROR_WORDS = ['shanelocaldog', 'walterprettytheir', 'yodelswart', 'launchreliant', 'diananatureforeign', 'susanexpectcare', 'jilliandeborah', 'reputationsicklyheavily', 'tupacpreston', 'cloudwindow', 'generousdiscipline', 'audaciouscarpenter'];
+
+function isPrivateHostName(host) {
+  return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(String(host || ''));
+}
+
+function sbotHopUrl(rawUrl, baseUrl, hostAllowed) {
+  let u;
+  try { u = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  if (u.port && u.port !== '443') return null;
+  const host = u.hostname.toLowerCase();
+  if (!host || isPrivateHostName(host)) return null;
+  if (!hostAllowed(host)) return null;
+  return u;
+}
+
+function isSbotEntryHost(host) {
+  return SBOT_ENTRY_HOSTS.some(h => host === h || host.endsWith('.' + h));
+}
+
+function isStreambotHost(host) {
+  return host === 'streambot.click' || host.endsWith('.streambot.click');
+}
+
+function isVoeFinalHost(host) {
+  if (host === 'voe.sx' || /(^|\.)voe\./.test(host) || /(^|\.)voe-/.test(host)) return true;
+  return VOE_FINAL_MIRROR_WORDS.some(w => host.includes(w));
+}
+
+async function cancelBody(res) {
+  try { if (res && res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch {}
+}
+
+/**
+ * Landing-episode identity (Phase 11C): when both the requested label
+ * (SseasonEepisode) and the landing <h1> («<n>. Évad <m>. Epizód»)
+ * parse, they must match or the chain fails closed. Unparseable h1
+ * keeps the getLinks epId-chain identity (journal principle); the h1
+ * is corroboration, never the sole identity source.
+ */
+function sbotLandingEpisodeOk(landingText, epLabel) {
+  const want = String(epLabel || '').match(/\bS(\d+)E(\d+)\b/i);
+  if (!want) return true;
+  const h1 = (String(landingText || '').match(/<h1[^>]*>([^<]*)<\/h1>/i) || [])[1] || '';
+  const got = h1.match(/(\d+)\.\s*Évad\s+(\d+)\.\s*Epizód/i) || h1.match(/(\d+)\.\s*Evad\s+(\d+)\.\s*Epizod/i);
+  if (!got) return true;
+  return Number(got[1]) === Number(want[1]) && Number(got[2]) === Number(want[2]);
+}
+
+async function resolveSbotToVoeUrl(embedUrl, signal = null, epLabel = '') {
+  try {
+    const entry = sbotHopUrl(embedUrl, null, isSbotEntryHost);
+    if (!entry) return null;
+    const first = await fetch(entry.href, {
+      redirect: 'manual',
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'hu-HU,hu;q=0.9,en-US;q=0.8' },
+      signal: combineSignal(signal, 8000),
+    });
+    let landingText = '';
+    let landingHost = entry.hostname.toLowerCase();
+    if (first.status >= 300 && first.status < 400) {
+      const loc = first.headers.get('location');
+      await cancelBody(first);
+      if (!loc) return null;
+      const landing = sbotHopUrl(loc, entry.href, isStreambotHost);
+      if (!landing) return null;
+      landingHost = landing.hostname.toLowerCase();
+      const landingRes = await fetch(landing.href, {
+        redirect: 'manual',
+        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'hu-HU,hu;q=0.9,en-US;q=0.8' },
+        signal: combineSignal(signal, 8000),
+      });
+      if (landingRes.status !== 200) { await cancelBody(landingRes); return null; }
+      landingText = await landingRes.text();
+    } else if (first.status === 200) {
+      if (!isStreambotHost(landingHost)) return null;
+      landingText = await first.text();
+    } else {
+      await cancelBody(first);
+      return null;
+    }
+    if (!landingText || landingText.length > 1024 * 1024) return null;
+    if (/captcha|turnstile|just a moment|cf-challenge|_cf_chl/i.test(landingText)) return null;
+    if (!sbotLandingEpisodeOk(landingText, epLabel)) return null;
+    const hunterRegex = /decodeURIComponent\(escape\(r\)\)\}\(\s*"([^"]+)",\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/g;
+    let vpUrl = null;
+    let hm;
+    while ((hm = hunterRegex.exec(landingText)) !== null) {
+      const decoded = decodeHunter(hm[1], Number(hm[2]), hm[3], Number(hm[4]), Number(hm[5]), Number(hm[6]));
+      const m = decoded.match(/https:\/\/[^\s"'<>]+\/videoplayback\.php\?hash=[a-zA-Z0-9]+/);
+      if (m) { vpUrl = m[0]; break; }
+    }
+    if (!vpUrl) return null;
+    // Hunter-decoded URL is attacker-influenced input: same host as the
+    // validated landing, https only, before any fetch.
+    const vp = sbotHopUrl(vpUrl, null, (h) => h === landingHost);
+    if (!vp) return null;
+    const vpRes = await fetch(vp.href, {
+      redirect: 'manual',
+      headers: { 'User-Agent': BROWSER_UA },
+      signal: combineSignal(signal, 8000),
+    });
+    if (vpRes.status < 300 || vpRes.status >= 400) { await cancelBody(vpRes); return null; }
+    const loc2 = vpRes.headers.get('location');
+    await cancelBody(vpRes);
+    if (!loc2) return null;
+    const voeFinal = sbotHopUrl(loc2, vp.href, isVoeFinalHost);
+    if (!voeFinal) return null;
+    return voeFinal.href;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Resolves one Sorozat.cc embed URL through the shared resolvers
  * (DTube extractor or the generic hoster dispatcher). Never throws.
  */
-async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl = null) {
+async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl = null, signal = null) {
   try {
     const url = String(embedUrl || '').trim();
     if (!url) return [];
@@ -823,10 +954,15 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl = null
       return [];
     }
     if (UNSUPPORTED_DIRECT_HOSTS.some(h => host === h || host.includes(h))) return [];
-    if (/play\.d\.tube/i.test(url)) {
-      return await extractDtube(url, 'Sorozat.cc', epLabel, clientIp);
+    if (isSbotEntryHost(host)) {
+      const voeUrl = await resolveSbotToVoeUrl(url, signal, epLabel);
+      if (!voeUrl) return [];
+      return await resolveAnyEmbed(voeUrl, 'Sorozat.cc', epLabel, clientIp, hostUrl, signal);
     }
-    return await resolveAnyEmbed(url, 'Sorozat.cc', epLabel, clientIp, hostUrl);
+    if (/play\.d\.tube/i.test(url)) {
+      return await extractDtube(url, 'Sorozat.cc', epLabel, clientIp, signal);
+    }
+    return await resolveAnyEmbed(url, 'Sorozat.cc', epLabel, clientIp, hostUrl, signal);
   } catch {
     return [];
   }
@@ -842,26 +978,71 @@ async function resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl = null
  * throws. A `langHint` from the site's own Nyelv column may add a
  * Hungarian-dub tag; nothing is ever invented from a bare embed URL.
  */
+/**
+ * Phase 9 (B3): classify a site Nyelv hint token-wise. Subtitle-only,
+ * negated and mixed hints are NOT dub claims: 'Magyar felirat',
+ * 'Nem magyar szinkron', 'Szinkron nélkül' previously promoted to a
+ * 'row' Hungarian-dub claim via a bare substring test.
+ * Returns 'dub' | 'sub' | 'en' | 'none'.
+ */
+function classifyLangHint(langHint) {
+  if (typeof langHint !== 'string' || !langHint.trim()) return 'none';
+  const h = langHint;
+  const negated = /\bnem\b[^a-z0-9]{0,24}\b(magyar|szinkron)\b/i.test(h)
+    || /szinkron\s*n[eé]lk[eü]l/i.test(h)
+    || /nincs\s+(magyar\s+)?szinkron/i.test(h);
+  if (negated) return 'en';
+  const hasMagyar = /magyar|hungarian/i.test(h);
+  const hasSzinkron = /szinkron/i.test(h);
+  if (hasMagyar && hasSzinkron) return 'dub';
+  if (/szinkronos/i.test(h)) return 'dub';
+  if (/felirat/i.test(h)) return 'sub';
+  return 'en';
+}
+
 function normalizeSorozatCcStream(s, epLabel, langHint = '') {
   try {
     if (!s || !s.url) return null;
     const urlStr = String(s.url);
+    // Builders that honestly report unknown height (heightSource none/
+    // invented or unverified HLS) must not have a height resurrected from
+    // legacy name/quality digits here (Phase 6).
+    const noHeightEvidence = s.heightSource === 'none' || s.heightSource === 'invented' || s.hlsVerified === false;
     let h = Number.isFinite(s.height) ? s.height : 0;
-    if (!h && typeof s.quality === 'number' && Number.isFinite(s.quality)) h = s.quality;
-    if (!h) {
+    if (!h && !noHeightEvidence && typeof s.quality === 'number' && Number.isFinite(s.quality)) h = s.quality;
+    if (!h && !noHeightEvidence) {
       const qm = String(s.quality || '').match(/(\d{3,4})/);
       if (qm) h = parseInt(qm[1], 10);
     }
-    if (!h) {
+    if (!h && !noHeightEvidence) {
       const nm = String(s.name || '').match(/(\d{3,4})\s*p/i) || urlStr.match(/\/w?(\d{3,4})p[\/.?]/i);
       if (nm) h = parseInt(nm[1], 10);
     }
+    if (noHeightEvidence) h = 0;
     const qStr = h > 0 ? `${h}p` : (typeof s.quality === 'string' && s.quality ? s.quality : 'HD');
     const isHls = s.isHls === true || /\.m3u8(\?|$)/i.test(urlStr);
-    const siteSaysHungarian = typeof langHint === 'string' && /magyar|szinkron|hungarian/i.test(langHint);
+    // Evidence composition (Phase 5 + Phase 9 B3/B4): media evidence
+    // (pts/inband/rendition/en from the resolver) beats the site row
+    // claim; a genuine HU-dub hint is 'row'; sub/other hints are 'en'
+    // (non-HU audio); no hint is 'none' — never inferred from stamps.
+    const hintClass = classifyLangHint(langHint);
+    let huEvidence;
+    if (['pts', 'inband', 'rendition', 'en'].includes(s.huEvidence)) huEvidence = s.huEvidence;
+    else if (hintClass === 'dub') huEvidence = 'row';
+    else if (hintClass === 'sub' || hintClass === 'en') huEvidence = 'en';
+    else huEvidence = 'none';
     let title = s.title || `🎬 ${epLabel || 'Sorozat.cc'}\n🇭🇺 Sorozat.cc`;
-    if (siteSaysHungarian && !/magyar|szinkron|felirat|hungarian/i.test(title)) {
+    if (['pts', 'inband', 'rendition'].includes(huEvidence)) {
+      // B6: repair stale unknown-language stamps on proven streams.
+      title = title.replace(/🔊 Nyelv ismeretlen/g, '🔊 Magyar szinkron');
+      if (!/magyar|szinkron|felirat|hungarian/i.test(title)) {
+        title = `${title} • 🔊 Magyar szinkron`;
+      }
+    } else if (huEvidence === 'row' && !/magyar|szinkron|felirat|hungarian/i.test(title)) {
       title = `${title} • 🔊 Magyar szinkron`;
+    } else if (huEvidence === 'none' || huEvidence === 'en') {
+      const replacement = huEvidence === 'en' ? '🔊 Nem magyar szinkron' : '🔊 Nyelv ismeretlen';
+      title = title.replace(/🔊 Magyar szinkron/g, replacement).replace(/🔊 Magyar/g, replacement);
     }
     const out = {
       name: s.name || `🇭🇺 Sorozat.cc\n${h > 0 ? `${h}p` : 'HLS'}`,
@@ -875,6 +1056,9 @@ function normalizeSorozatCcStream(s, epLabel, langHint = '') {
     if (typeof s.playerUrl === 'string' && s.playerUrl) out.playerUrl = s.playerUrl;
     if (typeof s.hoster === 'string' && s.hoster) out.hoster = s.hoster;
     if (s.yearVerified !== undefined) out.yearVerified = s.yearVerified;
+    if (s.hlsVerified !== undefined) out.hlsVerified = s.hlsVerified;
+    if (s.heightSource !== undefined) out.heightSource = s.heightSource;
+    out.huEvidence = huEvidence;
     // Only the sanctioned per-request header channel is kept (used by the
     // DTube HLS path); top-level resolver internals never reach Nuvio.
     const prevHints = (s.behaviorHints && typeof s.behaviorHints === 'object') ? s.behaviorHints : {};
@@ -908,6 +1092,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
   let englishTitle = '';
   let clientIp = null;
   let hostUrl = null;
+  let signal = null;
   let imdbId = '';
 
   if (typeof metaOrTitle === 'object' && metaOrTitle !== null) {
@@ -918,6 +1103,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     targetEpisode = metaOrTitle.episode ?? null;
     clientIp = metaOrTitle.clientIp || null;
     hostUrl = metaOrTitle.hostUrl || null;
+    signal = metaOrTitle.signal || null;
     imdbId = metaOrTitle.imdbId || metaOrTitle.id || '';
   } else {
     cleanTitle = String(metaOrTitle || '').trim();
@@ -972,13 +1158,13 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     if (!slug) slug = getSorozatCcSlug(seriesId);
 
     // Season page also carries the IMDb link: cross-check when available.
-    let seasonHtml = slug ? await fetchSeasonPage(seriesId, slug, targetSeason) : null;
+    let seasonHtml = slug ? await fetchSeasonPage(seriesId, slug, targetSeason, { signal }) : null;
     if (!seasonHtml && seriesId) {
       // Slug unknown (e.g. cold id-only lookup): recover it through verified
       // public routes — exact title search, then the sitemap index.
       // (The bare /sorozat/{id} URL is a 404, not a redirect.)
       slug = await resolveSeriesSlug(seriesId, cleanTitle || titles[0] || '');
-      if (slug) seasonHtml = await fetchSeasonPage(seriesId, slug, targetSeason, { force: true });
+      if (slug) seasonHtml = await fetchSeasonPage(seriesId, slug, targetSeason, { force: true, signal });
     }
     if (!seasonHtml) return [];
 
@@ -1000,6 +1186,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
 
     const seasonUrl = `${BASE}/sorozat/${seriesId}/${slug}/evad/${targetSeason}`;
     const linksRes = await livewireCall(seasonUrl, 'series.episode-links', {
+      signal,
       method: 'getLinks',
       params: [Number(targetEpisode), Number(target.epId), Number(seriesId)]
     });
@@ -1025,7 +1212,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       const batchRes = await Promise.all(batch.map(async (target) => {
         try {
           if (target.kind === 'direct') {
-            const list = await resolveSorozatCcEmbed(target.url, epLabel, clientIp, hostUrl);
+            const list = await resolveSorozatCcEmbed(target.url, epLabel, clientIp, hostUrl, signal);
             return { list, lang: target.lang || '' };
           }
           const { epId, linkId } = target;
@@ -1033,6 +1220,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
             seasonUrl,
             'series.episode-links',
             {
+              signal,
               method: 'setIframeUrl',
               params: [Number(epId), Number(linkId)],
               session: linkSession
@@ -1041,7 +1229,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
           if (!embedRes) return { list: [], lang: '' };
           const embedUrl = extractEmbedUrl(embedRes.snapshot);
           if (!embedUrl) return { list: [], lang: '' };
-          const list = await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl);
+          const list = await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl, signal);
           return { list, lang: '' };
         } catch {
           return { list: [], lang: '' };
@@ -1330,6 +1518,7 @@ module.exports = {
   parseSorozatCcId,
   resolveSeriesSlug,
   normalizeSorozatCcStream,
+  classifyLangHint,
   normalizeTitle,
   extractLivewireState,
   parseCookieHeader,
@@ -1348,5 +1537,6 @@ module.exports = {
   parseLinkButtons,
   parseDirectLinkTables,
   selectEpisodeLinks,
-  resolveSorozatCcEmbed
+  resolveSorozatCcEmbed,
+  resolveSbotToVoeUrl
 };

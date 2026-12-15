@@ -7,10 +7,16 @@ const assert = require('node:assert');
 const {
   extractDtube,
   extractVidmoly,
+  extractVoe,
   decodeDtubeId,
   parseDtubeMasterPlaylist,
   resolveAnyEmbed
 } = require('../src/utils/hosters');
+const { extractVoeDirectStreams } = require('../src/utils/crypto_decoders');
+// Phase 11G: migrated paths (Vidmoly, StreamRuby) now go through
+// safeFetch; delegate its transport to this file's global-fetch stubs.
+const { createFetchBackedFetcher, createSafeFetcher, setSafeFetcherForTests } = require('../src/utils/safeFetch');
+setSafeFetcherForTests(createFetchBackedFetcher((...a) => globalThis.fetch(...a)));
 
 const {
   normalizeLivewireSession,
@@ -22,6 +28,7 @@ const {
   selectEpisodeLinks,
   normalizeSorozatCcStream,
   resolveSorozatCcEmbed,
+  resolveSbotToVoeUrl,
   normalizeTitle,
   extractLivewireState,
   parseCookieHeader,
@@ -282,11 +289,11 @@ check('embed URL prefers iframeVideo, falls back to embedUrl', () => {
   assert.strictEqual(extractEmbedUrl(JSON.stringify({ data: {} })), '');
 });
 check('cookie parsing keeps pairs and decodes the XSRF token', () => {
-  const { cookie, xsrf } = parseCookieHeader('XSRF-TOKEN=eyJpdiI6IjNDJ9%3D; expires=1; Path=/; sorozatcc_session=abc123; Path=/; HttpOnly');
+  const { cookie, xsrf } = parseCookieHeader('XSRF-TOKEN=TESTXSRFTOKENVALUE%3D; expires=1; Path=/; sorozatcc_session=abc123; Path=/; HttpOnly');
   assert.ok(cookie.includes('XSRF-TOKEN='));
   assert.ok(cookie.includes('sorozatcc_session=abc123'));
   assert.ok(!cookie.includes('expires') && !cookie.includes('Path'));
-  assert.strictEqual(xsrf, 'eyJpdiI6IjNDJ9=');
+  assert.strictEqual(xsrf, 'TESTXSRFTOKENVALUE=');
   assert.deepStrictEqual(parseCookieHeader(''), { cookie: '', xsrf: '' });
 });
 
@@ -414,19 +421,218 @@ check('unknown-language links are kept, foreign ones sort last', () => {
   const dupes = selectEpisodeLinks([], [...table, table[0]], 1, 10);
   assert.strictEqual(dupes.length, 3);
 });
-checkAsync('hosts with no server-side episode media short-circuit without any network', async () => {
+checkAsync('bigwarp short-circuits without any network (decoy)', async () => {
   const origFetch = global.fetch;
   let calls = 0;
   global.fetch = async () => { calls++; throw new Error('must not fetch'); };
   try {
-    // sbot/streambot serve ad interstitials with no server-side playable
-    // URL; bigwarp watch pages expose only a ~1MB ad clip as `sources`
+    // bigwarp watch pages expose only a ~1MB ad clip as `sources`
     // (verified live) while the real episode duration is declared
-    // elsewhere — neither may ever yield a stream.
-    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://sbot.cf/?k=MjIyMDkwMw', 'Ep', null), []);
+    // elsewhere — it may never yield a stream or trigger fetches.
     assert.deepStrictEqual(await resolveSorozatCcEmbed('https://bigwarp.pro/uu2vewdq9o7s', 'Ep', null), []);
-    assert.deepStrictEqual(await resolveSorozatCcEmbed('https://streambot.click/?k=x', 'Ep', null), []);
-    assert.strictEqual(calls, 0, 'unsupported hosts must not trigger fetches');
+    assert.strictEqual(calls, 0, 'bigwarp must not trigger fetches');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('sbot chain: row -> landing -> Hunter decode -> videoplayback -> VOE slug (Phase 11B live-verified shape)', async () => {
+  // Hunter fixture encoding (inverse of decodeHunter): base-10, sep = alphabet[10] = 'A'.
+  const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const encodeHunter = (s) => [...Buffer.from(s, 'utf8')].map(b => String(b).padStart(3, '0')).join('A');
+  const vpUrl = 'https://streambot.click/videoplayback.php?hash=TESTHASH123456';
+  const landingHtml = `<html><body><h1>27. Évad 1. Epizód</h1><script>(function(r){return decodeURIComponent(escape(r))}("${encodeHunter(vpUrl)}",0,"${ALPHABET}",0,10,0))</script></body></html>`;
+  const calls = [];
+  const origFetch = global.fetch;
+  global.fetch = async (url) => {
+    calls.push(String(url));
+    const hdrs = (obj) => ({ get: (k) => (k.toLowerCase() === 'location' ? (obj.location || null) : null) });
+    if (String(url).startsWith('https://sbot.cf/')) return { status: 302, headers: hdrs({ location: 'https://streambot.click/?k=MjIyMDkwMw' }), text: async () => '' };
+    if (String(url).startsWith('https://streambot.click/?k=')) return { status: 200, headers: hdrs({}), text: async () => landingHtml };
+    if (String(url).startsWith('https://streambot.click/videoplayback.php')) return { status: 302, headers: hdrs({ location: 'https://voe.sx/e/testslug1234' }), text: async () => '' };
+    return { status: 404, headers: hdrs({}), text: async () => 'not found' };
+  };
+  try {
+    const voeUrl = await resolveSbotToVoeUrl('https://sbot.cf/?k=MjIyMDkwMw');
+    assert.strictEqual(voeUrl, 'https://voe.sx/e/testslug1234');
+    assert.strictEqual(calls.length, 3, 'chain must use exactly 3 fetches (row, landing, videoplayback)');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('sbot chain fails closed on challenge landing and on missing hunter payload', async () => {
+  const origFetch = global.fetch;
+  try {
+    global.fetch = async (url) => {
+      const hdrs = (obj) => ({ get: (k) => (k.toLowerCase() === 'location' ? (obj.location || null) : null) });
+      if (String(url).startsWith('https://sbot.cf/')) return { status: 302, headers: hdrs({ location: 'https://streambot.click/?k=x' }), text: async () => '' };
+      return { status: 200, headers: hdrs({}), text: async () => '<html><body>Just a moment... captcha turnstile</body></html>' };
+    };
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x'), null);
+    global.fetch = async (url) => {
+      const hdrs = (obj) => ({ get: (k) => (k.toLowerCase() === 'location' ? (obj.location || null) : null) });
+      if (String(url).startsWith('https://sbot.cf/')) return { status: 200, headers: hdrs({}), text: async () => '<html><body><h1>no hunter here</h1></body></html>' };
+      return { status: 404, headers: hdrs({}), text: async () => '' };
+    };
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x'), null);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('sbot hardening (11C): private/evil redirect hops and episode mismatch fail closed before fetching', async () => {
+  const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const encodeHunter = (s) => [...Buffer.from(s, 'utf8')].map(b => String(b).padStart(3, '0')).join('A');
+  const landingWith = (vpUrl, h1 = '27. Évad 1. Epizód') => `<html><body><h1>${h1}</h1><script>(function(r){return decodeURIComponent(escape(r))}("${encodeHunter(vpUrl)}",0,"${ALPHABET}",0,10,0))</script></body></html>`;
+  const hdrs = (obj) => ({ get: (k) => (k.toLowerCase() === 'location' ? (obj.location || null) : null) });
+  const origFetch = global.fetch;
+  const calls = [];
+  const stub = (handler) => async (url) => { calls.push(String(url)); return handler(String(url)); };
+  try {
+    // 1) row redirects to a link-local metadata IP -> must not fetch it
+    calls.length = 0;
+    global.fetch = stub((url) => url.startsWith('https://sbot.cf/')
+      ? { status: 302, headers: hdrs({ location: 'https://169.254.169.254/latest/meta-data/' }), text: async () => '' }
+      : { status: 200, headers: hdrs({}), text: async () => 'SHOULD-NOT-BE-FETCHED' });
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x'), null);
+    assert.ok(!calls.some(u => u.includes('169.254')), 'private-IP landing must never be fetched: ' + calls.join(','));
+
+    // 2) landing on an unexpected host -> null, no further fetches
+    calls.length = 0;
+    global.fetch = stub((url) => url.startsWith('https://sbot.cf/')
+      ? { status: 302, headers: hdrs({ location: 'https://evil.example/landing' }), text: async () => '' }
+      : { status: 200, headers: hdrs({}), text: async () => landingWith('https://evil.example/videoplayback.php?hash=ABC123') });
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x'), null);
+    assert.strictEqual(calls.length, 1, 'evil landing must not be fetched');
+
+    // 3) Hunter-decoded videoplayback on a different host -> never fetched
+    calls.length = 0;
+    global.fetch = stub((url) => {
+      if (url.startsWith('https://sbot.cf/')) return { status: 302, headers: hdrs({ location: 'https://streambot.click/?k=x' }), text: async () => '' };
+      if (url.startsWith('https://streambot.click/?k=')) return { status: 200, headers: hdrs({}), text: async () => landingWith('https://evil.example/videoplayback.php?hash=ABC123') };
+      return { status: 200, headers: hdrs({}), text: async () => 'SHOULD-NOT-BE-FETCHED' };
+    });
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x', null, 'South Park S27E1'), null);
+    assert.ok(!calls.some(u => u.includes('evil.example')), 'cross-host videoplayback must never be fetched');
+
+    // 4) videoplayback redirects to a non-VOE host -> null (handoff rejected)
+    calls.length = 0;
+    global.fetch = stub((url) => {
+      if (url.startsWith('https://sbot.cf/')) return { status: 302, headers: hdrs({ location: 'https://streambot.click/?k=x' }), text: async () => '' };
+      if (url.startsWith('https://streambot.click/?k=')) return { status: 200, headers: hdrs({}), text: async () => landingWith('https://streambot.click/videoplayback.php?hash=ABC123') };
+      if (url.startsWith('https://streambot.click/videoplayback.php')) return { status: 302, headers: hdrs({ location: 'https://evil.example/e/abc12345' }), text: async () => '' };
+      return { status: 200, headers: hdrs({}), text: async () => '' };
+    });
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x', null, 'South Park S27E1'), null);
+
+    // 5) episode mismatch: requested S27E2, landing h1 says S27E1 -> null before videoplayback fetch
+    calls.length = 0;
+    global.fetch = stub((url) => {
+      if (url.startsWith('https://sbot.cf/')) return { status: 302, headers: hdrs({ location: 'https://streambot.click/?k=x' }), text: async () => '' };
+      if (url.startsWith('https://streambot.click/?k=')) return { status: 200, headers: hdrs({}), text: async () => landingWith('https://streambot.click/videoplayback.php?hash=ABC123') };
+      return { status: 200, headers: hdrs({}), text: async () => 'SHOULD-NOT-BE-FETCHED' };
+    });
+    assert.strictEqual(await resolveSbotToVoeUrl('https://sbot.cf/?k=x', null, 'South Park S27E2'), null);
+    assert.ok(!calls.some(u => u.includes('videoplayback')), 'mismatched episode must fail before videoplayback fetch');
+
+    // 6) http (non-https) entry URL -> null without fetching
+    calls.length = 0;
+    global.fetch = stub(() => ({ status: 200, headers: hdrs({}), text: async () => 'SHOULD-NOT-BE-FETCHED' }));
+    assert.strictEqual(await resolveSbotToVoeUrl('http://sbot.cf/?k=x'), null);
+    assert.strictEqual(calls.length, 0);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('VOE 11E: no fabricated/forwarded IP-identity headers; legit headers and classic extraction intact', async () => {
+  const hlsB64 = Buffer.from('https://cdn.example.com/x.m3u8').toString('base64');
+  const classicPage = '<html><body>' + '<!--' + 'p'.repeat(2100) + '-->' + `<script>var c={"hls":"${hlsB64}"};</script></body></html>`;
+  const calls = [];
+  const origFetch = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), headers: opts.headers || {} });
+    if (opts.signal && opts.signal.aborted) throw new Error('aborted');
+    return {
+      status: 200, ok: true,
+      headers: { get: () => null },
+      body: { cancel: async () => {} },
+      text: async () => classicPage,
+    };
+  };
+  try {
+    const out = await extractVoe('https://voe.sx/e/abc12345', 'VOE', 'T', '203.0.113.9');
+    assert.strictEqual(out.length, 1, 'classic hls fallback must still emit');
+    assert.strictEqual(out[0].isHls, true);
+    assert.strictEqual(out[0].huEvidence, 'none');
+    assert.strictEqual(out[0].url, 'https://cdn.example.com/x.m3u8');
+    assert.strictEqual(calls.length, 1, 'padded page must not trigger mirror fetch');
+    const hdrs = calls[0].headers;
+    for (const k of Object.keys(hdrs)) {
+      assert.ok(!/forwarded|client-ip|x-real-ip/i.test(k), `IP-identity header must not be sent: ${k}`);
+    }
+    assert.strictEqual(hdrs['Referer'], 'https://voe.sx/');
+    assert.ok(String(hdrs['User-Agent'] || '').startsWith('Mozilla/'), 'legit UA header intact');
+
+    // Pre-aborted signal: fail closed, no stream, no hang.
+    const ac = new AbortController(); ac.abort();
+    const out2 = await extractVoe('https://voe.sx/e/abc12345', 'VOE', 'T', null, ac.signal);
+    assert.deepStrictEqual(out2, []);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+checkAsync('VOE 11E mirror policy: JS/HTTP redirect escapes blocked before fetching, same-host JS redirect allowed', async () => {
+  const hlsB64 = Buffer.from('https://cdn.example.com/x.m3u8').toString('base64');
+  const classicPage = '<html><body>' + '<!--' + 'p'.repeat(2100) + '-->' + `<script>var c={"hls":"${hlsB64}"};</script></body></html>`;
+  const pad = '<!--' + 'p'.repeat(2100) + '-->';
+  const resp = (status, text, location = null) => ({
+    status, ok: status >= 200 && status < 300,
+    headers: { get: (k) => (k.toLowerCase() === 'location' ? location : null) },
+    body: { cancel: async () => {} },
+    text: async () => text,
+  });
+  const origFetch = global.fetch;
+  const calls = [];
+  try {
+    // JS redirect to an untrusted host (Phase 11D allisonargueworker shape): never fetched.
+    calls.length = 0;
+    global.fetch = async (url) => {
+      calls.push(String(url));
+      return resp(200, `<html><body>${pad}<script>window.location.href='https://allisonargueworker.example/e/abc12345';</script></body></html>`);
+    };
+    assert.deepStrictEqual(await extractVoe('https://voe.sx/e/abc12345', 'VOE', 'T'), []);
+    assert.ok(!calls.some(u => u.includes('allisonargueworker')), 'untrusted JS-redirect host must not be fetched: ' + calls.join(','));
+
+    // HTTP redirect to link-local metadata IP: never fetched (mirror path may still succeed).
+    calls.length = 0;
+    global.fetch = async (url) => {
+      calls.push(String(url));
+      if (String(url).startsWith('https://voe.sx/')) return resp(302, '', 'https://169.254.169.254/latest/meta-data/');
+      if (String(url).startsWith('https://susanexpectcare.com/')) return resp(200, classicPage);
+      return resp(404, '');
+    };
+    const outR = await extractVoe('https://voe.sx/e/abc12345', 'VOE', 'T');
+    assert.ok(!calls.some(u => u.includes('169.254')), 'private redirect hop must not be fetched');
+    assert.strictEqual(outR.length, 1, 'established mirror fallback still works after blocked redirect');
+
+    // Same-host JS redirect: allowed, second fetch returns classic page.
+    calls.length = 0;
+    let n = 0;
+    global.fetch = async (url) => {
+      calls.push(String(url)); n++;
+      if (n === 1) return resp(200, `<html><body>${pad}<script>window.location.href='https://voe.sx/e/other9999';</script></body></html>`);
+      return resp(200, classicPage);
+    };
+    const outS = await extractVoe('https://voe.sx/e/abc12345', 'VOE', 'T');
+    assert.strictEqual(outS.length, 1, 'same-host JS redirect must still resolve');
+    assert.strictEqual(calls.length, 2);
+
+    // Direct impl (crypto_decoders): JS-redirect escape blocked before fetching.
+    calls.length = 0;
+    global.fetch = async (url) => {
+      calls.push(String(url));
+      return resp(200, `<html><body><script>window.location.href='https://evil.example/e/abc12345';</script></body></html>`);
+    };
+    assert.deepStrictEqual(await extractVoeDirectStreams('https://voe.sx/e/abc12345', 'P', 'T', 'src'), []);
+    assert.ok(!calls.some(u => u.includes('evil.example')), 'direct impl must not follow untrusted JS redirect');
   } finally {
     global.fetch = origFetch;
   }
@@ -471,14 +677,18 @@ const VIDMOLY_LIVE_FIXTURE = '<html><body>'
   + '</body></html>';
 checkAsync('vidmoly /w/ watch urls normalize to the canonical embed host', async () => {
   const origFetch = global.fetch;
-  let fetched = '';
+  const fetchedUrls = [];
+  let calls = 0;
   global.fetch = async (url) => {
-    fetched = String(url);
-    return { ok: true, text: async () => VIDMOLY_LIVE_FIXTURE };
+    fetchedUrls.push(String(url));
+    calls++;
+    // Phase 9 (E4): second fetch is the playlist verification.
+    const text = calls === 1 ? VIDMOLY_LIVE_FIXTURE : '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nv.m3u8';
+    return { ok: true, text: async () => text };
   };
   try {
     const out = await extractVidmoly('https://vidmoly.net/w/iuexx1v2utpb', 'Sorozat.cc', 'Ep 1');
-    assert.strictEqual(fetched, 'https://vidmoly.biz/embed-iuexx1v2utpb.html');
+    assert.strictEqual(fetchedUrls[0], 'https://vidmoly.biz/embed-iuexx1v2utpb.html');
     assert.strictEqual(out.length, 1);
     assert.strictEqual(out[0].hoster, 'Vidmoly');
     assert.strictEqual(out[0].isHls, true);
@@ -522,6 +732,9 @@ checkAsync('streamruby urls route to the ruby extractor and yield HLS', async ()
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
+  // Phase 11G: this fixture is a real loopback HTTP server, so use the
+  // loopback-seam fetcher (real transport) for its duration.
+  setSafeFetcherForTests(createSafeFetcher({ defaults: { allowLoopbackHttp: true } }));
   try {
     // Localhost URL carrying the streamruby host marker exercises the real
     // dispatcher routing plus the plain-GET m3u8 extraction; no external
@@ -537,6 +750,7 @@ checkAsync('streamruby urls route to the ruby extractor and yield HLS', async ()
     assert.strictEqual(viaAny.length, 1);
     assert.strictEqual(viaAny[0].hoster, 'StreamRuby');
   } finally {
+    setSafeFetcherForTests(createFetchBackedFetcher((...a) => globalThis.fetch(...a)));
     server.close();
   }
 });

@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 const { extractVoeDirectStreams } = require('../utils/crypto_decoders');
 /**
  * OnlineFilmekIngyen1.com Scraper
@@ -6,7 +7,7 @@ const { extractVoeDirectStreams } = require('../utils/crypto_decoders');
 
 const { extractOkRuStreams, resolveVideaEmbed } = require('./filmezek');
 const { extractIndavideoStreams } = require('./indavideo');
-const { isValidRuntime, checkPageMetadata } = require('./videa');
+const { isTitleMatch, isValidRuntime, checkPageMetadata } = require('./videa');
 
 function normalize(str) {
   return (str || '')
@@ -79,56 +80,6 @@ function findBestDooPlayItem(results, meta) {
   }
 
   return bestScore >= 40 ? bestItem : null;
-}
-
-function formatHosterStream(embedUrl, movieTitle, providerName = 'OnlineFilmek') {
-  const locLower = embedUrl.toLowerCase();
-  let hosterName = 'Hoster';
-  let height = 720;
-  let finalUrl = embedUrl.replace(/&amp;/g, '&');
-
-  if (locLower.includes('filemoon')) {
-    const fmMatch = embedUrl.match(/filemoon\.(?:sx|to|nl|wf|com)\/(?:e\/|d\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Filemoon';
-    if (fmMatch) finalUrl = `https://filemoon.sx/e/${fmMatch[1]}`;
-  } else if (locLower.includes('voe.sx') || locLower.includes('voe-network') || locLower.includes('voe.')) {
-    const voeMatch = embedUrl.match(/voe\.(?:sx|net|to)\/(?:e\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'VOE';
-    if (voeMatch) finalUrl = `https://voe.sx/e/${voeMatch[1]}`;
-  } else if (locLower.includes('vidmoly')) {
-    const molyMatch = embedUrl.match(/vidmoly\.(?:to|me|net)\/(?:embed-|w\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Vidmoly';
-    if (molyMatch) finalUrl = `https://vidmoly.to/embed-${molyMatch[1]}.html`;
-  } else if (locLower.includes('streamruby') || locLower.includes('rubystream')) {
-    const rubyMatch = embedUrl.match(/(?:streamruby|rubystream)\.(?:com|net)\/(?:embed-|e\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'StreamRuby';
-    if (rubyMatch) finalUrl = `https://streamruby.com/embed-${rubyMatch[1]}.html`;
-  } else if (locLower.includes('streamwish')) {
-    const wishMatch = embedUrl.match(/streamwish\.(?:to|com)\/(?:e\/)?([a-zA-Z0-9]+)/i);
-    hosterName = 'Streamwish';
-    if (wishMatch) finalUrl = `https://streamwish.to/e/${wishMatch[1]}`;
-  } else if (locLower.includes('dood')) {
-    hosterName = 'DoodStream';
-  } else if (locLower.includes('mixdrop')) {
-    hosterName = 'Mixdrop';
-  } else {
-    try {
-      const u = new URL(embedUrl);
-      hosterName = u.hostname.replace(/^www\./, '');
-    } catch (e) {}
-  }
-
-  const qualBadge = height >= 1080 ? '1080p FHD' : '720p HD';
-  return {
-    name: `[HU] ${providerName} (${hosterName}) ${qualBadge}`,
-    title: `${movieTitle} [${qualBadge}]\n🇭🇺 ${providerName} / ${hosterName} • Szinkron • Közvetlen Lejátszó`,
-    url: finalUrl,
-    playerUrl: finalUrl,
-    quality: height >= 1080 ? '1080p' : '720p',
-    height,
-    source: providerName.toLowerCase(),
-    behaviorHints: { bingeGroup: `hu-${providerName.toLowerCase()}-${hosterName.toLowerCase()}` }
-  };
 }
 
 async function resolveDooPlayPlayer(post, nume, type, referer) {
@@ -210,7 +161,7 @@ async function scrapeOnlineFilmek(meta) {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             'Referer': 'https://www.onlinefilmekingyen1.com/'
           },
-          signal: AbortSignal.timeout(4000)
+          signal: combineSignal(meta.signal, 4000)
         });
         if (apiRes.ok) {
           const results = await apiRes.json();
@@ -231,7 +182,7 @@ async function scrapeOnlineFilmek(meta) {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
           },
-          signal: AbortSignal.timeout(4000)
+          signal: combineSignal(meta.signal, 4000)
         });
         if (wpRes.ok) {
           const wpHtml = await wpRes.text();
@@ -277,14 +228,16 @@ async function scrapeOnlineFilmek(meta) {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
         },
-        signal: AbortSignal.timeout(5000)
+        signal: combineSignal(meta.signal, 5000)
       });
       if (!pageRes.ok) continue;
 
       const pageHtml = await pageRes.text();
+      let pageVerified = false;
       if (!meta.season) {
         const pageCheck = checkPageMetadata(pageHtml, meta);
         if (!pageCheck.match) continue;
+        pageVerified = pageCheck.verified === true;
       }
 
       // Resolve player options in parallel instead of sequentially
@@ -302,16 +255,17 @@ async function scrapeOnlineFilmek(meta) {
 
         // 1. Check if Videa embed -> decode to direct MP4
         if (embedUrl.includes('videa.hu')) {
-          const vSources = await resolveVideaEmbed(embedUrl);
+          const vSources = await resolveVideaEmbed(embedUrl, meta.signal);
           for (const vs of vSources) {
             const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
             streams.push({
               name: `[HU] OnlineFilmek (Videa) ${qualLabel}`,
-              title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen (Videa) • ${qualLabel} • Szinkron`,
+              title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen (Videa) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
               url: vs.url,
               quality: vs.height >= 1080 ? '1080p' : vs.height >= 720 ? '720p' : '480p',
               height: vs.height,
               source: 'onlinefilmek',
+              yearVerified: pageVerified,
               behaviorHints: { bingeGroup: `hu-onlinefilmek-videa-${qualLabel}` }
             });
           }
@@ -327,11 +281,12 @@ async function scrapeOnlineFilmek(meta) {
               const qualLabel = is.height >= 1080 ? '1080p FHD' : is.height >= 720 ? '720p HD' : `${is.height}p`;
               streams.push({
                 name: `[HU] OnlineFilmek (Indavideo) ${qualLabel}`,
-                title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen (Indavideo) • ${qualLabel} • Szinkron`,
+                title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen (Indavideo) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                 url: is.url,
                 quality: is.height >= 1080 ? '1080p' : is.height >= 720 ? '720p' : '480p',
                 height: is.height,
                 source: 'onlinefilmek',
+                yearVerified: pageVerified,
                 behaviorHints: { bingeGroup: `hu-onlinefilmek-indavideo-${qualLabel}` }
               });
             }
@@ -342,6 +297,7 @@ async function scrapeOnlineFilmek(meta) {
         // 3. Check if OK.ru embed -> decode to direct MP4/HLS
         if (embedUrl.includes('ok.ru/videoembed/') || embedUrl.includes('ok.ru/video/')) {
           const okStreams = await extractOkRuStreams(embedUrl, 'OnlineFilmek', meta);
+          for (const os of okStreams) os.yearVerified = pageVerified;
           streams.push(...okStreams);
           return;
         }
@@ -349,6 +305,7 @@ async function scrapeOnlineFilmek(meta) {
         // 3b. Check if VOE embed -> decode direct HLS/MP4 on Self-Host
         if (embedUrl.includes('voe.sx') || embedUrl.includes('voe.')) {
           const voeStreams = await extractVoeDirectStreams(embedUrl, 'OnlineFilmek', postTitle || hu, 'onlinefilmek');
+          for (const vs of voeStreams) vs.yearVerified = pageVerified;
           streams.push(...voeStreams);
           return;
         }
@@ -357,11 +314,12 @@ async function scrapeOnlineFilmek(meta) {
         if (embedUrl.includes('.mp4') || embedUrl.includes('.m3u8')) {
           streams.push({
             name: `[HU] OnlineFilmek 720p HD`,
-            title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen • 720p HD • Szinkron`,
+            title: `${postTitle || hu}\n🇭🇺 OnlineFilmekIngyen • 720p HD • 🔊 Nyelv ismeretlen`,
             url: embedUrl,
             quality: '720p',
             height: 720,
-            source: 'onlinefilmek'
+            source: 'onlinefilmek',
+            yearVerified: pageVerified
           });
         }
       }));

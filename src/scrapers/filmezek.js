@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 /**
  * Filmezek.com Scraper
  * Uses Filmezek's fast JSON autocomplete API (searchinput.php) and extracts Videa/OK.ru direct streams.
@@ -42,7 +43,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
 
     const res = await fetch(url, {
       headers: reqHeaders,
-      signal: AbortSignal.timeout(6000)
+      signal: combineSignal(mediaMeta?.signal, 6000)
     });
     if (!res.ok) return streams;
 
@@ -123,7 +124,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
       try {
         const hlsRes = await fetch(meta.ondemandHls, {
           headers: reqHeaders,
-          signal: AbortSignal.timeout(4500)
+          signal: combineSignal(mediaMeta?.signal, 4500)
         });
         if (hlsRes.ok) {
           const masterTxt = await hlsRes.text();
@@ -147,7 +148,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
             seenTrackHeights.add(tr.height);
             streams.push({
               name: `[HU] ${providerName} (OK.ru) ${tr.label}`,
-              title: `${meta.movie?.title || 'Magyar Stream'}\n🇭🇺 ${providerName} • OK.ru Fix ${tr.label} HLS${durTag} • Szinkron`,
+              title: `${meta.movie?.title || 'Magyar Stream'}\n🇭🇺 ${providerName} • OK.ru Fix ${tr.label} HLS${durTag} • 🔊 Nyelv ismeretlen`,
               url: tr.trackUrl,
               quality: tr.height >= 1080 ? '1080p' : tr.height >= 720 ? '720p' : '480p',
               height: tr.height,
@@ -167,7 +168,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
       try {
         const hlsRes = await fetch(meta.hlsManifestUrl, {
           headers: reqHeaders,
-          signal: AbortSignal.timeout(4500)
+          signal: combineSignal(mediaMeta?.signal, 4500)
         });
         if (hlsRes.ok) {
           const masterTxt = await hlsRes.text();
@@ -194,7 +195,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
             seenTrackHeights.add(tr.height);
             streams.push({
               name: `[HU] ${providerName} (OK.ru) ${tr.label}`,
-              title: `${meta.movie?.title || 'Magyar Stream'}\n🇭🇺 ${providerName} • OK.ru Fix ${tr.label} HLS${durTag} • Szinkron`,
+              title: `${meta.movie?.title || 'Magyar Stream'}\n🇭🇺 ${providerName} • OK.ru Fix ${tr.label} HLS${durTag} • 🔊 Nyelv ismeretlen`,
               url: tr.trackUrl,
               quality: tr.height >= 1080 ? '1080p' : tr.height >= 720 ? '720p' : '480p',
               height: tr.height,
@@ -218,7 +219,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
         seenTrackHeights.add(q.height);
         streams.push({
           name: `[HU] ${providerName} (OK.ru MP4) ${q.label}`,
-          title: `${meta.movie?.title || 'Magyar Stream'}\n🇭🇺 ${providerName} • OK.ru ${q.label} MP4${durTag} • Szinkron`,
+          title: `${meta.movie?.title || 'Magyar Stream'}\n🇭🇺 ${providerName} • OK.ru ${q.label} MP4${durTag} • 🔊 Nyelv ismeretlen`,
           url: v.url,
           quality: q.height >= 1080 ? '1080p' : q.height >= 720 ? '720p' : '480p',
           height: q.height,
@@ -239,7 +240,7 @@ async function extractOkRuStreams(embedUrl, providerName = 'Filmezek', mediaMeta
 /**
  * Extracts Videa streams from any Videa embed URL (supports both v= and f= formats)
  */
-async function resolveVideaEmbed(embedUrl) {
+async function resolveVideaEmbed(embedUrl, signal = null) {
   let clean = embedUrl.replace(/&amp;/g, '&');
   if (clean.startsWith('//')) clean = 'https:' + clean;
 
@@ -268,7 +269,7 @@ async function resolveVideaEmbed(embedUrl) {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         'Referer': 'https://filmezek.com/'
       },
-      signal: AbortSignal.timeout(5000)
+      signal: combineSignal(signal, 5000)
     });
     if (res.ok) {
       const html = await res.text();
@@ -308,7 +309,7 @@ async function scrapeFilmezek(meta) {
       const searchUrl = `https://filmezek.com/searchinput.php?searchType=1&term=${encodeURIComponent(term)}`;
       const res = await fetch(searchUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(5000)
+        signal: combineSignal(meta.signal, 5000)
       });
       if (!res.ok) continue;
 
@@ -344,16 +345,18 @@ async function scrapeFilmezek(meta) {
 
         const pageRes = await fetch(itemUrl, {
           headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-          signal: AbortSignal.timeout(6000)
+          signal: combineSignal(meta.signal, 6000)
         });
         if (!pageRes.ok) continue;
 
         const pageHtml = await pageRes.text();
 
         // Check IMDb ID and release year on detail page HTML
+        let pageVerified = false;
         if (!isSeries) {
           const pageCheck = checkPageMetadata(pageHtml, meta);
           if (!pageCheck.match) continue;
+          pageVerified = pageCheck.verified === true;
         }
 
         // Extract embed urls from data-url attributes and iframes
@@ -366,7 +369,7 @@ async function scrapeFilmezek(meta) {
         const okEmbeds = allEmbeds.filter(e => e.includes('ok.ru/videoembed/') || e.includes('ok.ru/video/')).slice(0, 5);
 
         const [videaResults, okResults] = await Promise.all([
-          Promise.all(videaEmbeds.map(embed => resolveVideaEmbed(embed).catch(() => []))),
+          Promise.all(videaEmbeds.map(embed => resolveVideaEmbed(embed, meta.signal).catch(() => []))),
           Promise.all(okEmbeds.map(embed => extractOkRuStreams(embed, 'Filmezek', meta).catch(() => [])))
         ]);
 
@@ -379,12 +382,12 @@ async function scrapeFilmezek(meta) {
             const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
             streams.push({
               name: `[HU] Filmezek (Videa) ${qualLabel}`,
-              title: `${matchingItem.MovieTitle}\n🇭🇺 Filmezek.com (Videa) • ${qualLabel} • Szinkron`,
+              title: `${matchingItem.MovieTitle}\n🇭🇺 Filmezek.com (Videa) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
               url: vs.url,
               quality: vs.height >= 1080 ? '1080p' : vs.height >= 720 ? '720p' : '480p',
               height: vs.height,
               source: 'filmezek',
-              yearVerified: true,
+              yearVerified: pageVerified,
               behaviorHints: { bingeGroup: `hu-filmezek-videa-${qualLabel}` }
             });
           }
@@ -394,7 +397,7 @@ async function scrapeFilmezek(meta) {
           for (const os of okStreams) {
             if (seenUrls.has(os.url)) continue;
             seenUrls.add(os.url);
-            os.yearVerified = true;
+            os.yearVerified = pageVerified;
             streams.push(os);
           }
         }

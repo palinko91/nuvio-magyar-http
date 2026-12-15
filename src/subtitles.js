@@ -20,7 +20,10 @@ function setBoundedCache(map, key, val) {
 /**
  * Resolves a `tmdb:<id>` (optional `:season:episode`) identifier into an IMDb `tt...` identifier.
  */
-async function resolveImdbIdForSubtitles(type, rawId) {
+const { combineSignal } = require('./utils/deadline');
+const { subtitlesLimiter } = require('./utils/limiter');
+
+async function resolveImdbIdForSubtitles(type, rawId, signal = null) {
   const clean = String(rawId || '').trim();
   if (clean.startsWith('tt')) return clean;
   if (!clean.startsWith('tmdb:')) return null;
@@ -37,7 +40,7 @@ async function resolveImdbIdForSubtitles(type, rawId) {
     const kind = type === 'series' ? 'tv' : 'movie';
     try {
       const url = `https://api.themoviedb.org/3/${kind}/${tmdbNum}/external_ids?api_key=${TMDB_API_KEY}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+      const res = await fetch(url, { signal: combineSignal(signal, 3000) });
       if (res.ok) {
         const data = await res.json();
         if (data?.imdb_id && String(data.imdb_id).startsWith('tt')) {
@@ -57,7 +60,8 @@ async function resolveImdbIdForSubtitles(type, rawId) {
  * @param {string} rawId IMDb (`tt...` or `tt...:S:E`) or TMDB (`tmdb:...`) ID
  * @returns {Promise<Array>} Normalized Hungarian subtitle objects
  */
-async function getSubtitles(type, rawId) {
+async function getSubtitles(type, rawId, opts = {}) {
+  const callerSignal = opts && opts.signal ? opts.signal : null;
   let cleanId = String(rawId || '').replace(/\.json$/i, '').trim();
   try {
     cleanId = decodeURIComponent(cleanId);
@@ -71,7 +75,19 @@ async function getSubtitles(type, rawId) {
     return cached.subtitles;
   }
 
-  const targetId = await resolveImdbIdForSubtitles(stremioType, cleanId);
+  // Phase 10 (D1/D2): bounded concurrency inside the loader (cache
+  // hits above never consume a slot); overload propagates so the HTTP
+  // layer can degrade to {subtitles:[]} + Retry-After. No inflight
+  // dedup exists here, so the caller's own signal is safe to thread.
+  let releaseSubtitles = null;
+  try {
+    releaseSubtitles = await subtitlesLimiter.acquire({ signal: callerSignal });
+  } catch (e) {
+    if (callerSignal && callerSignal.aborted) return [];
+    throw e;
+  }
+  try {
+  const targetId = await resolveImdbIdForSubtitles(stremioType, cleanId, callerSignal);
   if (!targetId || !targetId.startsWith('tt')) {
     return [];
   }
@@ -83,7 +99,7 @@ async function getSubtitles(type, rawId) {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         Accept: 'application/json'
       },
-      signal: AbortSignal.timeout(4500)
+      signal: combineSignal(callerSignal, 4500)
     });
     if (!res.ok) return [];
 
@@ -112,6 +128,9 @@ async function getSubtitles(type, rawId) {
     return hunSubtitles;
   } catch {
     return [];
+  }
+  } finally {
+    if (releaseSubtitles) { try { releaseSubtitles(); } catch {} }
   }
 }
 

@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 /**
  * Indavideo.hu Scraper
  * Extracts direct MP4 streams with authenticated CDN tokens from Indavideo.
@@ -144,7 +145,7 @@ async function scrapeIndavideo(meta) {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
           },
-          signal: AbortSignal.timeout(4000)
+          signal: combineSignal(meta.signal, 4000)
         });
         return res.ok ? await res.text() : '';
       } catch {
@@ -170,7 +171,7 @@ async function scrapeIndavideo(meta) {
     try {
       const pageRes = await fetch(videoPageUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(4000)
+        signal: combineSignal(meta.signal, 4000)
       });
       if (!pageRes.ok) return;
 

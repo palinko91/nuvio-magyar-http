@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 /**
  * HDMozi.hu Scraper with RPM Stream Integration
  * Ported from Thsandorh/Hd-mozi-scraper (MIT License)
@@ -307,14 +308,14 @@ async function extractRpmIdFromDooPlayer(hdmoziUrl, html) {
   }
 }
 
-async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null) {
+async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null, verifiedOut = null) {
   try {
     const response = await fetch(hdmoziUrl, {
       headers: {
         'User-Agent': HDMOZI_UA,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8'
       },
-      signal: AbortSignal.timeout(4500)
+      signal: combineSignal(meta?.signal, 4500)
     });
 
     if (!response.ok) {
@@ -329,9 +330,9 @@ async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null) {
           const noYearUrl = `${HDMOZI_BASE}/episodes/${slugNoYear}-${season}x${episode}/`;
           const noYearResp = await fetch(noYearUrl, {
             headers: { 'User-Agent': HDMOZI_UA },
-            signal: AbortSignal.timeout(3500)
+            signal: combineSignal(meta?.signal, 3500)
           });
-          if (noYearResp.ok) return await extractRpmIdFromHdmozi(noYearUrl, meta);
+          if (noYearResp.ok) return await extractRpmIdFromHdmozi(noYearUrl, meta, verifiedOut);
         }
       }
       return null;
@@ -343,6 +344,7 @@ async function extractRpmIdFromHdmozi(hdmoziUrl, meta = null) {
     if (meta && !meta.season) {
       const pageCheck = checkPageMetadata(html, meta);
       if (!pageCheck.match) return null;
+      if (verifiedOut) verifiedOut.verified = pageCheck.verified === true;
     }
 
     // 1) Direct iframe src match
@@ -405,7 +407,9 @@ async function scrapeHDMozi(meta) {
       return streams;
     }
 
-    const rpmId = await extractRpmIdFromHdmozi(hdmoziUrl, meta);
+    const verifiedOut = { verified: false };
+    const rpmId = await extractRpmIdFromHdmozi(hdmoziUrl, meta, verifiedOut);
+    const pageVerified = verifiedOut.verified === true;
     if (!rpmId) {
       if (getHdmoziStatus().code === 'ok') setHdmoziStatus('no_results');
       return streams;
@@ -421,13 +425,13 @@ async function scrapeHDMozi(meta) {
         const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
         streams.push({
           name: `[HU] HDMozi ${qualLabel}`,
-          title: `${title} [${qualLabel}]\n🇭🇺 HDMozi (Videa) • ${qualLabel} • Szinkron`,
+          title: `${title} [${qualLabel}]\n🇭🇺 HDMozi (Videa) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
           url: vs.url,
           playerUrl: vs.url,
           quality: vs.height >= 1080 ? '1080p' : vs.height >= 720 ? '720p' : '480p',
           height: vs.height,
           source: 'hdmozi',
-          yearVerified: true,
+          yearVerified: pageVerified,
           behaviorHints: { bingeGroup: `hu-hdmozi-${qualLabel}` }
         });
       }
@@ -457,13 +461,13 @@ async function scrapeHDMozi(meta) {
 
       streams.push({
         name: `[HU] HDMozi ${qualBadge}`,
-        title: `${title} [${qualBadge}]\n🇭🇺 HDMozi / RPM • ${qualBadge} • Szinkron • Közvetlen HLS`,
+        title: `${title} [${qualBadge}]\n🇭🇺 HDMozi / RPM • ${qualBadge} • 🔊 Nyelv ismeretlen • Közvetlen HLS`,
         url: s.url,
         playerUrl: s.url,
         quality: height >= 1080 ? '1080p' : '720p',
         height: height,
         source: 'hdmozi',
-        yearVerified: true,
+        yearVerified: pageVerified,
         behaviorHints: { bingeGroup: `hu-hdmozi-${qualBadge}` }
       });
     }

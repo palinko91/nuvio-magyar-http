@@ -1,3 +1,4 @@
+const { combineSignal } = require('../utils/deadline');
 const {
   extractVideaStreams,
   isTitleMatch,
@@ -38,7 +39,7 @@ async function scrapeVideakid(meta) {
       const searchUrl = `https://videakid.hu/kereses/${encodeURIComponent(q)}`;
       const r = await fetch(searchUrl, {
         headers: { 'User-Agent': UA, Referer: 'https://videakid.hu/' },
-        signal: AbortSignal.timeout(6000)
+        signal: combineSignal(meta.signal, 6000)
       });
       if (!r.ok) return;
       const html = await r.text();

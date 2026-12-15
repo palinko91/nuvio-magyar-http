@@ -1,6 +1,8 @@
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const { unpackPacker, decodeVoePayload, resolveRpmStream, probeHlsHeight } = require('./crypto_decoders');
 const { extractVideaStreams, extractIndavideoStreams } = require('./videa_indavideo');
+const { combineSignal } = require('./deadline');
+const { safeFetchText } = require('./safeFetch');
 
 /**
  * Universal Direct HTTP Stream Unpacker for Hungarian Aggregators
@@ -52,23 +54,24 @@ function parseDtubeMasterPlaylist(text, baseUrl) {
       const uri = (lines[i + 1] || '').trim();
       if (!uri || uri.startsWith('#')) continue;
       let height = 0;
+      let heightSource = 'none';
       const resMatch = attrs.match(/RESOLUTION=\d+x(\d+)/i);
-      if (resMatch) height = parseInt(resMatch[1], 10) || 0;
+      if (resMatch) { height = parseInt(resMatch[1], 10) || 0; if (height) heightSource = 'probe'; }
       if (!height) {
         const qMatch = uri.match(/(\d{3,4})p/i);
-        if (qMatch) height = parseInt(qMatch[1], 10) || 0;
+        if (qMatch) { height = parseInt(qMatch[1], 10) || 0; if (height) heightSource = 'filename'; }
       }
       let absUrl = uri;
       try {
         absUrl = new URL(uri, baseUrl).href;
       } catch {}
-      out.push({ url: absUrl, height });
+      out.push({ url: absUrl, height, heightSource });
     }
   } catch {}
   return out;
 }
 
-async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', clientIp = null) {
+async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', clientIp = null, signal = null) {
   const streams = [];
   try {
     let urlObj;
@@ -93,7 +96,7 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
       try {
         const capRes = await fetch(`https://api.d.tube/videos/${uuid}/captions`, {
           headers: { 'User-Agent': UA, Referer: 'https://play.d.tube/' },
-          signal: AbortSignal.timeout(4000)
+          signal: combineSignal(signal, 4000)
         });
         if (!capRes.ok) return false;
         const capJson = await capRes.json();
@@ -109,7 +112,7 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
     for (const gw of DTUBE_GATEWAYS) {
       try {
         const masterUrl = `${gw}/videos/${uuid}/master.m3u8`;
-        const res = await fetch(masterUrl, { headers, signal: AbortSignal.timeout(6000) });
+        const res = await fetch(masterUrl, { headers, signal: combineSignal(signal, 6000) });
         if (res.ok) {
           const txt = await res.text();
           if (txt && txt.includes('#EXTM3U')) {
@@ -155,6 +158,8 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
         playerUrl: String(embedUrl).trim(),
         quality: qStr,
         height: h,
+        heightSource: v.heightSource || (h > 0 ? 'probe' : 'none'),
+        huEvidence: 'none',
         isHls: true,
         hoster: 'DTube',
         headers,
@@ -168,7 +173,7 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
   return streams;
 }
 
-async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '', clientIp = null) {
+async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '', clientIp = null, signal = null) {
   const streams = [];
   try {
     let url = embedUrl;
@@ -178,16 +183,15 @@ async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '
     } else if (url.includes('/embed-')) {
       url = url.replace(/https?:\/\/[^/]+/, 'https://vidmoly.biz');
     }
-    const huIp = clientIp || '185.112.156.1';
-    const res = await fetch(url, {
+    // Phase 11G: migrated to safeFetch (pinned, manual redirects, caps).
+    // Fabricated/caller XFF-family headers are gone — the boundary
+    // strips them; clientIp is retained only for signature compatibility.
+    const res = await safeFetchText(url, {
       headers: {
         'User-Agent': UA,
-        Referer: 'https://vidmoly.biz/',
-        'X-Forwarded-For': huIp,
-        'Client-IP': huIp,
-        'X-Real-IP': huIp
+        Referer: 'https://vidmoly.biz/'
       },
-      signal: AbortSignal.timeout(6000)
+      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024
     });
     if (!res.ok) return streams;
     const html = await res.text();
@@ -199,13 +203,26 @@ async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '
         Origin: 'https://vidmoly.biz',
         'User-Agent': UA
       };
+      // Phase 9 (E4): Vidmoly's server is journal-confirmed dead (real and
+      // bogus IDs return identical 404 shells). A planted .m3u8 string in
+      // a shell must never pass: require the playlist itself to fetch as
+      // an HLS master before emitting anything.
+      try {
+        const plRes = await safeFetchText(m3u8[1], { headers: reqHeaders, signal, timeoutMs: 4000, maxBytes: 1024 * 1024 });
+        if (!plRes.ok) return streams;
+        const plText = await plRes.text();
+        if (!String(plText || '').trimStart().startsWith('#EXTM3U')) return streams;
+      } catch { return streams; }
       streams.push({
-        name: `🇭🇺 ${sourceLabel}\n1080p HLS`,
-        title: `🎬 ${customTitle || sourceLabel}\n📺 1080p HLS (m3u8) • 🔊 Magyar • 🌐 Vidmoly Direct`,
+        name: `🇭🇺 ${sourceLabel}\nHLS`,
+        title: `🎬 ${customTitle || sourceLabel}\n📺 HLS (m3u8) • 🔊 Nyelv ismeretlen • 🌐 Vidmoly Direct`,
         url: m3u8[1],
         playerUrl: url,
-        quality: '1080p',
-        height: 1080,
+        quality: 'HLS',
+        height: 0,
+        heightSource: 'none',
+        huEvidence: 'none',
+        hlsVerified: false,
         isHls: true,
         hoster: 'Vidmoly',
         headers: reqHeaders,
@@ -219,10 +236,77 @@ async function extractVidmoly(embedUrl, sourceLabel = 'Vidmoly', customTitle = '
   return streams;
 }
 
-async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clientIp = null) {
+/**
+ * VOE mirror/redirect policy (Phase 11E, offline audit — no live change
+ * to discovery): every VOE page fetch validates scheme/host BEFORE
+ * sending. HTTPS only, no URL credentials, no non-default ports, no
+ * private/loopback/link-local hosts. HTTP redirects are followed
+ * manually (max 3) and JS-redirect (window.location) targets may only
+ * go to the same host, a voe.* / voe-* host, or the single in-tree
+ * established mirror `susanexpectcare.com` (exact host; present in this
+ * codebase's dispatcher/slug logic long before Phase 11). The
+ * `allisonargueworker.com` domain observed in Phase 11D is NOT trusted
+ * (zero in-tree evidence) and stays blocked. No fabricated or
+ * caller-forwarded IP-identity headers (X-Forwarded-For / Client-IP /
+ * X-Real-IP / Forwarded) are ever sent on the VOE path; `clientIp` is
+ * retained in the signature for caller compatibility only.
+ */
+const VOE_ESTABLISHED_MIRROR_HOSTS = new Set(['susanexpectcare.com']);
+const VOE_MAX_HTTP_REDIRECTS = 3;
+
+function voeIsPrivateHost(host) {
+  return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(String(host || ''));
+}
+
+function voeParseHop(rawUrl, baseUrl) {
+  let u;
+  try { u = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  if (u.port && u.port !== '443') return null;
+  const host = u.hostname.toLowerCase();
+  if (!host || voeIsPrivateHost(host)) return null;
+  return u;
+}
+
+function voeHostAllowed(host, sameHost = null) {
+  const h = String(host || '').toLowerCase();
+  if (sameHost && h === String(sameHost).toLowerCase()) return true;
+  if (VOE_ESTABLISHED_MIRROR_HOSTS.has(h)) return true;
+  return /(^|\.)voe\./.test(h) || /(^|\.)voe-/.test(h);
+}
+
+/** Validated fetch for VOE pages: manual redirects, max bounded hops. Returns Response or null. */
+async function voeFetchValidated(startUrl, headers, signal, timeoutMs = 5000) {
+  let current = voeParseHop(startUrl, null);
+  if (!current) return null;
+  for (let hop = 0; hop <= VOE_MAX_HTTP_REDIRECTS; hop++) {
+    const res = await fetch(current.href, {
+      headers,
+      redirect: 'manual',
+      signal: combineSignal(signal, timeoutMs),
+    });
+    const status = res && typeof res.status === 'number' ? res.status : (res && res.ok ? 200 : 0);
+    if (status >= 300 && status < 400) {
+      const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
+      try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch {}
+      if (!loc || hop === VOE_MAX_HTTP_REDIRECTS) return null;
+      const next = voeParseHop(loc, current.href);
+      if (!next || !voeHostAllowed(next.hostname, current.hostname)) return null;
+      current = next;
+      continue;
+    }
+    return res;
+  }
+  return null;
+}
+
+async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clientIp = null, signal = null) {
   const streams = [];
   try {
-    const huIp = clientIp || '185.112.156.1';
+    // Phase 11E: clientIp is intentionally NOT used to mint identity
+    // headers. Fabricated/default and caller-forwarded XFF-family
+    // headers were removed from the whole VOE request path.
     let currentUrl = embedUrl;
 
     const slugMatch = currentUrl.match(/(?:voe\.[a-z]+|susanexpectcare\.com)\/(?:e\/|d\/)?([a-zA-Z0-9]+)/i);
@@ -230,17 +314,11 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
 
     let html = '';
     try {
-      const res = await fetch(currentUrl, {
-        headers: {
-          'User-Agent': UA,
-          Referer: 'https://voe.sx/',
-          'X-Forwarded-For': huIp,
-          'Client-IP': huIp,
-          'X-Real-IP': huIp
-        },
-        signal: AbortSignal.timeout(5000)
-      });
-      if (res.ok) {
+      const res = await voeFetchValidated(currentUrl, {
+        'User-Agent': UA,
+        Referer: 'https://voe.sx/'
+      }, signal, 5000);
+      if (res && res.ok) {
         html = await res.text();
       }
     } catch (e) {}
@@ -250,17 +328,11 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
     if ((!html || html.includes('DDoS-Guard') || html.includes('ddos-guard') || html.length < 2000) && slug) {
       try {
         const mirrorUrl = `https://susanexpectcare.com/${slug}`;
-        const mirrorRes = await fetch(mirrorUrl, {
-          headers: {
-            'User-Agent': UA,
-            Referer: 'https://voe.sx/',
-            'X-Forwarded-For': huIp,
-            'Client-IP': huIp,
-            'X-Real-IP': huIp
-          },
-          signal: AbortSignal.timeout(5000)
-        });
-        if (mirrorRes.ok) {
+        const mirrorRes = await voeFetchValidated(mirrorUrl, {
+          'User-Agent': UA,
+          Referer: 'https://voe.sx/'
+        }, signal, 5000);
+        if (mirrorRes && mirrorRes.ok) {
           const mirrorHtml = await mirrorRes.text();
           if (mirrorHtml.includes('<script type="application/json">') || mirrorHtml.includes('hls')) {
             currentUrl = mirrorUrl;
@@ -270,22 +342,25 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
       } catch (e) {}
     }
 
-    // Follow JS window.location.href redirect used by VOE mirror domains
+    // Follow JS window.location.href redirect used by VOE mirror domains.
+    // Phase 11E: the extracted target is untrusted input — validate it
+    // (https, no credentials/ports/private hosts, voe-family/same-host/
+    // established mirror only) BEFORE fetching; no JS is executed.
     const jsRedirect = html.match(/window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
     if (jsRedirect && !html.includes('<script type="application/json">')) {
-      currentUrl = jsRedirect[1];
-      try {
-        html = await fetch(currentUrl, {
-          headers: {
+      const jsTarget = voeParseHop(jsRedirect[1], null);
+      let currentHost = null;
+      try { currentHost = new URL(currentUrl).hostname.toLowerCase(); } catch {}
+      if (jsTarget && voeHostAllowed(jsTarget.hostname, currentHost)) {
+        currentUrl = jsTarget.href;
+        try {
+          const jsRes = await voeFetchValidated(currentUrl, {
             'User-Agent': UA,
-            Referer: embedUrl,
-            'X-Forwarded-For': huIp,
-            'Client-IP': huIp,
-            'X-Real-IP': huIp
-          },
-          signal: AbortSignal.timeout(5000)
-        }).then((r) => r.text());
-      } catch (e) {}
+            Referer: embedUrl
+          }, signal, 5000);
+          if (jsRes) html = await jsRes.text();
+        } catch (e) {}
+      }
     }
 
     const origin = new URL(currentUrl).origin;
@@ -298,18 +373,28 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
       if (data) {
         const mp4Url = data.direct_access_url && data.direct_access_url.startsWith('http') ? data.direct_access_url : null;
         let hlsHeight = 0;
-        if (data.source && data.source.startsWith('http') && mp4Url && typeof probeHlsHeight === 'function') {
-          hlsHeight = await probeHlsHeight(data.source, headers);
+        // Phase 11E: only probe public https sources (never private/
+        // credentialed URLs from an untrusted payload). Probe failure
+        // stays non-fatal (height 0 / 'none').
+        let probeUrl = null;
+        try {
+          const pu = new URL(data.source);
+          if (pu.protocol === 'https:' && !pu.username && !pu.password && !voeIsPrivateHost(pu.hostname.toLowerCase())) probeUrl = pu.href;
+        } catch {}
+        if (probeUrl && mp4Url && typeof probeHlsHeight === 'function') {
+          hlsHeight = await probeHlsHeight(probeUrl, headers, 2500, signal);
         }
         if (data.source && data.source.startsWith('http')) {
           const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
           streams.push({
             name: `🇭🇺 ${sourceLabel}\n${label} HLS`,
-            title: `🎬 ${customTitle || sourceLabel}\n📺 ${label} HLS (m3u8) • 🔊 Magyar • 🌐 VOE Direct`,
+            title: `🎬 ${customTitle || sourceLabel}\n📺 ${label} HLS (m3u8) • 🔊 Nyelv ismeretlen • 🌐 VOE Direct`,
             url: data.source,
             playerUrl: currentUrl,
             quality: label,
             height: hlsHeight,
+            heightSource: hlsHeight > 0 ? 'probe' : 'none',
+            huEvidence: 'none',
             hlsVerified: hlsHeight > 0,
             isHls: true,
             hoster: 'VOE',
@@ -321,14 +406,17 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
           });
         }
         if (mp4Url) {
-          const mp4Height = hlsHeight || 720;
+          const mp4Height = hlsHeight;
+          const mp4Label = mp4Height > 0 ? `${mp4Height}p MP4` : 'MP4';
           streams.push({
-            name: `🇭🇺 ${sourceLabel}\n${mp4Height}p MP4`,
-            title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Magyar • 🌐 VOE Direct`,
+            name: `🇭🇺 ${sourceLabel}\n${mp4Label}`,
+            title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen • 🌐 VOE Direct`,
             url: mp4Url,
             playerUrl: currentUrl,
-            quality: `${mp4Height}p`,
+            quality: mp4Height > 0 ? `${mp4Height}p` : 'MP4',
             height: mp4Height,
+            heightSource: mp4Height > 0 ? 'probe' : 'none',
+            huEvidence: 'none',
             isHls: false,
             hoster: 'VOE',
             headers,
@@ -351,10 +439,14 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
         }
         if (u.startsWith('http')) {
           streams.push({
-            name: `🇭🇺 ${sourceLabel}\nHD HLS`,
-            title: `🎬 ${customTitle || sourceLabel}\n📺 HD HLS • 🔊 Magyar • 🌐 VOE Direct`,
+            name: `🇭🇺 ${sourceLabel}\nHLS`,
+            title: `🎬 ${customTitle || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 VOE Direct`,
             url: u,
-            quality: 1080,
+            quality: 'HLS',
+            height: 0,
+            heightSource: 'none',
+            huEvidence: 'none',
+            hlsVerified: false,
             isHls: true,
             headers
           });
@@ -365,12 +457,12 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
   return streams;
 }
 
-async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle = '', hostName = 'Hoster') {
+async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle = '', hostName = 'Hoster', signal = null) {
   const streams = [];
   try {
     const r = await fetch(embedUrl, {
       headers: { 'User-Agent': UA, Referer: embedUrl },
-      signal: AbortSignal.timeout(6000)
+      signal: combineSignal(signal, 6000)
     });
     if (!r.ok) return streams;
     const html = await r.text();
@@ -385,10 +477,14 @@ async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle
       if (seen.has(u)) continue;
       seen.add(u);
       streams.push({
-        name: `🇭🇺 ${sourceLabel}\n1080p`,
-        title: `🎬 ${customTitle || sourceLabel}\n📺 HD HLS • 🔊 Magyar • 🌐 ${hostName}`,
+        name: `🇭🇺 ${sourceLabel}\nHLS`,
+        title: `🎬 ${customTitle || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 ${hostName}`,
         url: u,
-        quality: 1080,
+        quality: 'HLS',
+        height: 0,
+        heightSource: 'none',
+        huEvidence: 'none',
+        hlsVerified: false,
         isHls: true,
         headers
       });
@@ -401,10 +497,13 @@ async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle
         if (seen.has(u) || u.includes('Big_Buck_Bunny')) continue;
         seen.add(u);
         streams.push({
-          name: `🇭🇺 ${sourceLabel}\n720p`,
-          title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Magyar • 🌐 ${hostName}`,
+          name: `🇭🇺 ${sourceLabel}\nMP4`,
+          title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen • 🌐 ${hostName}`,
           url: u,
-          quality: 720,
+          quality: 'MP4',
+          height: 0,
+          heightSource: 'none',
+          huEvidence: 'none',
           headers
         });
       }
@@ -413,13 +512,13 @@ async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle
   return streams;
 }
 
-async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '') {
+async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '', signal = null) {
   const streams = [];
   try {
     const url = embedUrl.startsWith('//') ? 'https:' + embedUrl : embedUrl;
     const html = await fetch(url, {
       headers: { 'User-Agent': UA, Referer: 'https://ok.ru/' },
-      signal: AbortSignal.timeout(6000)
+      signal: combineSignal(signal, 6000)
     }).then((r) => r.text());
 
     const optsMatch = html.match(/data-options="([^"]+)"/i);
@@ -439,26 +538,33 @@ async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '') {
     if (Array.isArray(meta.videos)) {
       for (const v of meta.videos) {
         if (!v.url) continue;
-        const height = qMap[v.name] || 480;
+        const declared = qMap[v.name] || 0;
         streams.push({
-          name: `🇭🇺 ${sourceLabel}\n${height}p`,
-          title: `🎬 ${customTitle || meta.movie?.title || sourceLabel}\n📺 ${height}p MP4 • 🔊 Magyar • 🌐 OK.ru Direct`,
+          name: `🇭🇺 ${sourceLabel}\n${declared ? `${declared}p` : 'MP4'}`,
+          title: `🎬 ${customTitle || meta.movie?.title || sourceLabel}\n📺 ${declared ? `${declared}p` : ''} MP4 • 🔊 Nyelv ismeretlen • 🌐 OK.ru Direct`,
           url: v.url,
-          quality: height,
+          quality: declared,
+          height: declared,
+          heightSource: declared ? 'declared' : 'none',
+          huEvidence: 'none',
           headers
         });
       }
     } else if (meta.hlsManifestUrl) {
       streams.push({
-        name: `🇭🇺 ${sourceLabel}\nHD HLS`,
-        title: `🎬 ${customTitle || meta.movie?.title || sourceLabel}\n📺 HD HLS • 🔊 Magyar • 🌐 OK.ru Direct`,
+        name: `🇭🇺 ${sourceLabel}\nHLS`,
+        title: `🎬 ${customTitle || meta.movie?.title || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 OK.ru Direct`,
         url: meta.hlsManifestUrl,
-        quality: 1080,
+        quality: 'HLS',
+        height: 0,
+        heightSource: 'none',
+        huEvidence: 'none',
+        hlsVerified: false,
         isHls: true,
         headers
       });
     }
-    streams.sort((a, b) => b.quality - a.quality);
+    streams.sort((a, b) => (Number(b.quality) || 0) - (Number(a.quality) || 0));
   } catch {}
   return streams;
 }
@@ -467,7 +573,7 @@ async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '') {
  * Main dispatcher: Given any embed URL found on a Hungarian streaming site,
  * attempts to resolve direct HTTP streams (`.m3u8` / `.mp4`).
  */
-async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '', clientIp = null, hostUrl = null) {
+async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '', clientIp = null, hostUrl = null, signal = null) {
   if (!rawUrl || typeof rawUrl !== 'string') return [];
   let url = rawUrl.trim();
   if (url.startsWith('//')) url = 'https:' + url;
@@ -476,24 +582,28 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   const lower = url.toLowerCase();
 
   if (lower.includes('videa.hu') || lower.includes('videakid.hu')) {
-    return extractVideaStreams(url, sourceLabel, customTitle);
+    return extractVideaStreams(url, sourceLabel, customTitle, signal);
   }
   if (lower.includes('indavideo.hu')) {
-    return extractIndavideoStreams(url, sourceLabel, customTitle);
+    return extractIndavideoStreams(url, sourceLabel, customTitle, signal);
   }
   if (lower.includes('play.d.tube')) {
-    const dtubeStreams = await extractDtube(url, sourceLabel, customTitle, clientIp);
+    const dtubeStreams = await extractDtube(url, sourceLabel, customTitle, clientIp, signal);
     if (dtubeStreams && dtubeStreams.length > 0) return dtubeStreams;
     return [];
   }
   if (lower.includes('rpmstream') || lower.includes('rpmvid') || lower.includes('rpmhub') || lower.includes('rpmshare')) {
-    const rpm = await resolveRpmStream(url);
+    const rpm = await resolveRpmStream(url, undefined, signal);
     if (rpm) {
       return [{
-        name: `🇭🇺 ${sourceLabel}\n1080p`,
-        title: `🎬 ${customTitle || rpm.title || sourceLabel}\n📺 1080p HLS • 🔊 Magyar • 🌐 RPM Direct`,
+        name: `🇭🇺 ${sourceLabel}\nHLS`,
+        title: `🎬 ${customTitle || rpm.title || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 RPM Direct`,
         url: rpm.url,
-        quality: 1080,
+        quality: 'HLS',
+        height: 0,
+        heightSource: 'none',
+        huEvidence: 'none',
+        hlsVerified: false,
         isHls: true,
         headers: rpm.headers
       }];
@@ -529,14 +639,14 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     lower.includes('greys')
   );
   if (isVoeCandidate) {
-    const voeStreams = await extractVoe(url, sourceLabel, customTitle, clientIp);
+    const voeStreams = await extractVoe(url, sourceLabel, customTitle, clientIp, signal);
     if (voeStreams && voeStreams.length > 0) return voeStreams;
   }
   if (lower.includes('ok.ru') || lower.includes('odnoklassniki.ru')) {
-    return extractOkRu(url, sourceLabel, customTitle);
+    return extractOkRu(url, sourceLabel, customTitle, signal);
   }
   if (lower.includes('vidmoly')) {
-    const vidmolyStreams = await extractVidmoly(url, sourceLabel, customTitle, clientIp);
+    const vidmolyStreams = await extractVidmoly(url, sourceLabel, customTitle, clientIp, signal);
     if (vidmolyStreams.length > 0) return vidmolyStreams;
   }
   // Bigwarp (bigwarp.pro) is explicitly unsupported: the watch page's sole
@@ -559,23 +669,27 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     lower.includes('supervideo')
   ) {
     const hostDomain = new URL(url).hostname.replace(/^www\./, '');
-    return extractPackerHoster(url, sourceLabel, customTitle, hostDomain);
+    return extractPackerHoster(url, sourceLabel, customTitle, hostDomain, signal);
   }
 
   // Direct .m3u8 or .mp4 URL
   if (/\.m3u8(\?|$)/i.test(lower)) {
     const origin = new URL(url).origin;
     return [{
-      name: `🇭🇺 ${sourceLabel}\nHD HLS`,
-      title: `🎬 ${customTitle || sourceLabel}\n📺 HLS Stream • 🔊 Magyar`,
+      name: `🇭🇺 ${sourceLabel}\nHLS`,
+      title: `🎬 ${customTitle || sourceLabel}\n📺 HLS Stream • 🔊 Nyelv ismeretlen`,
       url,
-      quality: 1080,
+      quality: 'HLS',
+      height: 0,
+      heightSource: 'none',
+      huEvidence: 'none',
+      hlsVerified: false,
       isHls: true,
       headers: { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA }
     }];
   }
   const { resolveExtraNetMoziHoster } = require('./netmozi_hosters');
-  const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle, hostUrl);
+  const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle, hostUrl, signal);
   if (extraStreams !== null) {
     return extraStreams;
   }
@@ -584,12 +698,14 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     const origin = new URL(url).origin;
     const reqHeaders = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
     return [{
-      name: `🇭🇺 ${sourceLabel}\n720p MP4`,
-      title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Magyar`,
+      name: `🇭🇺 ${sourceLabel}\nMP4`,
+      title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen`,
       url,
       playerUrl: url,
-      quality: '720p',
-      height: 720,
+      quality: 'MP4',
+      height: 0,
+      heightSource: 'none',
+      huEvidence: 'none',
       isHls: false,
       headers: reqHeaders,
       behaviorHints: {
@@ -602,7 +718,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   // Smart fallback: check if unknown URL might be an unlisted VOE mirror
   if (/^https?:\/\/[^/]+\/(?:[a-zA-Z0-9]{8,20}|e\/[a-zA-Z0-9]+|d\/[a-zA-Z0-9]+)\/?$/.test(url)) {
     try {
-      const voeFallback = await extractVoe(url, sourceLabel, customTitle, clientIp);
+      const voeFallback = await extractVoe(url, sourceLabel, customTitle, clientIp, signal);
       if (voeFallback && voeFallback.length > 0) return voeFallback;
     } catch (e) {}
   }

@@ -1,4 +1,10 @@
 const { getMediaMeta } = require('./utils/meta');
+const { combineSignal, remainingMs } = require('./utils/deadline');
+const { vodScrapeLimiter, liveLimiter, getProviderLimiter, allLimiterStats } = require('./utils/limiter');
+// Overall-deadline accounting (Phase 4): the pre-scrape metadata phase gets
+// this budget (the Cinemeta fetch constant, meta.js) so cold metadata can
+// never starve the provider races of their full fast+slow budgets.
+const META_BUDGET_MS = 4500;
 const { searchCatalog, getMeta, HUNGARIAN_CLASSIC_SERIES_IDS } = require('./catalog');
 const { CATALOG_DEFINITIONS, getEnabledManifestCatalogs } = require('./catalogs');
 const { scrapeVidea } = require('./scrapers/videa');
@@ -68,6 +74,51 @@ const DEFAULT_RENDER_MIGRATION_URL = '';
 const DEFAULT_CDN_PUBLIC_BASE = 'https://cdn.jsdelivr.net/gh/Player798xy/nuvio-magyar-http@main/public';
 const VOD_STREAM_CACHE = new Map();
 const INFLIGHT_VOD_SCRAPES = new Map();
+// Phase 10 (D2/D3/D1): refcounted in-flight entries. The scrape's
+// overall AbortController lives on the entry (scrape-owned, never one
+// HTTP request); each attached caller (creator + joiners) holds a ref
+// and the scrape is cancelled only when refs reach zero unsettled.
+const VOD_INFLIGHT_ENTRIES = new Map();
+const ENTRY_ABORTED = Symbol('vod-entry-aborted');
+function createVodEntry(key) {
+  const entry = { key, ctrl: new AbortController(), refs: 0, settled: false, cancelled: false, promise: null };
+  VOD_INFLIGHT_ENTRIES.set(key, entry);
+  return entry;
+}
+function attachVodEntry(entry, signal) {
+  entry.refs++;
+  let detached = false;
+  let onAbort = null;
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    entry.refs--;
+    if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+    if (entry.refs <= 0 && !entry.settled) {
+      entry.cancelled = true;
+      try { entry.ctrl.abort(); } catch {}
+    }
+  };
+  if (signal) {
+    if (signal.aborted) detach();
+    else { onAbort = () => detach(); signal.addEventListener('abort', onAbort, { once: true }); }
+  }
+  return detach;
+}
+function finishVodEntry(entry) {
+  if (!entry || entry.settled) return;
+  entry.settled = true;
+  if (entry.promise && INFLIGHT_VOD_SCRAPES.get(entry.key) === entry.promise) INFLIGHT_VOD_SCRAPES.delete(entry.key);
+  if (VOD_INFLIGHT_ENTRIES.get(entry.key) === entry) VOD_INFLIGHT_ENTRIES.delete(entry.key);
+}
+async function raceVodEntry(entry, signal) {
+  if (!signal) return entry.promise;
+  if (signal.aborted) return ENTRY_ABORTED;
+  let onAbort = null;
+  const abortedP = new Promise(res => { onAbort = () => res(ENTRY_ABORTED); signal.addEventListener('abort', onAbort, { once: true }); });
+  try { return await Promise.race([entry.promise, abortedP]); }
+  finally { try { signal.removeEventListener('abort', onAbort); } catch {} }
+}
 const VOD_CACHE_TTL_MS = 60 * 60 * 1000;
 const VOD_EMPTY_CACHE_TTL_MS = 5 * 60 * 1000;
 // Short TTL for aggregates assembled while at least one fast/slow scraper
@@ -85,13 +136,21 @@ const MAX_VOD_CACHE = 100;
 // active generation. Narrower than a full cache clear: only verification
 // transitions roll the generation, successful scrapes never do.
 let vodCacheGeneration = 0;
+// Wall-clock of the last generation roll, exposed so the HTTP layer can
+// stop serving CDN-cached pre-verification aggregates (Phase 7 P2).
+let vodCacheLastInvalidatedAt = 0;
 
 function getVodCacheGeneration() {
   return vodCacheGeneration;
 }
 
+function getVodCacheLastInvalidatedAt() {
+  return vodCacheLastInvalidatedAt;
+}
+
 function invalidateVodCacheOnVerification(reason) {
   vodCacheGeneration += 1;
+  vodCacheLastInvalidatedAt = Date.now();
   console.log(`[VOD Cache] generation invalidated (gen=${vodCacheGeneration}, reason=${reason || 'netmozi-verified'})`);
   return vodCacheGeneration;
 }
@@ -256,6 +315,16 @@ function parseBoolFlag(val, fallback = true) {
   return fallback;
 }
 
+// Phase 9 (D6): user-controlled timeout is clamped at parse time — an
+// unbounded value previously created hour-long slow-provider retention
+// windows (and setTimeout overflow past ~24.8 days).
+function parseTimeoutValue(raw) {
+  const t = parseInt(raw, 10);
+  if (isNaN(t)) return null;
+  const ms = t <= 60 ? t * 1000 : t;
+  return Math.min(15000, Math.max(250, ms));
+}
+
 function parseConfig(configStr, query = {}) {
   const config = {
     sources: [...DEFAULT_CONFIG.sources],
@@ -289,8 +358,8 @@ function parseConfig(configStr, query = {}) {
     config.previewMigration = parseBoolFlag(query.previewMigration, false);
   }
   if (query.timeout) {
-    const t = parseInt(query.timeout, 10);
-    if (!isNaN(t)) config.timeoutMs = t <= 60 ? t * 1000 : t;
+    const ms = parseTimeoutValue(query.timeout);
+    if (ms !== null) config.timeoutMs = ms;
   }
 
   if (!configStr) return config;
@@ -313,8 +382,8 @@ function parseConfig(configStr, query = {}) {
         config.subtitles = !parseBoolFlag(parsed.noSubs, false);
       }
       if (parsed.timeout) {
-        const t = parseInt(parsed.timeout, 10);
-        if (!isNaN(t)) config.timeoutMs = t <= 60 ? t * 1000 : t;
+        const ms = parseTimeoutValue(parsed.timeout);
+        if (ms !== null) config.timeoutMs = ms;
       }
       return config;
     }
@@ -338,8 +407,8 @@ function parseConfig(configStr, query = {}) {
     } else if (key === 'nosubs') {
       config.subtitles = !parseBoolFlag(val, false);
     } else if (key === 'timeout') {
-      const t = parseInt(val, 10);
-      if (!isNaN(t)) config.timeoutMs = t <= 60 ? t * 1000 : t;
+      const ms = parseTimeoutValue(val);
+      if (ms !== null) config.timeoutMs = ms;
     }
   }
 
@@ -431,6 +500,89 @@ function getManifest(config = {}) {
   };
 }
 
+// Phase 9 (A-F1): stream reject/filter/sort extracted VERBATIM from
+// getStreams into pure helpers (exported for the offline benchmark).
+const ALWAYS_REJECT_PATTERNS = [
+  'frdl.io', 'fredl.ru', 'katfile.', 'uploady.', 'rapidgator.', 'turbobit.',
+  'embed.indavideo.hu/player', 'videa.hu/player'
+];
+const HTML_EMBED_PATTERNS = [
+  'filemoon.', 'voe.sx', 'voe.to', 'vidmoly.', 'streamwish.', 'streamruby.', 'rubystream.',
+  'dood.', 'd000d.', 'mixdrop.', 'mxdrop.', 'byse', 'vinovo.', 'vidara.', 'luluvdo.', 'luluvid.',
+  'vidoza.', 'speedfiles.', 'supervideo.'
+];
+function addonRejectReason(s) {
+  if (!s || !s.url) return 'no-url';
+  const urlLower = String(s.url).toLowerCase();
+  let parsedHost = '';
+  let parsedPath = '';
+  try {
+    const parsed = new URL(s.url);
+    parsedHost = parsed.hostname.toLowerCase();
+    parsedPath = parsed.pathname.toLowerCase();
+  } catch {}
+  const isInternalProxy = parsedPath.startsWith('/proxy/hls');
+  const isDirectMediaFile = parsedPath.endsWith('.m3u8') || parsedPath.endsWith('.mp4');
+  if (ALWAYS_REJECT_PATTERNS.some(pat => urlLower.includes(pat))) return 'always-reject';
+  if (!isInternalProxy && !isDirectMediaFile && (
+    HTML_EMBED_PATTERNS.some(pat => parsedHost.includes(pat)) ||
+    (!urlLower.includes('.mp4') && !urlLower.includes('.m3u8') && !urlLower.includes('videa.hu/static/video/') && !urlLower.includes('videakid.hu/static/video/') && !urlLower.includes('indavideo.hu/') && !urlLower.includes('okcdn.ru') && !urlLower.includes('vkuser') && (parsedPath.includes('/e/') || parsedPath.includes('/embed-')))
+  )) return 'html-embed';
+  return null;
+}
+function passesQualityFilter(s, qualSet) {
+  if (!qualSet) return true;
+  const h = s.height || 0;
+  const qStr = String(s.quality || '').toLowerCase();
+  const nameStr = String(s.name || '');
+  // Unknown height is not a wrong quality: never drop honestly-labelled
+  // height-0/invented/none streams on filter grounds (the sorter puts
+  // them last). Known heights are still filtered strictly below.
+  let matches = !h || s.heightSource === 'none' || s.heightSource === 'invented';
+  if (qualSet.has('1080p') && (h >= 1080 || qStr === '1080p' || nameStr.includes('1080'))) matches = true;
+  if (qualSet.has('720p') && ((h >= 720 && h < 1080) || qStr === '720p' || nameStr.includes('720'))) matches = true;
+  if (qualSet.has('480p') && ((h >= 480 && h < 720) || qStr === '480p' || nameStr.includes('480'))) matches = true;
+  if (qualSet.has('360p') && ((h > 0 && h < 480) || qStr === '360p' || nameStr.includes('360') || nameStr.includes('240'))) matches = true;
+  return matches;
+}
+function huRankOf(s) {
+  switch (s && s.huEvidence) {
+    case 'pts': return 0;
+    case 'inband': return 1;
+    case 'rendition': return 2;
+    case 'row': return 3;
+    case 'en': return 5;
+    default: return 4;
+  }
+}
+function effHeightOf(s) {
+  return (s.heightSource === 'invented' || s.heightSource === 'none') ? 0 : (s.height || 0);
+}
+function compareAddonStreams(a, b, id) {
+  const isPreferredA = (id.startsWith('netmozi:') && (a.source === 'netmozi' || (a.name && a.name.includes('NetMozi')))) ||
+                       (id.startsWith('mediaklikk:') && a.source === 'mediaklikk');
+  const isPreferredB = (id.startsWith('netmozi:') && (b.source === 'netmozi' || (b.name && b.name.includes('NetMozi')))) ||
+                       (id.startsWith('mediaklikk:') && b.source === 'mediaklikk');
+  if (isPreferredA && !isPreferredB) return -1;
+  if (isPreferredB && !isPreferredA) return 1;
+  const verA = a.yearVerified !== false ? 1 : 0;
+  const verB = b.yearVerified !== false ? 1 : 0;
+  if (verB !== verA) return verB - verA;
+  const demotedA = (a.hlsVerified === false || a.heightSource === 'invented' || (a.isHls && a.heightSource === 'none')) ? 1 : 0;
+  const demotedB = (b.hlsVerified === false || b.heightSource === 'invented' || (b.isHls && b.heightSource === 'none')) ? 1 : 0;
+  if (demotedA !== demotedB) return demotedA - demotedB;
+  const huA = huRankOf(a), huB = huRankOf(b);
+  if (huA !== huB) return huA - huB;
+  const heightA = effHeightOf(a);
+  const heightB = effHeightOf(b);
+  if (heightB !== heightA) return heightB - heightA;
+  const isDirectA = a.source === 'mediaklikk' || (a.url && (a.url.includes('videa.hu/static/') || a.url.includes('videakid.hu/static/') || a.url.includes('indavideo.hu/') || (a.url.includes('.mp4') && !a.url.includes('okcdn.ru'))));
+  const isDirectB = b.source === 'mediaklikk' || (b.url && (b.url.includes('videa.hu/static/') || b.url.includes('videakid.hu/static/') || b.url.includes('indavideo.hu/') || (b.url.includes('.mp4') && !b.url.includes('okcdn.ru'))));
+  if (isDirectA && !isDirectB) return -1;
+  if (isDirectB && !isDirectA) return 1;
+  return 0;
+}
+
 async function getStreams(type, rawId, config = {}) {
   let id = rawId || '';
   try {
@@ -440,6 +592,10 @@ async function getStreams(type, rawId, config = {}) {
 
   // 1. Handle Live TV channels (OnlineStream + MTVA MédiaKlikk) with live EPG banner in parallel
   if (type === 'tv' || type === 'channel' || (id && (id.startsWith('onlinestream-live-') || id.startsWith('mediaklikk-live-')))) {
+    let releaseLive = null;
+    try { releaseLive = await liveLimiter.acquire({ signal: config.signal }); }
+    catch (e) { return { streams: [] }; }
+    try {
     const osMeta = getOnlineStreamMeta(id, config.hostUrl);
     const liveCh = LIVE_CHANNELS.find(c => c.id === id || c.channelKey === id);
     const channelName = osMeta?.meta?.name || liveCh?.name || '';
@@ -449,6 +605,7 @@ async function getStreams(type, rawId, config = {}) {
       channelName ? getChannelEpg(channelName, id).catch(() => null) : Promise.resolve(null)
     ]);
 
+    if (config.signal && config.signal.aborted) return { streams: [] };
     const streams = (liveStreams && liveStreams.length > 0)
       ? liveStreams
       : await getLiveChannelStreams(id, config.clientIp, config.hostUrl);
@@ -464,6 +621,12 @@ async function getStreams(type, rawId, config = {}) {
     return {
       streams: prependVercelNoticeIfNeeded(enrichedLiveStreams, config)
     };
+    } catch (e) {
+      if (config.signal && config.signal.aborted) return { streams: [] };
+      throw e;
+    } finally {
+      if (releaseLive) { try { releaseLive(); } catch {} }
+    }
   }
 
   if (!id) {
@@ -472,11 +635,18 @@ async function getStreams(type, rawId, config = {}) {
 
   // 2. Handle direct MédiaKlikk video tokens & program episode IDs immediately
   if (id.startsWith('mediaklikk:video:') || id.startsWith('mediaklikk:program:')) {
-    const streams = await scrapeMediaKlikk({ id, clientIp: config.clientIp });
-    if (streams && streams.length > 0) {
-      return {
-        streams: prependVercelNoticeIfNeeded(streams, config)
-      };
+    let releaseMk = null;
+    try { releaseMk = await getProviderLimiter('mediaklikk').acquire({ signal: config.signal, waitMs: 4000 }); }
+    catch (e) { return { streams: [] }; }
+    try {
+      const streams = await scrapeMediaKlikk({ id, clientIp: config.clientIp, signal: config.signal });
+      if (streams && streams.length > 0) {
+        return {
+          streams: prependVercelNoticeIfNeeded(streams, config)
+        };
+      }
+    } finally {
+      try { releaseMk(); } catch {}
     }
   }
 
@@ -529,49 +699,159 @@ async function getStreams(type, rawId, config = {}) {
 
   if (INFLIGHT_VOD_SCRAPES.has(vodCacheKey)) {
     console.log(`[VOD Cache] inflight join type=${type} id=${id} gen=${requestGeneration}`);
-    const sharedResult = await INFLIGHT_VOD_SCRAPES.get(vodCacheKey);
-    if (!sharedResult) return { streams: [] };
-    return {
-      streams: prependVercelNoticeIfNeeded(sharedResult.streams, config),
-      metaInfo: sharedResult.metaInfo
-    };
+    const entry = VOD_INFLIGHT_ENTRIES.get(vodCacheKey);
+    if (!entry) {
+      const sharedResult = await INFLIGHT_VOD_SCRAPES.get(vodCacheKey).catch(() => null);
+      if (!sharedResult) return { streams: [] };
+      return { streams: prependVercelNoticeIfNeeded(sharedResult.streams, config), metaInfo: sharedResult.metaInfo };
+    }
+    const detachJoiner = attachVodEntry(entry, config.signal);
+    try {
+      const sharedResult = await raceVodEntry(entry, config.signal);
+      if (sharedResult === ENTRY_ABORTED) return { streams: [] };
+      if (!sharedResult) return { streams: [] };
+      return {
+        streams: prependVercelNoticeIfNeeded(sharedResult.streams, config),
+        metaInfo: sharedResult.metaInfo
+      };
+    } catch (e) {
+      if (e && e.code === 'OVERLOAD') throw e;
+      return { streams: [] };
+    } finally {
+      detachJoiner();
+    }
   }
 
+  const entry = createVodEntry(vodCacheKey);
   const scrapePromise = (async () => {
-    // 3. Resolve Hungarian & English metadata from IMDb/TMDB
-    const meta = await getMediaMeta(type, id);
-    if (!meta) {
-      return null;
-    }
-    meta.clientIp = config.clientIp || null;
-    meta.hostUrl = config.hostUrl || null;
-
+    // Phase 10 (D1/D2/D3): admission slot first (deadline budgets start
+    // AFTER acquire, so queue wait never eats meta/provider budgets);
+    // overall controller is entry-owned and refcount-cancelled.
+    let releaseScrape = null;
+    let overallTimer = null;
+    const overallCtrl = entry.ctrl;
+    try {
+    releaseScrape = await vodScrapeLimiter.acquire({ signal: overallCtrl.signal });
+    if (entry.ctrl.signal.aborted) return null;
     const fastScrapers = activeScrapers.filter(s => s.fast);
     const otherScrapers = activeScrapers.filter(s => !s.fast);
-    const allStreams = [];
     const fastTimeoutMs = Math.min(timeoutMs, isVercelRuntime() ? 5200 : 6000);
+    const startedAt = Date.now();
+    const slowEligible = otherScrapers.length > 0 && config.stage !== 'fast';
+    const deadlineAt = startedAt + META_BUDGET_MS + fastTimeoutMs + (slowEligible ? timeoutMs : 0);
+    overallTimer = setTimeout(() => overallCtrl.abort(), Math.max(1, deadlineAt - startedAt));
+    // 3. Resolve Hungarian & English metadata from IMDb/TMDB.
+    // Phase 10 (D3/D4): HARD race — a signal-ignoring meta branch must
+    // not hold the response or the in-flight slot past the meta budget.
+    let metaRaw;
+    {
+      let metaTimer = null;
+      const timedOutP = new Promise(res => { metaTimer = setTimeout(() => res('__meta_timeout__'), META_BUDGET_MS); if (metaTimer.unref) metaTimer.unref(); });
+      try {
+        metaRaw = await Promise.race([
+          getMediaMeta(type, id, { signal: combineSignal(overallCtrl.signal, META_BUDGET_MS) }),
+          timedOutP
+        ]);
+      } finally { clearTimeout(metaTimer); }
+      if (metaRaw === '__meta_timeout__') {
+        console.log(`[Stream] meta hard-timeout type=${type} id=${id}`);
+        metaRaw = null;
+      }
+    }
+    if (!metaRaw) {
+      return null;
+    }
+    if (entry.ctrl.signal.aborted) {
+      return null;
+    }
+    // Shallow copy (Phase 7 P1): getMediaMeta returns the cached object by
+    // reference; mutating it would race concurrent requests for the same id
+    // and permanently pollute the cache entry with this requester's IP/host.
+    const meta = { ...metaRaw };
+    meta.clientIp = config.clientIp || null;
+    meta.hostUrl = config.hostUrl || null;
+    const allStreams = [];
     // Providers that hit the race timeout are recorded: a result assembled
     // without them is cached with a short TTL so they are retried soon.
     // The settled flag avoids false positives when the timer fires after a
     // provider already answered (timers are not cancelled on a race win).
     const timedOutFast = new Set();
     const timedOutSlow = new Set();
+    // Providers that threw (as opposed to returning no streams) are also
+    // recorded: like timeouts, an errored provider makes the aggregate
+    // incomplete, so it must be cached with the short partial TTL instead
+    // of being hidden for the full hour (e.g. during a transient outage).
+    const erroredFast = new Set();
+    const erroredSlow = new Set();
+    // Phase 10 (D3/D1): providers skipped because their outstanding-work
+    // cap was saturated. Like timeouts, saturation makes the aggregate
+    // partial (short TTL) and is logged distinctly as 'overload'.
+    const saturatedFast = new Set();
+    const saturatedSlow = new Set();
 
-    const fastPromises = fastScrapers.map(scraper => {
-      let finished = false;
+    const runProvider = async (scraper, budgetMs, timedOutSet, erroredSet, saturatedSet) => {
+      const waitBudget = Math.min(budgetMs, remainingMs(deadlineAt));
+      if (waitBudget <= 0 || entry.ctrl.signal.aborted) {
+        timedOutSet.add(scraper.id);
+        return [];
+      }
+      // Phase 10 (D3/D1): bounded outstanding work per provider. The
+      // acquire QUEUES (bounded, deadline-aware) — reject-fast would
+      // starve scrapes whenever global concurrency exceeds the cap.
+      // Slot is held until the underlying invocation settles.
+      let releaseProvider = null;
+      try {
+        releaseProvider = await getProviderLimiter(scraper.id).acquire({
+          signal: combineSignal(entry.ctrl.signal, waitBudget),
+          waitMs: waitBudget,
+        });
+      } catch (e) {
+        if (entry.ctrl.signal.aborted) { timedOutSet.add(scraper.id); return []; }
+        saturatedSet.add(scraper.id);
+        return [];
+      }
+      const raceMs = Math.min(budgetMs, remainingMs(deadlineAt));
+      if (raceMs <= 0 || entry.ctrl.signal.aborted) {
+        timedOutSet.add(scraper.id);
+        try { releaseProvider(); } catch {}
+        return [];
+      }
+      let released = false;
+      let forceTimer = null;
+      const releaseOnce = () => {
+        if (released) return;
+        released = true;
+        if (forceTimer) clearTimeout(forceTimer);
+        try { if (releaseProvider) releaseProvider(); } catch {}
+      };
+      // Slot is held until the underlying invocation actually settles
+      // (race loss does not free it: the socket/closure is still live);
+      // force-release after race budget + grace bounds never-settlers.
+      forceTimer = setTimeout(() => {
+        console.log(`[Limiter] force-release provider=${scraper.id} type=${type} id=${id}`);
+        releaseOnce();
+      }, raceMs + 5000);
+      if (forceTimer.unref) forceTimer.unref();
+      const providerMeta = { ...meta, signal: combineSignal(overallCtrl.signal, raceMs), deadlineAt };
+      const underlying = Promise.resolve().then(() => scraper.fn(providerMeta));
+      underlying.then(releaseOnce, releaseOnce);
+      let timer = null;
       return Promise.race([
-        Promise.resolve()
-          .then(() => scraper.fn(meta))
-          .then(
-            v => { finished = true; return v; },
-            e => { finished = true; throw e; }
-          ),
-        new Promise(resolve => setTimeout(() => {
-          if (!finished) timedOutFast.add(scraper.id);
-          resolve([]);
-        }, fastTimeoutMs))
-      ]).catch(() => []);
-    });
+        underlying.then(
+          v => { clearTimeout(timer); return v; },
+          e => { clearTimeout(timer); throw e; }
+        ),
+        new Promise(resolve => {
+          timer = setTimeout(() => { timedOutSet.add(scraper.id); resolve([]); }, raceMs);
+        })
+      ]).catch(() => {
+        if (providerMeta.signal && providerMeta.signal.aborted) timedOutSet.add(scraper.id);
+        else erroredSet.add(scraper.id);
+        return [];
+      });
+    };
+
+    const fastPromises = fastScrapers.map(scraper => runProvider(scraper, fastTimeoutMs, timedOutFast, erroredFast, saturatedFast));
 
     const fastResults = await Promise.allSettled(fastPromises);
     fastResults.forEach(res => {
@@ -579,32 +859,33 @@ async function getStreams(type, rawId, config = {}) {
         allStreams.push(...res.value);
       }
     });
+    // Per-provider outcome line (ids + status + counts only, never URLs or
+    // credentials) so "site returned nothing" is distinguishable from
+    // "provider errored/timed out" in the server log.
+    console.log(`[Stream] providers type=${type} id=${id} fast=${fastScrapers.map((s, i) => {
+      const r = fastResults[i];
+      const n = r && r.status === 'fulfilled' && Array.isArray(r.value) ? r.value.length : 0;
+      const st = timedOutFast.has(s.id) ? 'timeout' : saturatedFast.has(s.id) ? 'overload' : erroredFast.has(s.id) ? 'error' : 'ok';
+      return `${s.id}:${st}(${n})`;
+    }).join(',')}`);
 
     const hasGoodStreams =
       allStreams.some(s => s.height >= 720 && s.yearVerified !== false) ||
       allStreams.filter(s => s.yearVerified !== false).length >= 3;
     if (!hasGoodStreams && otherScrapers.length > 0 && config.stage !== 'fast') {
-      const otherPromises = otherScrapers.map(scraper => {
-        let finished = false;
-        return Promise.race([
-          Promise.resolve()
-            .then(() => scraper.fn(meta))
-            .then(
-              v => { finished = true; return v; },
-              e => { finished = true; throw e; }
-            ),
-          new Promise(resolve => setTimeout(() => {
-            if (!finished) timedOutSlow.add(scraper.id);
-            resolve([]);
-          }, timeoutMs))
-        ]).catch(() => []);
-      });
+      const otherPromises = otherScrapers.map(scraper => runProvider(scraper, timeoutMs, timedOutSlow, erroredSlow, saturatedSlow));
       const otherResults = await Promise.allSettled(otherPromises);
       otherResults.forEach(res => {
         if (res.status === 'fulfilled' && Array.isArray(res.value)) {
           allStreams.push(...res.value);
         }
       });
+      console.log(`[Stream] providers type=${type} id=${id} slow=${otherScrapers.map((s, i) => {
+        const r = otherResults[i];
+        const n = r && r.status === 'fulfilled' && Array.isArray(r.value) ? r.value.length : 0;
+        const st = timedOutSlow.has(s.id) ? 'timeout' : saturatedSlow.has(s.id) ? 'overload' : erroredSlow.has(s.id) ? 'error' : 'ok';
+        return `${s.id}:${st}(${n})`;
+      }).join(',')}`);
     }
 
     // Deduplicate by stream URL, reject non-direct HTML embed hosters, and apply resolution filter
@@ -614,54 +895,13 @@ async function getStreams(type, rawId, config = {}) {
     const hasQualityFilter = Array.isArray(activeQualities) && activeQualities.length > 0 && activeQualities.length < 4;
     const qualSet = hasQualityFilter ? new Set(activeQualities.map(q => String(q).toLowerCase())) : null;
 
-    const ALWAYS_REJECT_PATTERNS = [
-      'frdl.io', 'fredl.ru', 'katfile.', 'uploady.', 'rapidgator.', 'turbobit.',
-      'embed.indavideo.hu/player', 'videa.hu/player'
-    ];
-
-    const HTML_EMBED_PATTERNS = [
-      'filemoon.', 'voe.sx', 'voe.to', 'vidmoly.', 'streamwish.', 'streamruby.', 'rubystream.',
-      'dood.', 'd000d.', 'mixdrop.', 'mxdrop.', 'byse', 'vinovo.', 'vidara.', 'luluvdo.', 'luluvid.',
-      'vidoza.', 'speedfiles.', 'supervideo.'
-    ];
-
     for (const s of allStreams) {
       if (!s || !s.url || seenUrls.has(s.url)) continue;
-      const urlLower = String(s.url).toLowerCase();
-      let parsedHost = '';
-      let parsedPath = '';
-      try {
-        const parsed = new URL(s.url);
-        parsedHost = parsed.hostname.toLowerCase();
-        parsedPath = parsed.pathname.toLowerCase();
-      } catch {}
-
-      const isInternalProxy = parsedPath.startsWith('/proxy/hls');
-      const isDirectMediaFile = parsedPath.endsWith('.m3u8') || parsedPath.endsWith('.mp4');
-
       // Reject webpage iframe embed URLs & download landing pages that cause infinite buffering in Nuvio
-      if (
-        ALWAYS_REJECT_PATTERNS.some(pat => urlLower.includes(pat)) ||
-        (!isInternalProxy && !isDirectMediaFile && (
-          HTML_EMBED_PATTERNS.some(pat => parsedHost.includes(pat)) ||
-          (!urlLower.includes('.mp4') && !urlLower.includes('.m3u8') && !urlLower.includes('videa.hu/static/video/') && !urlLower.includes('videakid.hu/static/video/') && !urlLower.includes('indavideo.hu/') && !urlLower.includes('okcdn.ru') && !urlLower.includes('vkuser') && (parsedPath.includes('/e/') || parsedPath.includes('/embed-')))
-        ))
-      ) {
-        continue;
-      }
+      if (addonRejectReason(s)) continue;
       seenUrls.add(s.url);
 
-      if (qualSet) {
-        const h = s.height || 0;
-        const qStr = String(s.quality || '').toLowerCase();
-        const nameStr = String(s.name || '');
-        let matches = false;
-        if (qualSet.has('1080p') && (h >= 1080 || qStr === '1080p' || nameStr.includes('1080'))) matches = true;
-        if (qualSet.has('720p') && ((h >= 720 && h < 1080) || qStr === '720p' || nameStr.includes('720'))) matches = true;
-        if (qualSet.has('480p') && ((h >= 480 && h < 720) || qStr === '480p' || nameStr.includes('480'))) matches = true;
-        if (qualSet.has('360p') && ((h > 0 && h < 480) || qStr === '360p' || nameStr.includes('360') || nameStr.includes('240'))) matches = true;
-        if (!matches) continue;
-      }
+      if (qualSet && !passesQualityFilter(s, qualSet)) continue;
 
       // Add clear Nuvio stream warning when a video is unverified or from a community upload source
       const USER_UPLOAD_SOURCES = new Set(['videa', 'indavideo', 'videakid', 'onlinefilmek', 'filmvilag2', 'dmdamedia']);
@@ -688,33 +928,7 @@ async function getStreams(type, rawId, config = {}) {
       uniqueStreams.push(s);
     }
 
-    // Priority sorting: 1. Matched source (e.g. NetMozi if id is netmozi:), 2. Year-verified streams first, 3. Resolution height (1080p -> 720p -> 480p), 4. Direct MP4/MédiaKlikk
-    uniqueStreams.sort((a, b) => {
-      const isPreferredA = (id.startsWith('netmozi:') && (a.source === 'netmozi' || (a.name && a.name.includes('NetMozi')))) ||
-                           (id.startsWith('mediaklikk:') && a.source === 'mediaklikk');
-      const isPreferredB = (id.startsWith('netmozi:') && (b.source === 'netmozi' || (b.name && b.name.includes('NetMozi')))) ||
-                           (id.startsWith('mediaklikk:') && b.source === 'mediaklikk');
-      if (isPreferredA && !isPreferredB) return -1;
-      if (isPreferredB && !isPreferredA) return 1;
-
-      const verA = a.yearVerified !== false ? 1 : 0;
-      const verB = b.yearVerified !== false ? 1 : 0;
-      if (verB !== verA) return verB - verA;
-      // Playback-safe ordering: explicitly unverified HLS (playlist never
-      // probed, e.g. VOE CMAF whose video EXTINF can be mistimed on source)
-      // ranks below any verified/direct stream, but is never dropped.
-      const unverifiedHlsA = a.hlsVerified === false ? 1 : 0;
-      const unverifiedHlsB = b.hlsVerified === false ? 1 : 0;
-      if (unverifiedHlsA !== unverifiedHlsB) return unverifiedHlsA - unverifiedHlsB;
-      const heightA = a.height || 0;
-      const heightB = b.height || 0;
-      if (heightB !== heightA) return heightB - heightA;
-      const isDirectA = a.source === 'mediaklikk' || (a.url && (a.url.includes('videa.hu/static/') || a.url.includes('videakid.hu/static/') || a.url.includes('indavideo.hu/') || (a.url.includes('.mp4') && !a.url.includes('okcdn.ru'))));
-      const isDirectB = b.source === 'mediaklikk' || (b.url && (b.url.includes('videa.hu/static/') || b.url.includes('videakid.hu/static/') || b.url.includes('indavideo.hu/') || (b.url.includes('.mp4') && !b.url.includes('okcdn.ru'))));
-      if (isDirectA && !isDirectB) return -1;
-      if (isDirectB && !isDirectA) return 1;
-      return 0;
-    });
+    uniqueStreams.sort((a, b) => compareAddonStreams(a, b, id));
 
     const cleanResult = {
       streams: uniqueStreams,
@@ -728,26 +942,46 @@ async function getStreams(type, rawId, config = {}) {
     // flight. In that case the result belongs to a superseded generation and
     // must not repopulate the active one; drop it instead. The requester
     // still receives its own computed result below.
-    if (requestGeneration === vodCacheGeneration) {
+    if (requestGeneration === vodCacheGeneration && !entry.cancelled) {
       const timedOut = timedOutFast.size > 0 || timedOutSlow.size > 0;
-      if (timedOut) {
-        console.log(`[VOD Cache] partial type=${type} id=${id} timedOut=${[...timedOutFast, ...timedOutSlow].join(',')} gen=${requestGeneration}`);
+      const errored = erroredFast.size > 0 || erroredSlow.size > 0;
+      const overloaded = saturatedFast.size > 0 || saturatedSlow.size > 0;
+      const partial = timedOut || errored || overloaded;
+      if (partial) {
+        console.log(`[VOD Cache] partial type=${type} id=${id} timedOut=${[...timedOutFast, ...timedOutSlow].join(',')} errored=${[...erroredFast, ...erroredSlow].join(',')} overloaded=${[...saturatedFast, ...saturatedSlow].join(',')} gen=${requestGeneration}`);
       }
-      setVodCacheEntry(vodCacheKey, cleanResult, timedOut);
+      setVodCacheEntry(vodCacheKey, cleanResult, partial);
     }
     return cleanResult;
+    } catch (e) {
+      if (e && e.code === 'OVERLOAD' && !entry.cancelled) throw e;
+      if (entry.cancelled) return null;
+      throw e;
+    } finally {
+      if (overallTimer) clearTimeout(overallTimer);
+      if (releaseScrape) { try { releaseScrape(); } catch {} }
+    }
   })();
 
+  entry.promise = scrapePromise;
   INFLIGHT_VOD_SCRAPES.set(vodCacheKey, scrapePromise);
+  scrapePromise.then(() => finishVodEntry(entry), () => finishVodEntry(entry));
+  const detachCreator = attachVodEntry(entry, config.signal);
   try {
-    const freshResult = await scrapePromise;
+    const freshResult = await raceVodEntry(entry, config.signal);
+    if (freshResult === ENTRY_ABORTED) return { streams: [] };
     if (!freshResult) return { streams: [] };
     return {
       streams: prependVercelNoticeIfNeeded(freshResult.streams, config),
       metaInfo: freshResult.metaInfo
     };
+  } catch (e) {
+    if (e && e.code === 'OVERLOAD') throw e;
+    if (entry.cancelled) return { streams: [] };
+    throw e;
   } finally {
-    INFLIGHT_VOD_SCRAPES.delete(vodCacheKey);
+    detachCreator();
+    finishVodEntry(entry);
   }
 }
 
@@ -767,13 +1001,23 @@ module.exports = {
   rewriteStaticAssetUrl,
   rewriteMetaMediaUrls,
   getVodCacheGeneration,
+  getVodCacheLastInvalidatedAt,
   invalidateVodCacheOnVerification,
+  addonRejectReason,
+  passesQualityFilter,
+  compareAddonStreams,
+  huRankOf,
+  effHeightOf,
+  parseTimeoutValue,
   VOD_CACHE_TTL_MS,
   VOD_EMPTY_CACHE_TTL_MS,
   VOD_PARTIAL_CACHE_TTL_MS,
   // Test-only introspection hooks (in-memory maps, no network).
   __vodCacheTestHooks: {
     cache: VOD_STREAM_CACHE,
-    inflight: INFLIGHT_VOD_SCRAPES
+    inflight: INFLIGHT_VOD_SCRAPES,
+    entries: VOD_INFLIGHT_ENTRIES,
+    limiterStats: allLimiterStats,
+    getProviderLimiter
   }
 };

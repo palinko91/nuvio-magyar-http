@@ -4,6 +4,8 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const { prepareStreamRuby, registerRubySession, resolveProxyBase, RUBY_HEADERS } = require('./streamruby');
+const net = require('node:net');
+const { isProhibitedIp } = require('./safeFetch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
@@ -41,8 +43,12 @@ function isUrlIpLocked(mediaUrl) {
   return false;
 }
 
+const HTTP_REQUEST_MAX_BODY_BYTES = 4 * 1024 * 1024;
 function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
   return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const settleEmpty = () => done({ status: 0, finalUrl: targetUrl, headers: {}, body: '' });
     try {
       const u = new URL(targetUrl);
       const client = u.protocol === 'http:' ? http : https;
@@ -59,27 +65,49 @@ function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
       }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
           res.resume();
-          const next = new URL(res.headers.location, targetUrl).toString();
-          return resolve(httpRequest(next, options, redirectsLeft - 1));
+          // Phase 11G: validate redirect hops before following — no
+          // credentials, no private literal destinations, no https
+          // downgrade; cross-host hops strip sensitive headers.
+          let nextObj;
+          try { nextObj = new URL(res.headers.location, targetUrl); } catch { settleEmpty(); return; }
+          const nh = nextObj.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+          if (nextObj.username || nextObj.password
+            || (u.protocol === 'https:' && nextObj.protocol !== 'https:')
+            || (net.isIP(nh) && isProhibitedIp(nh))) { settleEmpty(); return; }
+          let nextOptions = options;
+          if (nh !== u.hostname.toLowerCase()) {
+            const cleanHeaders = {};
+            for (const [k, v] of Object.entries(options.headers || {})) {
+              if (!/^(authorization|cookie|x-forwarded-for|x-real-ip|client-ip|forwarded)$/i.test(k)) cleanHeaders[k] = v;
+            }
+            nextOptions = { ...options, headers: cleanHeaders };
+          }
+          httpRequest(nextObj.toString(), nextOptions, redirectsLeft - 1).then(done); return;
         }
         const chunks = [];
-        res.on('data', d => chunks.push(d));
-        res.on('end', () => resolve({
+        let bytes = 0;
+        res.on('data', d => {
+          bytes += d.length;
+          if (bytes > HTTP_REQUEST_MAX_BODY_BYTES) { req.destroy(); settleEmpty(); return; }
+          chunks.push(d);
+        });
+        res.on('end', () => done({
           status: res.statusCode,
           finalUrl: targetUrl,
           headers: res.headers,
           body: Buffer.concat(chunks).toString('utf8')
         }));
       });
-      req.on('timeout', () => {
-        req.destroy();
-        resolve({ status: 0, finalUrl: targetUrl, headers: {}, body: '' });
-      });
-      req.on('error', () => resolve({ status: 0, finalUrl: targetUrl, headers: {}, body: '' }));
+      req.on('timeout', () => { req.destroy(); settleEmpty(); });
+      req.on('error', () => settleEmpty());
+      if (options.signal) {
+        if (options.signal.aborted) { req.destroy(); settleEmpty(); return; }
+        options.signal.addEventListener('abort', () => { req.destroy(); settleEmpty(); }, { once: true });
+      }
       if (options.body) req.write(options.body);
       req.end();
     } catch {
-      resolve({ status: 0, finalUrl: targetUrl, headers: {}, body: '' });
+      settleEmpty();
     }
   });
 }
@@ -109,6 +137,16 @@ function generalUnpack(html) {
   return results;
 }
 
+function inferHeightWithSource(text) {
+  const s = String(text || '');
+  if (/\b2160p?\b|\b4k\b|\buhd\b/i.test(s)) return { height: 2160, source: 'declared' };
+  if (/\b1080p?\b|\bfhd\b|\bfull\s*hd\b/i.test(s)) return { height: 1080, source: 'declared' };
+  if (/\b720p?\b/i.test(s)) return { height: 720, source: 'declared' };
+  if (/\b480p?\b|\bsd\b|\bdvd\b/i.test(s)) return { height: 480, source: 'declared' };
+  if (/\b360p?\b/i.test(s)) return { height: 360, source: 'declared' };
+  return { height: 0, source: 'none' };
+}
+
 function inferHeight(text, fallback = 720) {
   const s = String(text || '');
   if (/\b2160p?\b|\b4k\b|\buhd\b/i.test(s)) return 2160;
@@ -119,18 +157,29 @@ function inferHeight(text, fallback = 720) {
   return fallback;
 }
 
-function buildStreamObject({ url, playerUrl, sourceLabel, customTitle, hosterName, height, isHls, headers }) {
-  const h = Number.isFinite(height) ? height : 720;
-  const qStr = `${h}p`;
+function buildStreamObject({ url, playerUrl, sourceLabel, customTitle, hosterName, height, isHls, headers, huEvidence, heightSource }) {
+  const evidence = huEvidence || 'none';
+  const src = heightSource || (Number.isFinite(height) && height > 0 ? 'declared' : 'none');
+  // Phase 9 (C-F2): a 'declared' source without a finite height is still
+  // unknown — never invent 720 here.
+  const h = Number.isFinite(height) ? height : 0;
   const kindLabel = isHls ? 'HLS' : 'MP4';
+  const qStr = h > 0 ? `${h}p` : kindLabel;
+  // Phase 9 (B4): inband/rendition are Hungarian media evidence (sorter
+  // tiers above 'row') — label them consistently with their rank.
+  const langLabel = (['pts', 'inband', 'rendition', 'row'].includes(evidence)) ? '🔊 Magyar'
+    : evidence === 'en' ? '🔊 Nem magyar szinkron' : '🔊 Nyelv ismeretlen';
   const reqHeaders = headers || {};
   return {
     name: `🇭🇺 ${sourceLabel}\n${qStr} ${kindLabel}`,
-    title: `🎬 ${customTitle || sourceLabel}\n📺 ${qStr} ${kindLabel} • 🔊 Magyar • 🌐 ${hosterName}`,
+    title: `🎬 ${customTitle || sourceLabel}\n📺 ${qStr} ${kindLabel} • ${langLabel} • 🌐 ${hosterName}`,
     url,
     playerUrl: playerUrl || url,
     quality: qStr,
     height: h,
+    heightSource: src,
+    huEvidence: evidence,
+    ...(isHls && !['pts', 'inband', 'rendition'].includes(evidence) && src === 'none' ? { hlsVerified: false } : {}),
     isHls: Boolean(isHls),
     hoster: hosterName,
     source: 'netmozi',
@@ -175,8 +224,8 @@ function decryptBysePlayback(playback) {
   return null;
 }
 
-async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null) {
-  const decision = await prepareStreamRuby(url);
+async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null, signal = null) {
+  const decision = await prepareStreamRuby(url, signal);
   if (!decision || !decision.masterUrl) return [];
   const origin = (() => { try { return new URL(decision.refUrl || url).origin; } catch { return ''; } })();
   const proxyBase = resolveProxyBase(hostUrl);
@@ -188,31 +237,37 @@ async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null) 
       huUrl: decision.mode === 'remux' ? decision.huUrl : null,
       huSegs: decision.mode === 'remux' ? decision.huSegs : null
     });
+    const inf = inferHeightWithSource(decision.pageTitle);
     return [buildStreamObject({
       url: `${proxyBase}/proxy-ruby/${sid}.m3u8`,
       playerUrl: decision.refUrl || url,
       sourceLabel,
       customTitle,
       hosterName: 'StreamRuby',
-      height: decision.height || inferHeight(decision.pageTitle, 720),
+      height: decision.height || inf.height,
+      heightSource: decision.height ? 'probe' : inf.source,
+      huEvidence: 'pts',
       isHls: true,
       headers: {}
     })];
   }
+  const inf = inferHeightWithSource(decision.pageTitle);
   return [buildStreamObject({
     url: decision.masterUrl,
     playerUrl: decision.refUrl || url,
     sourceLabel,
     customTitle,
     hosterName: 'StreamRuby',
-    height: decision.height || inferHeight(decision.pageTitle, 720),
+    height: decision.height || inf.height,
+    heightSource: decision.height ? 'probe' : inf.source,
+    huEvidence: 'none',
     isHls: true,
     headers: { Referer: `${origin}/`, Origin: origin, ...RUBY_HEADERS }
   })];
 }
 
-async function extractVtube(url, sourceLabel, customTitle) {
-  const res = await httpRequest(url, { headers: { Referer: 'https://mindjart.megnezed.com/' } });
+async function extractVtube(url, sourceLabel, customTitle, signal = null) {
+  const res = await httpRequest(url, { headers: { Referer: 'https://mindjart.megnezed.com/' }, signal });
   const html = res.body || '';
   const m3u8 = html.match(/https?:\/\/[^\s"'`<>]+\.m3u8[^\s"'`<>]*/i)?.[0];
   if (!m3u8) return [];
@@ -224,18 +279,19 @@ async function extractVtube(url, sourceLabel, customTitle) {
     sourceLabel,
     customTitle,
     hosterName: 'vTube',
-    height: inferHeight(pageTitle, 720),
+    height: inferHeightWithSource(pageTitle).height,
+    heightSource: inferHeightWithSource(pageTitle).source,
     isHls: true,
     headers: { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA }
   })];
 }
 
-async function extractLuluvid(url, sourceLabel, customTitle) {
+async function extractLuluvid(url, sourceLabel, customTitle, signal = null) {
   const u = new URL(url);
   const code = u.pathname.split('/').filter(Boolean).pop()?.replace(/\.html$/i, '');
   if (!code) return [];
   const embedUrl = `${u.origin}/e/${code}`;
-  const res = await httpRequest(embedUrl, { headers: { Referer: `${u.origin}/` } });
+  const res = await httpRequest(embedUrl, { headers: { Referer: `${u.origin}/` }, signal });
   const unpackedList = generalUnpack(res.body);
   const haystack = unpackedList.join('\n') + '\n' + (res.body || '');
   const m3u8 = haystack.match(/https?:\/\/[^\s"'`<>]+\.m3u8[^\s"'`<>]*/i)?.[0];
@@ -247,19 +303,20 @@ async function extractLuluvid(url, sourceLabel, customTitle) {
     sourceLabel,
     customTitle,
     hosterName: 'LuluVid',
-    height: inferHeight(pageTitle, 720),
+    height: inferHeightWithSource(pageTitle).height,
+    heightSource: inferHeightWithSource(pageTitle).source,
     isHls: true,
     headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
   })];
 }
 
-async function extractMixdrop(url, sourceLabel, customTitle) {
+async function extractMixdrop(url, sourceLabel, customTitle, signal = null) {
   const u = new URL(url);
   const parts = u.pathname.split('/').filter(Boolean);
   const code = parts[1] || parts[0];
   if (!code) return [];
   const embedUrl = `${u.origin}/e/${code}`;
-  const res = await httpRequest(embedUrl, { headers: { Referer: `${u.origin}/` } });
+  const res = await httpRequest(embedUrl, { headers: { Referer: `${u.origin}/` }, signal });
   const unpackedList = generalUnpack(res.body);
   const unpacked = unpackedList.join('\n');
   let mp4 = unpacked.match(/(?:MDCore\.)?wurl\s*=\s*["']([^"']+)["']/i)?.[1];
@@ -272,13 +329,14 @@ async function extractMixdrop(url, sourceLabel, customTitle) {
     sourceLabel,
     customTitle,
     hosterName: 'MixDrop',
-    height: inferHeight(pageTitle, 720),
+    height: inferHeightWithSource(pageTitle).height,
+    heightSource: inferHeightWithSource(pageTitle).source,
     isHls: false,
     headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
   })];
 }
 
-async function extractVidara(url, sourceLabel, customTitle) {
+async function extractVidara(url, sourceLabel, customTitle, signal = null) {
   const u = new URL(url);
   const code = u.pathname.match(/\/(?:v|e)\/([a-zA-Z0-9]+)/)?.[1] || u.pathname.split('/').filter(Boolean).pop();
   if (!code) return [];
@@ -290,7 +348,8 @@ async function extractVidara(url, sourceLabel, customTitle) {
       Referer: url,
       Origin: u.origin
     },
-    body: JSON.stringify({ filecode: code })
+    body: JSON.stringify({ filecode: code }),
+    signal
   });
   if (res.status !== 200 || !res.body) return [];
   try {
@@ -302,7 +361,8 @@ async function extractVidara(url, sourceLabel, customTitle) {
       sourceLabel,
       customTitle,
       hosterName: 'Vidara',
-      height: inferHeight(data.title || '', 720),
+      height: inferHeightWithSource(data.title || '').height,
+      heightSource: inferHeightWithSource(data.title || '').source,
       isHls: true,
       headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
     })];
@@ -311,12 +371,12 @@ async function extractVidara(url, sourceLabel, customTitle) {
   }
 }
 
-async function extractByse(url, sourceLabel, customTitle) {
+async function extractByse(url, sourceLabel, customTitle, signal = null) {
   const u = new URL(url);
   const code = u.pathname.match(/\/(?:d|e|v|f)\/([a-zA-Z0-9]+)/)?.[1];
   if (!code) return [];
   const apiUrl = `${u.origin}/api/videos/${code}`;
-  const res = await httpRequest(apiUrl, { headers: { Referer: `${u.origin}/e/${code}` } });
+  const res = await httpRequest(apiUrl, { headers: { Referer: `${u.origin}/e/${code}` }, signal });
   if (res.status !== 200 || !res.body) return [];
   try {
     const data = JSON.parse(res.body);
@@ -327,7 +387,8 @@ async function extractByse(url, sourceLabel, customTitle) {
       .sort((a, b) => (b.height || 0) - (a.height || 0));
     if (sorted.length === 0) return [];
     const best = sorted[0];
-    const h = Number(best.height) || inferHeight(best.label || data.title || '', 720);
+    const inf = inferHeightWithSource(best.label || data.title || '');
+    const h = Number(best.height) || inf.height;
     return [buildStreamObject({
       url: best.url,
       playerUrl: `${u.origin}/e/${code}`,
@@ -335,6 +396,7 @@ async function extractByse(url, sourceLabel, customTitle) {
       customTitle,
       hosterName: 'Filemoon',
       height: h,
+      heightSource: Number(best.height) ? 'declared' : inf.source,
       isHls: best.url.includes('.m3u8') || (best.mime_type || '').includes('mpegurl'),
       headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
     })];
@@ -347,29 +409,29 @@ async function extractByse(url, sourceLabel, customTitle) {
  * Resolves additional modern NetMozi hosters not handled in legacy hosters.js.
  * Returns null if URL hoster is not recognized here (caller can fall back to generic handlers).
  */
-async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTitle = '', hostUrl = null) {
+async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTitle = '', hostUrl = null, signal = null) {
   if (!url || typeof url !== 'string') return [];
   const lower = url.toLowerCase();
 
   if (isDownloadOnlyHost(lower)) return [];
 
   if (/rubystm\.|streamruby\.|nuvorel\.|rubyvid\./.test(lower)) {
-    return await extractStreamRuby(url, sourceLabel, customTitle, hostUrl);
+    return await extractStreamRuby(url, sourceLabel, customTitle, hostUrl, signal);
   }
   if (/vtbe\.to/.test(lower)) {
-    return await extractVtube(url, sourceLabel, customTitle);
+    return await extractVtube(url, sourceLabel, customTitle, signal);
   }
   if (/luluvid\.|luluvdo\.|lulustream\./.test(lower)) {
-    return await extractLuluvid(url, sourceLabel, customTitle);
+    return await extractLuluvid(url, sourceLabel, customTitle, signal);
   }
   if (/mxdrop\.|mixdrop\./.test(lower)) {
-    return await extractMixdrop(url, sourceLabel, customTitle);
+    return await extractMixdrop(url, sourceLabel, customTitle, signal);
   }
   if (/vidara\.to/.test(lower)) {
-    return await extractVidara(url, sourceLabel, customTitle);
+    return await extractVidara(url, sourceLabel, customTitle, signal);
   }
   if (/bysesayeveum\.|byselapuix\.|bysetayico\.|byse\.|filemoon\.|moonmov\./.test(lower)) {
-    return await extractByse(url, sourceLabel, customTitle);
+    return await extractByse(url, sourceLabel, customTitle, signal);
   }
 
   return null;
@@ -380,6 +442,9 @@ module.exports = {
   isUrlIpLocked,
   generalUnpack,
   inferHeight,
+  inferHeightWithSource,
   buildStreamObject,
+  httpRequest,
+  HTTP_REQUEST_MAX_BODY_BYTES,
   resolveExtraNetMoziHoster
 };

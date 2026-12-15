@@ -1,11 +1,13 @@
+const { combineSignal } = require('../utils/deadline');
 /**
  * DMDAMedia Scraper (dmdamedia.hu)
  * Scrapes movies and series from dmdamedia.hu and resolves direct streams and hosters.
- * Supports Videa, Indavideo, Filemoon / Byse, VOE, Vidmoly, StreamRuby, and other major video hosters.
+ * Supports Videa and Indavideo embeds (resolved via the scraper extractors).
  */
 
 const {
   extractVideaStreams,
+  isTitleMatch,
   isValidRuntime,
   checkPageMetadata,
   extractCandidateYears
@@ -23,101 +25,6 @@ function normalize(str) {
     .trim();
 }
 
-/**
- * Normalizes hoster URLs (Filemoon, Byse, VOE, Vidmoly, StreamRuby, etc.)
- */
-function formatDMDAMediaHosterStream(embedUrl, cleanTitle) {
-  if (!embedUrl) return null;
-  const locLower = embedUrl.toLowerCase();
-
-  let hosterName = 'Hoster';
-  let height = 720;
-  let finalUrl = embedUrl.startsWith('//') ? 'https:' + embedUrl : embedUrl;
-
-  // 1. Filemoon & Byse mirrors
-  if (locLower.includes('filemoon') || locLower.includes('byse')) {
-    hosterName = 'Filemoon';
-    height = 720;
-    const fMatch = embedUrl.match(/(?:filemoon\.(?:to|sx|org|me)|byse[a-z0-9]*\.(?:com|to))\/(?:d\/|e\/)?([a-zA-Z0-9]+)/i);
-    if (fMatch) {
-      finalUrl = embedUrl.startsWith('http') ? embedUrl : 'https:' + embedUrl;
-    }
-  }
-  // 2. VOE
-  else if (locLower.includes('voe.sx') || locLower.includes('voe.')) {
-    hosterName = 'VOE';
-    height = 1080;
-    const voeMatch = embedUrl.match(/voe\.(?:sx|net|to|org)\/(?:e\/)?([a-zA-Z0-9]+)/i);
-    if (voeMatch) finalUrl = `https://voe.sx/e/${voeMatch[1]}`;
-  }
-  // 3. Vidmoly
-  else if (locLower.includes('vidmoly')) {
-    hosterName = 'Vidmoly';
-    height = 720;
-    const vMatch = embedUrl.match(/vidmoly\.(?:me|to|net|biz|org)\/(?:embed-|w\/|v\/|dl\/)?([0-9a-zA-Z]+)/i);
-    if (vMatch) finalUrl = `https://vidmoly.me/embed-${vMatch[1]}.html`;
-  }
-  // 4. StreamRuby
-  else if (locLower.includes('streamruby') || locLower.includes('rubystream') || locLower.includes('rubyvidhub')) {
-    hosterName = 'StreamRuby';
-    height = 720;
-    const sMatch = embedUrl.match(/(?:streamruby|sruby|rubystream|rubyvidhub)\.(?:com|xyz|buzz)\/(?:embed-|e\/|d\/)?([a-zA-Z0-9]+)/i);
-    if (sMatch) finalUrl = `https://streamruby.com/embed-${sMatch[1]}.html`;
-  }
-  // 5. Vinovo
-  else if (locLower.includes('vinovo')) {
-    hosterName = 'Vinovo';
-    height = 720;
-  }
-  // 6. Vidara
-  else if (locLower.includes('vidara')) {
-    hosterName = 'Vidara';
-    height = 720;
-  }
-  // 7. Mixdrop
-  else if (locLower.includes('mixdrop') || locLower.includes('mxdrop')) {
-    hosterName = 'Mixdrop';
-    height = 720;
-  }
-  // 8. Upstream
-  else if (locLower.includes('upstream')) {
-    hosterName = 'Upstream';
-    height = 720;
-  }
-  // 9. Waaw / Netu
-  else if (locLower.includes('waaw') || locLower.includes('netu')) {
-    hosterName = 'Netu / Waaw';
-    height = 720;
-  }
-  // 10. DoodStream
-  else if (locLower.includes('dood') || locLower.includes('ds2play')) {
-    hosterName = 'DoodStream';
-    height = 720;
-  }
-  // 11. Generic fallback
-  else {
-    try {
-      const u = new URL(finalUrl);
-      hosterName = u.hostname.replace(/^www\./, '');
-    } catch (e) {
-      hosterName = 'Hoster';
-    }
-  }
-
-  const qualBadge = height >= 1080 ? '1080p FHD' : '720p HD';
-  return {
-    name: `[HU] DMDAMedia (${hosterName}) ${qualBadge}`,
-    title: `${cleanTitle} [${qualBadge}]\n🇭🇺 DMDAMedia / ${hosterName} • Szinkron • Közvetlen Lejátszó`,
-    url: finalUrl,
-    externalUrl: finalUrl,
-    playerUrl: finalUrl,
-    quality: height >= 1080 ? '1080p' : '720p',
-    height: height,
-    source: 'dmdamedia',
-    behaviorHints: { bingeGroup: `hu-dmdamedia-${hosterName.toLowerCase()}` }
-  };
-}
-
 const EXCLUDED_PATHS = new Set([
   '/filmek', '/sorozatok', '/hirek', '/kapcsolat', '/belepes',
   '/regisztracio', '/kereses', '/top-filmek', '/top-sorozatok',
@@ -127,9 +34,9 @@ const EXCLUDED_PATHS = new Set([
 /**
  * Cloudflare-bypassing request for DMDAMedia using TLS session ticket suppression
  */
-async function dmdaRequest(targetUrl, options = {}, clientIp = null) {
+async function dmdaRequest(targetUrl, options = {}, clientIp = null, signal = null) {
   try {
-    const res = await netmoziTlsRequest(targetUrl, { ...options, clientIp });
+    const res = await netmoziTlsRequest(targetUrl, { ...options, clientIp, signal: options.signal || signal || null });
     if (res && res.statusCode === 200 && res.body && res.body.length > 50) {
       return res.body;
     }
@@ -144,7 +51,7 @@ async function dmdaRequest(targetUrl, options = {}, clientIp = null) {
         ...(options.headers || {})
       },
       body: options.body,
-      signal: AbortSignal.timeout(5000)
+      signal: combineSignal(signal, 5000)
     });
     if (fRes.ok) return await fRes.text();
   } catch (e) {}
@@ -182,7 +89,7 @@ async function scrapeDMDAMedia(meta) {
           'Content-Type': 'application/x-www-form-urlencoded'
         },
         body
-      }, clientIp);
+      }, clientIp, meta.signal);
 
       if (!html) continue;
 
@@ -251,12 +158,14 @@ async function scrapeDMDAMedia(meta) {
         }
 
         try {
-          const pageHtml = await dmdaRequest(targetUrl, {}, clientIp);
+          const pageHtml = await dmdaRequest(targetUrl, {}, clientIp, meta.signal);
           if (!pageHtml) return;
 
+          let pageVerified = false;
           if (!isSeries) {
             const pageCheck = checkPageMetadata(pageHtml, meta);
             if (!pageCheck.match) return;
+            pageVerified = pageCheck.verified === true;
           }
 
           const iframes = [...pageHtml.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map(m => m[1]);
@@ -269,7 +178,7 @@ async function scrapeDMDAMedia(meta) {
             await Promise.all(uniqueTabs.map(async (tab) => {
               try {
                 const tabUrl = targetUrl + tab;
-                const tHtml = await dmdaRequest(tabUrl, {}, clientIp);
+                const tHtml = await dmdaRequest(tabUrl, {}, clientIp, meta.signal);
                 if (tHtml) {
                   const tIframes = [...tHtml.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map(m => m[1]);
                   for (const ti of tIframes) {
@@ -306,12 +215,12 @@ async function scrapeDMDAMedia(meta) {
                   const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
                   streams.push({
                     name: `[HU] DMDAMedia ${qualLabel}`,
-                    title: `${cleanItemTitle}\n🇭🇺 DMDAMedia (Videa) • ${qualLabel} • Szinkron`,
+                    title: `${cleanItemTitle}\n🇭🇺 DMDAMedia (Videa) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                     url: vs.url,
                     quality: vs.height >= 1080 ? '1080p' : vs.height >= 720 ? '720p' : '480p',
                     height: vs.height,
                     source: 'dmdamedia',
-                    yearVerified: true
+                    yearVerified: pageVerified
                   });
                 }
                 continue;
@@ -330,12 +239,12 @@ async function scrapeDMDAMedia(meta) {
                   const qualLabel = is.height >= 1080 ? '1080p FHD' : is.height >= 720 ? '720p HD' : `${is.height}p`;
                   streams.push({
                     name: `[HU] DMDAMedia ${qualLabel}`,
-                    title: `${cleanItemTitle}\n🇭🇺 DMDAMedia (Indavideo) • ${qualLabel} • Szinkron`,
+                    title: `${cleanItemTitle}\n🇭🇺 DMDAMedia (Indavideo) • ${qualLabel} • 🔊 Nyelv ismeretlen`,
                     url: is.url,
                     quality: is.height >= 1080 ? '1080p' : is.height >= 720 ? '720p' : '480p',
                     height: is.height,
                     source: 'dmdamedia',
-                    yearVerified: true
+                    yearVerified: pageVerified
                   });
                 }
                 continue;
@@ -353,6 +262,5 @@ async function scrapeDMDAMedia(meta) {
 }
 
 module.exports = {
-  scrapeDMDAMedia,
-  formatDMDAMediaHosterStream
+  scrapeDMDAMedia
 };

@@ -1,7 +1,11 @@
 const tls = require('node:tls');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
+const net = require('node:net');
+const { isProhibitedIp } = require('./safeFetch');
 const { UA } = require('./meta');
+const { combineSignal } = require('./deadline');
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 /**
  * Custom TLS 1.2/1.3 client with SSL_OP_NO_TICKET and modern browser cipher suite order.
@@ -25,30 +29,78 @@ function cfRequest(urlStr, options = {}, redirectCount = 4) {
     }
 
     if (parsed.protocol === 'http:') {
-      fetch(urlStr, {
-        method,
-        headers: { 'User-Agent': UA, ...headers },
-        body,
-        redirect: redirectCount > 0 ? 'follow' : 'manual',
-        signal: AbortSignal.timeout(timeoutMs)
-      })
-        .then(async (r) => {
-          const text = await r.text();
-          resolve({
+      // Phase 11G: manual redirect handling honoring redirectCount
+      // (previously undici followed up to 20 hops regardless), with
+      // per-hop validation and cross-host credential stripping.
+      (async () => {
+        let current = urlStr;
+        let currentHeaders = { 'User-Agent': UA, ...headers };
+        const stripSensitive = (h) => {
+          const out = {};
+          for (const [k, v] of Object.entries(h)) if (!/^(authorization|cookie|x-forwarded-for|x-real-ip|client-ip|forwarded)$/i.test(k)) out[k] = v;
+          return out;
+        };
+        for (let hop = 0; hop <= redirectCount; hop++) {
+          const r = await fetch(current, {
+            method,
+            headers: currentHeaders,
+            body,
+            redirect: 'manual',
+            signal: combineSignal(options.signal, timeoutMs)
+          });
+          if ([301, 302, 303, 307, 308].includes(r.status) && r.headers.get('location')) {
+            try { if (r.body && r.body.cancel) await r.body.cancel(); } catch {}
+            if (hop === redirectCount) return resolve(null);
+            let next;
+            try { next = new URL(r.headers.get('location'), current); } catch { return resolve(null); }
+            if (next.username || next.password) return resolve(null);
+            const nh = next.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+            if (net.isIP(nh) && isProhibitedIp(nh)) return resolve(null);
+            let ch = '';
+            try { ch = new URL(current).hostname.toLowerCase(); } catch {}
+            if (nh !== ch) currentHeaders = stripSensitive(currentHeaders);
+            current = next.href;
+            continue;
+          }
+          const clen = parseInt(r.headers.get('content-length') || '', 10);
+          if (Number.isFinite(clen) && clen > MAX_BODY_BYTES) return resolve(null);
+          let text = '';
+          if (r.body && typeof r.body.getReader === 'function') {
+            const reader = r.body.getReader();
+            const chunks = [];
+            let total = 0;
+            for (;;) {
+              const { done: rd, value } = await reader.read();
+              if (rd) break;
+              total += value.length;
+              if (total > MAX_BODY_BYTES) { try { await reader.cancel(); } catch {} return resolve(null); }
+              chunks.push(Buffer.from(value));
+            }
+            text = Buffer.concat(chunks).toString('utf8');
+          } else {
+            text = await r.text();
+            if (text.length > MAX_BODY_BYTES) return resolve(null);
+          }
+          return resolve({
             status: r.status,
             text,
-            finalUrl: r.url || urlStr,
+            finalUrl: current,
             headers: Object.fromEntries(r.headers.entries())
           });
-        })
-        .catch(() => resolve(null));
+        }
+        return resolve(null);
+      })().catch(() => resolve(null));
       return;
     }
 
     let settled = false;
+    let abortListener = null;
     const done = (val) => {
       if (!settled) {
         settled = true;
+        // Phase 10 (D3): detach the abort listener on every settle so
+        // shared parent signals do not accumulate listeners per hop.
+        if (options.signal && abortListener) { try { options.signal.removeEventListener('abort', abortListener); } catch {} abortListener = null; }
         resolve(val);
       }
     };
@@ -103,7 +155,12 @@ function cfRequest(urlStr, options = {}, redirectCount = 4) {
       }
     );
 
-    const MAX_CF_BODY_BYTES = 4 * 1024 * 1024;
+    const MAX_CF_BODY_BYTES = MAX_BODY_BYTES;
+    if (options.signal) {
+      abortListener = () => { clearTimeout(timer); try { socket.destroy(); } catch {} done(null); };
+      if (options.signal.aborted) abortListener();
+      else options.signal.addEventListener('abort', abortListener, { once: true });
+    }
     const chunks = [];
     let totalBytes = 0;
     socket.on('data', (c) => {
@@ -143,13 +200,29 @@ function cfRequest(urlStr, options = {}, redirectCount = 4) {
       }
 
       if ([301, 302, 303, 307, 308].includes(status) && redirectCount > 0 && respHeaders.location) {
-        let nextUrl;
+        let nextParsed;
         try {
-          nextUrl = new URL(respHeaders.location, urlStr).href;
+          nextParsed = new URL(respHeaders.location, urlStr);
         } catch {
           return done(null);
         }
-        return done(await cfRequest(nextUrl, options, redirectCount - 1));
+        // Phase 11G: validate redirect hops — no https downgrade, no
+        // credentials, no private literal destinations. Cross-host hops
+        // strip Authorization/Cookie/IP-identity headers.
+        const nh = nextParsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (nextParsed.protocol !== 'https:' || nextParsed.username || nextParsed.password
+          || (net.isIP(nh) && isProhibitedIp(nh))) {
+          return done(null);
+        }
+        let nextOptions = options;
+        if (nh !== parsed.hostname.toLowerCase()) {
+          const cleanHeaders = {};
+          for (const [k, v] of Object.entries(options.headers || {})) {
+            if (!/^(authorization|cookie|x-forwarded-for|x-real-ip|client-ip|forwarded)$/i.test(k)) cleanHeaders[k] = v;
+          }
+          nextOptions = { ...options, headers: cleanHeaders };
+        }
+        return done(await cfRequest(nextParsed.href, nextOptions, redirectCount - 1));
       }
 
       let bodyBuf = raw.subarray(sep + 4);
@@ -170,11 +243,14 @@ function cfRequest(urlStr, options = {}, redirectCount = 4) {
 
       try {
         if (/content-encoding:\s*gzip/i.test(headerPart)) {
-          bodyBuf = zlib.gunzipSync(bodyBuf);
+          bodyBuf = zlib.gunzipSync(bodyBuf, { maxOutputLength: MAX_BODY_BYTES });
         } else if (/content-encoding:\s*deflate/i.test(headerPart)) {
-          bodyBuf = zlib.inflateSync(bodyBuf);
+          bodyBuf = zlib.inflateSync(bodyBuf, { maxOutputLength: MAX_BODY_BYTES });
         }
-      } catch {}
+      } catch { return done(null); }
+      // Phase 11G: enforce the cap on the DECOMPRESSED body too
+      // (previously gunzip/inflate ran after the raw-byte cap unchecked).
+      if (bodyBuf.length > MAX_BODY_BYTES) return done(null);
 
       done({
         status,
