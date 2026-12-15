@@ -700,6 +700,12 @@ async function getStreams(type, rawId, config = {}) {
       const verA = a.yearVerified !== false ? 1 : 0;
       const verB = b.yearVerified !== false ? 1 : 0;
       if (verB !== verA) return verB - verA;
+      // Playback-safe ordering: explicitly unverified HLS (playlist never
+      // probed, e.g. VOE CMAF whose video EXTINF can be mistimed on source)
+      // ranks below any verified/direct stream, but is never dropped.
+      const unverifiedHlsA = a.hlsVerified === false ? 1 : 0;
+      const unverifiedHlsB = b.hlsVerified === false ? 1 : 0;
+      if (unverifiedHlsA !== unverifiedHlsB) return unverifiedHlsA - unverifiedHlsB;
       const heightA = a.height || 0;
       const heightB = b.height || 0;
       if (heightB !== heightA) return heightB - heightA;

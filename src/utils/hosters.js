@@ -1,5 +1,5 @@
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const { unpackPacker, decodeVoePayload, resolveRpmStream } = require('./crypto_decoders');
+const { unpackPacker, decodeVoePayload, resolveRpmStream, probeHlsHeight } = require('./crypto_decoders');
 const { extractVideaStreams, extractIndavideoStreams } = require('./videa_indavideo');
 
 /**
@@ -296,14 +296,21 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
     if (jsonScriptMatch) {
       const data = decodeVoePayload(jsonScriptMatch[1]);
       if (data) {
+        const mp4Url = data.direct_access_url && data.direct_access_url.startsWith('http') ? data.direct_access_url : null;
+        let hlsHeight = 0;
+        if (data.source && data.source.startsWith('http') && mp4Url && typeof probeHlsHeight === 'function') {
+          hlsHeight = await probeHlsHeight(data.source, headers);
+        }
         if (data.source && data.source.startsWith('http')) {
+          const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
           streams.push({
-            name: `🇭🇺 ${sourceLabel}\n1080p HLS`,
-            title: `🎬 ${customTitle || sourceLabel}\n📺 1080p HLS (m3u8) • 🔊 Magyar • 🌐 VOE Direct`,
+            name: `🇭🇺 ${sourceLabel}\n${label} HLS`,
+            title: `🎬 ${customTitle || sourceLabel}\n📺 ${label} HLS (m3u8) • 🔊 Magyar • 🌐 VOE Direct`,
             url: data.source,
             playerUrl: currentUrl,
-            quality: '1080p',
-            height: 1080,
+            quality: label,
+            height: hlsHeight,
+            hlsVerified: hlsHeight > 0,
             isHls: true,
             hoster: 'VOE',
             headers,
@@ -313,14 +320,15 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
             }
           });
         }
-        if (data.direct_access_url && data.direct_access_url.startsWith('http')) {
+        if (mp4Url) {
+          const mp4Height = hlsHeight || 720;
           streams.push({
-            name: `🇭🇺 ${sourceLabel}\n720p MP4`,
+            name: `🇭🇺 ${sourceLabel}\n${mp4Height}p MP4`,
             title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Magyar • 🌐 VOE Direct`,
-            url: data.direct_access_url,
+            url: mp4Url,
             playerUrl: currentUrl,
-            quality: '720p',
-            height: 720,
+            quality: `${mp4Height}p`,
+            height: mp4Height,
             isHls: false,
             hoster: 'VOE',
             headers,

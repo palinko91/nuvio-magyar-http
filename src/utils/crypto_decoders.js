@@ -249,6 +249,41 @@ function decodeVoePayload(encoded) {
  * On Self-Host (!process.env.VERCEL), the server shares the user's home IP so VOE streams play natively at full speed.
  * On Vercel, VOE URLs are skipped because Vercel's datacenter IP differs from the viewer's home IP.
  */
+/** Max RESOLUTION height declared in an HLS master playlist (0 if none). */
+function parseHlsHeight(playlistText) {
+  let max = 0;
+  const re = /RESOLUTION=\d+x(\d+)/g;
+  let m;
+  const text = String(playlistText || '');
+  while ((m = re.exec(text)) !== null) {
+    const h = parseInt(m[1], 10);
+    if (h > max) max = h;
+  }
+  return max;
+}
+
+/**
+ * Fetch an HLS master playlist and report its declared height. VOE serves
+ * CMAF fMP4 whose per-segment EXTINF can be wrong on the video rendition:
+ * some TV players render that as audio-only/black while the MP4 sibling
+ * (same essence) plays. We cannot repair the playlist here, so honest
+ * labelling + ordering (MP4 sibling first when heights tie) is the fix:
+ * unverified HLS is tagged hlsVerified:false and demoted by the sort.
+ */
+async function probeHlsHeight(url, headers = {}, timeoutMs = 2500) {
+  try {
+    if (!url) return 0;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', ...headers },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) return 0;
+    return parseHlsHeight(await res.text());
+  } catch {
+    return 0;
+  }
+}
+
 async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
   if (process.env.VERCEL || process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.NETMOZI_REMOTE === '1') {
     return [];
@@ -282,25 +317,35 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId) {
         const decoded = decodeVoePayload(scriptMatch[1]);
         if (decoded) {
           const hlsUrl = decoded.source || decoded.file;
+          const mp4Url = decoded.direct_access_url && decoded.direct_access_url.startsWith('http') ? decoded.direct_access_url : null;
+          // Probe the master only when an MP4 sibling exists (the case
+          // where ordering matters); label from the playlist, never invent.
+          let hlsHeight = 0;
+          if (hlsUrl && hlsUrl.startsWith('http') && mp4Url) {
+            hlsHeight = await probeHlsHeight(hlsUrl);
+          }
           if (hlsUrl && hlsUrl.startsWith('http')) {
+            const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
             streams.push({
-              name: `[HU] ${providerName} (VOE) 1080p FHD`,
-              title: `${title}\n🇭🇺 ${providerName} • VOE HLS • 1080p • Self-Host Közvetlen Stream`,
+              name: `[HU] ${providerName} (VOE) ${label}`,
+              title: `${title}\n🇭🇺 ${providerName} • VOE HLS • ${label} • Self-Host Közvetlen Stream`,
               url: hlsUrl,
-              quality: '1080p',
-              height: 1080,
+              quality: label,
+              height: hlsHeight,
+              hlsVerified: hlsHeight > 0,
               source: sourceId || providerName.toLowerCase(),
               yearVerified: true,
               behaviorHints: { bingeGroup: `hu-${sourceId || providerName.toLowerCase()}-voe-hls` }
             });
           }
-          if (decoded.direct_access_url && decoded.direct_access_url.startsWith('http')) {
+          if (mp4Url) {
+            const mp4Height = hlsHeight || 720;
             streams.push({
-              name: `[HU] ${providerName} (VOE MP4) 720p HD`,
-              title: `${title}\n🇭🇺 ${providerName} • VOE MP4 • 720p • Self-Host Közvetlen Stream`,
-              url: decoded.direct_access_url,
-              quality: '720p',
-              height: 720,
+              name: `[HU] ${providerName} (VOE MP4) ${mp4Height}p HD`,
+              title: `${title}\n🇭🇺 ${providerName} • VOE MP4 • ${mp4Height}p • Self-Host Közvetlen Stream`,
+              url: mp4Url,
+              quality: `${mp4Height}p`,
+              height: mp4Height,
               source: sourceId || providerName.toLowerCase(),
               yearVerified: true,
               behaviorHints: { bingeGroup: `hu-${sourceId || providerName.toLowerCase()}-voe-mp4` }
@@ -321,5 +366,7 @@ module.exports = {
   resolveRpmStream,
   unpackPacker,
   decodeHunter,
-  decodeVoePayload
+  decodeVoePayload,
+  parseHlsHeight,
+  probeHlsHeight
 };

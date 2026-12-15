@@ -105,7 +105,11 @@ function safeDecodeURIComponent(v) {
  *
  * Legacy formats (accepted for backward compatibility):
  *   sorozatcc:series:{seriesId}[:{season}[:{episode}[:{title}]]]
- * where a numeric 4th part means season (a slug is never purely numeric).
+ * where a numeric 4th part means season. Some slugs ARE purely numeric
+ * (e.g. the series "1923" -> slug "1923"): a numeric 4th part is treated
+ * as a slug when the slug registry confirms it, when it is implausible
+ * as a season number (>200), or when the id has the canonical 4-segment
+ * shape slug:season:episode:title (three numerics then a title part).
  *
  * Returns { seriesId, slug, season, episode, title } or null for malformed
  * ids. Never throws. Never mistakes an episode title for a slug.
@@ -121,11 +125,19 @@ function parseSorozatCcId(rawId) {
     const p6 = parts[6] || '';
     if (!p3) return out;
     if (/^\d+$/.test(p3)) {
-      out.season = parseInt(p3, 10);
-      if (p4 && !/^\d+$/.test(p4)) return null;
-      if (p4) out.episode = parseInt(p4, 10);
-      if (p5) out.title = safeDecodeURIComponent(p5);
-      return out;
+      const n3 = parseInt(p3, 10);
+      let registrySlug = '';
+      try { registrySlug = getSorozatCcSlug(parts[2]); } catch {}
+      const tripleNumericWithTitle = /^\d+$/.test(p4) && /^\d+$/.test(p5) && !!p6;
+      const p3IsSlug = registrySlug === p3 || n3 > 200 || tripleNumericWithTitle;
+      if (!p3IsSlug) {
+        out.season = n3;
+        if (p4 && !/^\d+$/.test(p4)) return null;
+        if (p4) out.episode = parseInt(p4, 10);
+        if (p5) out.title = safeDecodeURIComponent(p5);
+        return out;
+      }
+      // Purely numeric slug: fall through to the slug branch below.
     }
     if (!isSorozatCcSlug(p3)) return null;
     out.slug = p3;
@@ -419,10 +431,13 @@ async function searchSorozatCc(query, type = null) {
     if (clean.length < 2) return [];
     const cacheKey = normalizeTitle(clean);
     const cached = searchCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < SEARCH_CACHE_TTL_MS) return cached.results;
+    if (cached && Date.now() - cached.ts < (cached.ttlMs || SEARCH_CACHE_TTL_MS)) return cached.results;
     const res = await livewireCall(`${BASE}/`, 'search', { updates: { searchkeyword: clean } });
     const results = res && res.html ? parseSeriesSearchResults(res.html) : [];
-    setBoundedCache(searchCache, cacheKey, { ts: Date.now(), results }, MAX_SEARCH_CACHE);
+    // Empty results may be a transient Livewire failure: cache them only
+    // briefly so a failure cannot suppress discovery for hours.
+    const ttlMs = results.length ? SEARCH_CACHE_TTL_MS : 2 * 60 * 1000;
+    setBoundedCache(searchCache, cacheKey, { ts: Date.now(), results, ttlMs }, MAX_SEARCH_CACHE);
     return results;
   } catch {
     return [];
@@ -977,8 +992,9 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     if (pageTitle) timedCacheSet(sorozatccTitleCache, String(seriesId), pageTitle);
     if (slug) timedCacheSet(sorozatccSlugCache, String(seriesId), slug);
 
-    const rows = parseEpisodeRows(seasonHtml)
-      .filter(r => !r.seriesId || String(r.seriesId) === String(seriesId));
+    let rows = parseEpisodeRows(seasonHtml);
+    if (rows.length === 0) rows = parseEpisodeRowsFallback(seasonHtml, seriesId);
+    rows = rows.filter(r => !r.seriesId || String(r.seriesId) === String(seriesId));
     const target = pickEpisode(rows, targetEpisode);
     if (!target) return [];
 
@@ -1079,12 +1095,16 @@ async function searchSorozatCcCatalog(query, type = null) {
 // that exact IMDb id — title similarity alone never merges.
 const imdbMappingCache = new Map();
 const IMDB_MAPPING_TTL_MS = 6 * 60 * 60 * 1000;
+const IMDB_MAPPING_NEGATIVE_TTL_MS = 10 * 60 * 1000;
 async function findSorozatCcSeriesByImdb(imdbId, titleHints, opts = {}) {
   const tt = String(imdbId || '').trim();
   if (!/^tt\d+$/i.test(tt)) return null;
   const cacheKey = `${tt}|${(titleHints || []).filter(Boolean).join('|')}`;
   const hit = imdbMappingCache.get(cacheKey);
-  if (hit && Date.now() - hit.ts < IMDB_MAPPING_TTL_MS) return hit.value;
+  // Negative results (no verified mapping) may be a transient search/page
+  // failure: expire them quickly so they cannot suppress merging for 6h.
+  const hitTtl = hit && hit.value ? IMDB_MAPPING_TTL_MS : IMDB_MAPPING_NEGATIVE_TTL_MS;
+  if (hit && Date.now() - hit.ts < hitTtl) return hit.value;
   const searchFn = typeof opts.searchFn === 'function' ? opts.searchFn : searchSorozatCc;
   const fetchPageFn = typeof opts.fetchPageFn === 'function' ? opts.fetchPageFn : fetchSeasonPage;
   let result = null;

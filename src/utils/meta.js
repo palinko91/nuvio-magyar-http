@@ -911,7 +911,7 @@ async function getSeriesEpisodes(imdbId) {
       const seriesKey = `sorozatcc:${String(imdbId).split(':')[2] || imdbId}`;
       if (seriesEpisodesCache.has(seriesKey)) return seriesEpisodesCache.get(seriesKey);
       const res = await getSorozatCcSeriesEpisodes(imdbId);
-      if (res) seriesEpisodesCache.set(seriesKey, res);
+      if (res) seriesEpisodesCache.set(seriesKey, res, res.complete === false ? 10 * 60 * 1000 : undefined);
       return res || null;
     } catch (e) {
       return null;

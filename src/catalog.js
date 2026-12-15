@@ -1125,9 +1125,17 @@ async function fetchMetaUncached(type, id, baseHost) {
               if (epData) {
                 mergeSorozatCcEpisodes(data.meta, epData);
                 attachCompleteness(data.meta, epData.complete !== false);
+              } else {
+                // Unknown != complete: short TTL so a transient crawl
+                // failure cannot freeze the Cinemeta-only list for 6h.
+                attachCompleteness(data.meta, false);
               }
+            } else {
+              attachCompleteness(data.meta, false);
             }
-          } catch {}
+          } catch {
+            try { attachCompleteness(data.meta, false); } catch {}
+          }
         }
         return data;
       }
