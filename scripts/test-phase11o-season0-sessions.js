@@ -116,7 +116,7 @@ async function checkAsync(name, fn) {
     if (u.pathname === '/streamruby./embed.html') { embedHits++; return send(200, `<html><script>var m="${base}/master.m3u8";</script></html>`, 'text/html'); }
     if (u.pathname === '/master.m3u8') return send(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nvariant.m3u8\n', 'application/vnd.apple.mpegurl');
     if (u.pathname === '/variant.m3u8') return send(200, '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n', 'application/vnd.apple.mpegurl');
-    if (u.pathname === '/seg0.ts') return send(200, Buffer.from('SEG0DATA'), 'video/MP2T');
+    if (u.pathname === '/seg0.ts') return send(200, Buffer.concat([Buffer.from([0x47, 0x40, 0x00, 0x10]), Buffer.from('SEG0DATA')]), 'video/MP2T');
     return send(404, 'nf');
   });
   const proxy = http.createServer(async (req, res) => {
@@ -137,6 +137,9 @@ async function checkAsync(name, fn) {
     const s2 = await resolveExtraNetMoziHoster(watchUrl, 'Test', 'Ep 1', pxBase, null);
     assert.strictEqual(s1.length, 1); assert.strictEqual(s2.length, 1);
     assert.strictEqual(s1[0].url, s2[0].url, 'same sid URL reused');
+    // Phase 11T: proxied backend-session streams must not carry
+    // present-but-empty proxyHeaders (triggers player local /proxy/).
+    assert.ok(!(s1[0].behaviorHints && s1[0].behaviorHints.proxyHeaders), 'no empty proxyHeaders on proxied fallback stream');
     assert.strictEqual(embedHits - before, 2, 'prepare still runs per call (no verdict caching)');
     const forRef = [..._sessions.values()].filter(s => s.refUrl).length;
     assert.strictEqual(forRef, 1, 'exactly one live session for the refUrl');
@@ -162,7 +165,7 @@ async function checkAsync(name, fn) {
     assert.ok(vr.includes('/proxy-ruby-fb/'));
     const segRel = vr.split(/\r?\n/).find(l => l.startsWith('/proxy-ruby-fb/'));
     const seg = await (await fetch(pxBase + segRel)).text();
-    assert.strictEqual(seg, 'SEG0DATA');
+    assert.ok(seg.includes('SEG0DATA'), 'TS segment body served');
   });
 
   upstream.close(); proxy.close();

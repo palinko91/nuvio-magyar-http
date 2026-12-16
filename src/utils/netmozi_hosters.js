@@ -283,9 +283,14 @@ function buildStreamObject({ url, playerUrl, sourceLabel, customTitle, hosterNam
     hoster: hosterName,
     source: 'netmozi',
     headers: reqHeaders,
+    // Phase 11T: an empty proxyHeaders object still triggers the
+    // player's local /proxy/ route (which breaks relative HLS
+    // segment paths) while injecting no headers — proxied backend
+    // sessions (headers {}) must omit it entirely. Direct streams
+    // with real headers keep it.
     behaviorHints: {
       notWebReady: false,
-      proxyHeaders: { request: reqHeaders }
+      ...(Object.keys(reqHeaders).length > 0 ? { proxyHeaders: { request: reqHeaders } } : {})
     }
   };
 }

@@ -391,6 +391,12 @@ async function tryRemintRubySession(sess, signal) {
           sess.masterUrl = dec.masterUrl;
           sess.fbUrls = [];
           sess._fbIndex = new Map();
+          // Phase 11U: _fbPath/_fbByPath intentionally SURVIVE the
+          // remint — they hold generation-independent structural
+          // positions ('<playlist ordinal>/<segment ordinal>'), and
+          // a held index from another playlist of the old generation
+          // can only be healed positionally if its path is retained.
+          // Fresh rewrites overwrite both maps before any lookup.
           return true;
         }
         if (dec.mode !== 'muxed-hu' && dec.mode !== 'remux') {
@@ -404,6 +410,8 @@ async function tryRemintRubySession(sess, signal) {
         sess.huSegs = dec.mode === 'remux' ? dec.huSegs : null;
         sess.fbUrls = [];
         sess._fbIndex = new Map();
+        // Phase 11U: _fbPath/_fbByPath survive for the same reason
+        // as in the fallback branch above (see comment there).
         return true;
       } catch {
         return false;
@@ -456,21 +464,62 @@ function resolveProxyBase(hostUrl) {
 // target is stored in the session (append-only; cleared on re-mint).
 // Nested playlists served through those URLs are re-rewritten the
 // same way, so no segment ever needs client-side hoster headers.
-function rewriteFallbackPlaylist(body, baseUrl, sess, sid) {
+// Phase 11T: only the server's own private-prefix shape is ever
+// baked into rewritten URIs (req._privatePrefix is set by the
+// ACCESS_KEY middleware in server.js; anything else is ignored).
+function sanitizePrivatePrefix(v) {
+  const s = String(v || '').trim();
+  return /^\/p\/[A-Za-z0-9_-]+$/.test(s) ? s : '';
+}
+// Phase 11T: classify upstream bytes before serving them as media.
+// An expired signed URL can return an HTTP-200 HTML/JSON error page;
+// serving that at a segment/playlist URL is exactly the player's
+// "unrecognized file format". TS sync byte, fMP4 box type at offset
+// 4, or an HLS playlist signature are the only playable shapes.
+function classifyMediaBytes(buf) {
+  if (!buf || !buf.length) return 'empty';
+  const head = buf.subarray(0, Math.min(buf.length, 32));
+  if (head.toString('utf8').trimStart().startsWith('#EXTM3U')) return 'playlist';
+  // TS: sync byte now, and at every 188-byte packet boundary present
+  // (a long body starting with 'G' but no packet sync is not TS).
+  if (buf[0] === 0x47 && (buf.length < 188 || buf[188] === 0x47)) return 'media';
+  if (buf.length >= 8) {
+    const box = head.subarray(4, 8).toString('latin1');
+    if (box === 'ftyp' || box === 'styp' || box === 'moof' || box === 'mdat' || box === 'free' || box === 'skip') return 'media';
+  }
+  return 'other';
+}
+function rewriteFallbackPlaylist(body, baseUrl, sess, sid, pathPrefix = '', uriPrefix = '') {
   if (!Array.isArray(sess.fbUrls)) sess.fbUrls = [];
   if (!(sess._fbIndex instanceof Map)) sess._fbIndex = new Map();
+  // Phase 11T: structural path per index (master ordinal / nested
+  // playlist ordinal / segment ordinal), so a segment held by the
+  // player can be re-resolved positionally after a re-mint rotates
+  // every signed URL and clears fbUrls.
+  if (!(sess._fbPath instanceof Map)) sess._fbPath = new Map();
+  if (!(sess._fbByPath instanceof Map)) sess._fbByPath = new Map();
+  let ord = 0;
   const push = (uri) => {
+    const myOrd = ord++;
+    const path = pathPrefix ? `${pathPrefix}/${myOrd}` : `${myOrd}`;
     const abs = new URL(uri, baseUrl);
     if (abs.protocol !== 'http:' && abs.protocol !== 'https:') throw new Error('scheme');
     const href = abs.href;
     // Phase 11N: dedupe identical URLs so repeated playlist fetches
     // do not grow fbUrls without bound; indices stay stable.
-    if (sess._fbIndex.has(href)) return `/proxy-ruby-fb/${sid}/${sess._fbIndex.get(href)}`;
+    if (sess._fbIndex.has(href)) {
+      const idx = sess._fbIndex.get(href);
+      sess._fbByPath.set(path, idx);
+      if (!sess._fbPath.has(idx)) sess._fbPath.set(idx, path);
+      return `${uriPrefix}/proxy-ruby-fb/${sid}/${idx}`;
+    }
     if (sess.fbUrls.length >= 20000) throw new Error('fb-cap');
     sess.fbUrls.push(href);
     const idx = sess.fbUrls.length - 1;
     sess._fbIndex.set(href, idx);
-    return `/proxy-ruby-fb/${sid}/${idx}`;
+    sess._fbPath.set(idx, path);
+    sess._fbByPath.set(path, idx);
+    return `${uriPrefix}/proxy-ruby-fb/${sid}/${idx}`;
   };
   return body.split(/\r?\n/).map((line) => {
     const trimmed = line.trim();
@@ -530,7 +579,7 @@ async function handleRubyProxy(req, res) {
           if (up2 && (up2.status === 200 || up2.status === 206)) {
             const body2 = await up2.text();
             if (body2.trimStart().startsWith('#EXTM3U')) {
-              const rewritten2 = rewriteFallbackPlaylist(body2, up2.url || sess.masterUrl, sess, pm[1]);
+              const rewritten2 = rewriteFallbackPlaylist(body2, up2.url || sess.masterUrl, sess, pm[1], '', sanitizePrivatePrefix(req._privatePrefix));
               res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
               res.end(rewritten2);
               return true;
@@ -540,7 +589,7 @@ async function handleRubyProxy(req, res) {
         sendText(502, 'upstream playlist failed - refresh stream list');
         return true;
       }
-      const rewritten = rewriteFallbackPlaylist(body, up.url || sess.masterUrl, sess, pm[1]);
+      const rewritten = rewriteFallbackPlaylist(body, up.url || sess.masterUrl, sess, pm[1], '', sanitizePrivatePrefix(req._privatePrefix));
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
       res.end(rewritten);
       return true;
@@ -555,7 +604,20 @@ async function handleRubyProxy(req, res) {
       if (up.headers.get('content-length')) oh['Content-Length'] = up.headers.get('content-length');
       res.writeHead(up.status, oh); res.end(); return true;
     }
-    const body = await up.text();
+    let body = await up.text();
+    // Phase 11T: same HTTP-200 error-page gate as the fallback master
+    // branch — an expired signed variant URL must not be rewritten
+    // and served as a playlist. Remint once, then fail closed.
+    if (!body.trimStart().startsWith('#EXTM3U')) {
+      if (method === 'GET' && await tryRemintRubySession(sess, ctrl.signal)) {
+        const up2 = await safeFetchText(sess.variantUrl, { method, headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+        if (up2 && (up2.status === 200 || up2.status === 206)) {
+          const body2 = await up2.text();
+          if (body2.trimStart().startsWith('#EXTM3U')) body = body2;
+        }
+      }
+      if (!body.trimStart().startsWith('#EXTM3U')) { sendText(502, 'upstream playlist failed - refresh stream list'); return true; }
+    }
     // Phase 11K (Agent D): rewrite by POSITION, not exact-string match
     // against the prepare-time snapshot (rotated signed query strings
     // previously failed the match and leaked the upstream URL to the
@@ -567,7 +629,7 @@ async function handleRubyProxy(req, res) {
       const trimmed = line.trim();
       if (trimmed && !trimmed.startsWith('#')) {
         segLines.push(trimmed);
-        return `/proxy-ruby-seg/${pm[1]}/${segPos++}`;
+        return `${sanitizePrivatePrefix(req._privatePrefix)}/proxy-ruby-seg/${pm[1]}/${segPos++}`;
       }
       if (line.startsWith('#') && /URI="[^"]+"/.test(line)) {
         // Never leak a signed upstream URI from any playlist tag
@@ -585,30 +647,86 @@ async function handleRubyProxy(req, res) {
   if (fm) {
     const sess = rubySessions.get(fm[1]);
     const idx = Number(fm[2]);
-    if (!sess || sess.mode !== 'fallback' || !Array.isArray(sess.fbUrls) || !sess.fbUrls[idx]
+    // Phase 11U: a held index from a previous generation may be out
+    // of range in the new fbUrls (remint cleared it) while its
+    // structural path is retained — accept it and heal positionally
+    // below instead of 410ing before the retry can run.
+    const retainedPath = (sess && sess._fbPath instanceof Map && typeof sess._fbPath.get(idx) === 'string')
+      ? sess._fbPath.get(idx) : null;
+    if (!sess || sess.mode !== 'fallback' || !Array.isArray(sess.fbUrls) || (!sess.fbUrls[idx] && !retainedPath)
       || Date.now() - sess.created > 2 * 60 * 60 * 1000) {
       sendText(410, 'diag session expired - refresh stream list'); return true;
     }
+    // Phase 11T: capture the held target + structural path BEFORE any
+    // await — a concurrent request's re-mint clears fbUrls, and the
+    // positional retry below needs the path the player was given.
+    const heldUrl = sess.fbUrls[idx] || null;
+    const heldPath = (sess._fbPath instanceof Map && typeof sess._fbPath.get(idx) === 'string')
+      ? sess._fbPath.get(idx) : null;
+    const uriPrefix = sanitizePrivatePrefix(req._privatePrefix);
     sess.created = Date.now();
     rubySessions.delete(fm[1]); rubySessions.set(fm[1], sess);
     const ctrl = new AbortController();
     res.on('close', () => { try { ctrl.abort(); } catch {} });
     req.on('aborted', () => { try { ctrl.abort(); } catch {} });
+    const fetchFb = async (u) => {
+      if (!u) return null;
+      try {
+        const r = await safeFetchBytes(u, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
+        if (r.status !== 200 && r.status !== 206) return null;
+        return { buf: Buffer.from(await r.arrayBuffer()), ct: r.headers.get('content-type'), url: r.url || u };
+      } catch { return null; }
+    };
+    // Re-resolve the same structural segment position in the fresh
+    // (post-remint) tree: fresh master -> each nested playlist on the
+    // path -> the segment. Returns fetched bytes or null. Bounded:
+    // one master fetch + one fetch per path level + one segment fetch.
+    const resolveFbByPath = async (path) => {
+      if (!path || !sess.masterUrl) return null;
+      try {
+        const mUp = await safeFetchText(sess.masterUrl, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 }).catch(() => null);
+        if (!mUp || (mUp.status !== 200 && mUp.status !== 206)) return null;
+        const mBody = await mUp.text();
+        if (!mBody.trimStart().startsWith('#EXTM3U')) return null;
+        rewriteFallbackPlaylist(mBody, mUp.url || sess.masterUrl, sess, fm[1], '', uriPrefix);
+        if (!(sess._fbByPath instanceof Map)) return null;
+        const parts = path.split('/');
+        let prefix = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+          prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+          const plIdx = sess._fbByPath.get(prefix);
+          if (plIdx === undefined || !sess.fbUrls[plIdx]) return null;
+          const pl = await fetchFb(sess.fbUrls[plIdx]);
+          if (!pl || classifyMediaBytes(pl.buf) !== 'playlist') return null;
+          rewriteFallbackPlaylist(pl.buf.toString('utf8'), pl.url, sess, fm[1], prefix, uriPrefix);
+        }
+        const segIdx = sess._fbByPath.get(path);
+        if (segIdx === undefined || !sess.fbUrls[segIdx]) return null;
+        return fetchFb(sess.fbUrls[segIdx]);
+      } catch { return null; }
+    };
     try {
-      let r = await safeFetchBytes(sess.fbUrls[idx], { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
-      if (r.status !== 200 && r.status !== 206) {
-        // Renew the session in place so the player's next playlist
-        // fetch gets fresh signed URLs; this segment index is stale.
+      let fetched = await fetchFb(heldUrl);
+      let kind = fetched ? classifyMediaBytes(fetched.buf) : 'empty';
+      if (!fetched || kind === 'empty' || kind === 'other') {
+        // Phase 11T: aged signed URL — upstream non-200, or HTTP-200
+        // HTML/JSON error page. Remint once (single-flight/throttled
+        // inside tryRemint) and retry THIS segment positionally in
+        // the fresh tree, exactly like the verified modes. The error
+        // body is never served as media.
         await tryRemintRubySession(sess, ctrl.signal);
-        sendText(502, 'upstream segment failed - refresh stream list');
-        return true;
+        fetched = await resolveFbByPath(heldPath);
+        kind = fetched ? classifyMediaBytes(fetched.buf) : 'empty';
+        if (!fetched || (kind !== 'playlist' && kind !== 'media')) {
+          sendText(502, 'upstream segment failed - refresh stream list');
+          return true;
+        }
       }
-      const buf = Buffer.from(await r.arrayBuffer());
-      const head = buf.subarray(0, Math.min(buf.length, 64)).toString('utf8').trimStart();
-      if (head.startsWith('#EXTM3U')) {
+      const buf = fetched.buf;
+      if (kind === 'playlist') {
         // Nested variant/rendition playlist: rewrite recursively.
         const text = buf.toString('utf8');
-        const rewritten = rewriteFallbackPlaylist(text, r.url || sess.fbUrls[idx], sess, fm[1]);
+        const rewritten = rewriteFallbackPlaylist(text, fetched.url || heldUrl, sess, fm[1], heldPath || '', uriPrefix);
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
         if (req.method === 'HEAD') { res.end(); return true; }
         res.end(rewritten);
@@ -632,7 +750,7 @@ async function handleRubyProxy(req, res) {
         res.end(); return true;
       }
       const slice = partial ? buf.subarray(start, end + 1) : buf;
-      const ct = r.headers.get('content-type');
+      const ct = fetched.ct;
       const outH = {
         'Content-Type': ct || 'video/MP2T',
         'Content-Length': String(slice.length),
@@ -910,6 +1028,8 @@ module.exports = {
   registerRubySession,
   handleRubyProxy,
   rewriteFallbackPlaylist,
+  classifyMediaBytes,
+  sanitizePrivatePrefix,
   tryRemintRubySession,
   pruneRubySessions,
   _setFetchTimeoutMsForTests,

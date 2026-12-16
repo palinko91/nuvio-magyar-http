@@ -79,18 +79,37 @@ function registerHlsProxySession({ targetUrl, referer } = {}) {
   return sid;
 }
 
-function rewritePlaylist(body, baseUrl, sess, sid) {
+// Phase 11T: same private-prefix + media-signature rules as the
+// StreamRuby proxy (see streamruby.js). Duplicated deliberately to
+// keep the two proxy modules decoupled.
+function sanitizePrivatePrefix(v) {
+  const s = String(v || '').trim();
+  return /^\/p\/[A-Za-z0-9_-]+$/.test(s) ? s : '';
+}
+function classifyMediaBytes(buf) {
+  if (!buf || !buf.length) return 'empty';
+  const head = buf.subarray(0, Math.min(buf.length, 32));
+  if (head.toString('utf8').trimStart().startsWith('#EXTM3U')) return 'playlist';
+  if (buf[0] === 0x47 && (buf.length < 188 || buf[188] === 0x47)) return 'media';
+  if (buf.length >= 8) {
+    const box = head.subarray(4, 8).toString('latin1');
+    if (box === 'ftyp' || box === 'styp' || box === 'moof' || box === 'mdat' || box === 'free' || box === 'skip') return 'media';
+  }
+  return 'other';
+}
+
+function rewritePlaylist(body, baseUrl, sess, sid, uriPrefix = '') {
   if (!(sess._index instanceof Map)) sess._index = new Map();
   const push = (uri) => {
     const abs = new URL(uri, baseUrl);
     if (abs.protocol !== 'http:' && abs.protocol !== 'https:') throw new Error('scheme');
     const href = abs.href;
-    if (sess._index.has(href)) return `/proxy-hls-seg/${sid}/${sess._index.get(href)}`;
+    if (sess._index.has(href)) return `${uriPrefix}/proxy-hls-seg/${sid}/${sess._index.get(href)}`;
     if (sess.urls.length >= 20000) throw new Error('urls-cap');
     sess.urls.push(href);
     const idx = sess.urls.length - 1;
     sess._index.set(href, idx);
-    return `/proxy-hls-seg/${sid}/${idx}`;
+    return `${uriPrefix}/proxy-hls-seg/${sid}/${idx}`;
   };
   return body.split(/\r?\n/).map((line) => {
     const trimmed = line.trim();
@@ -175,7 +194,12 @@ async function handleHlsProxy(req, res) {
         res.writeHead(up.status, oh); res.end(); return true;
       }
       const body = await up.text();
-      const rewritten = rewritePlaylist(body, up.url || sess.targetUrl, sess, sid);
+      // Phase 11T: HTTP-200 error pages (expired signed target) must
+      // fail closed, never be rewritten and served as a playlist.
+      // This proxy has no re-mint context (target+Referer only), so
+      // there is no positional retry here — see streamruby.js.
+      if (!body.trimStart().startsWith('#EXTM3U')) { sendText(502, 'upstream playlist failed - refresh stream list'); return true; }
+      const rewritten = rewritePlaylist(body, up.url || sess.targetUrl, sess, sid, sanitizePrivatePrefix(req._privatePrefix));
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
       res.end(rewritten);
       return true;
@@ -186,14 +210,17 @@ async function handleHlsProxy(req, res) {
     const r = await safeFetchBytes(target, { headers: sess.headers, signal: ctrl.signal, timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 16 * 1024 * 1024 });
     if (r.status !== 200 && r.status !== 206) { sendText(502, 'upstream segment failed'); return true; }
     const buf = Buffer.from(await r.arrayBuffer());
-    const head = buf.subarray(0, Math.min(buf.length, 64)).toString('utf8').trimStart();
-    if (head.startsWith('#EXTM3U')) {
-      const rewritten = rewritePlaylist(buf.toString('utf8'), r.url || target, sess, sid);
+    const kind = classifyMediaBytes(buf);
+    if (kind === 'playlist') {
+      const rewritten = rewritePlaylist(buf.toString('utf8'), r.url || target, sess, sid, sanitizePrivatePrefix(req._privatePrefix));
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
       if (req.method === 'HEAD') { res.end(); return true; }
       res.end(rewritten);
       return true;
     }
+    // Phase 11T: anything that is not TS/fMP4 media (e.g. an HTML-200
+    // error page from an expired signed segment URL) fails closed.
+    if (kind !== 'media') { sendText(502, 'upstream segment failed'); return true; }
     return serveSlice(req, res, buf, r.headers.get('content-type'));
   } catch {
     if (!res.headersSent && !res.writableEnded && !res.destroyed) sendText(502, 'hls proxy failed');

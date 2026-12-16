@@ -56,7 +56,7 @@ const upstream = http.createServer((req, res) => {
     if (u.pathname.endsWith('.m3u8')) {
       return send(200, '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n', 'application/vnd.apple.mpegurl');
     }
-    return send(200, Buffer.from(`SEG:${u.pathname.split('/').pop()}`), 'video/MP2T');
+    return send(200, Buffer.concat([Buffer.from([0x47, 0x40, 0x00, 0x10]), Buffer.from(`SEG:${u.pathname.split('/').pop()}`)]), 'video/MP2T');
   }
 
   // StreamRuby fixture origin: exact mint pair + rotating token.
@@ -77,9 +77,10 @@ const upstream = http.createServer((req, res) => {
   if (u.pathname === '/audio.m3u8') {
     return send(200, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\naseg0.ts?tok=${mint}\n#EXT-X-ENDLIST\n`, 'application/vnd.apple.mpegurl');
   }
-  if (u.pathname === '/seg0.ts') return send(200, Buffer.from('VSEG-ZERO'), 'video/MP2T');
-  if (u.pathname === '/seg1.ts') return send(200, Buffer.from('VSEG-ONE!'), 'video/MP2T');
-  if (u.pathname === '/aseg0.ts') return send(200, Buffer.from('ASEG-ZERO'), 'video/MP2T');
+  const TS = (s) => Buffer.concat([Buffer.from([0x47, 0x40, 0x00, 0x10]), Buffer.from(s)]);
+  if (u.pathname === '/seg0.ts') return send(200, TS('VSEG-ZERO'), 'video/MP2T');
+  if (u.pathname === '/seg1.ts') return send(200, TS('VSEG-ONE!'), 'video/MP2T');
+  if (u.pathname === '/aseg0.ts') return send(200, TS('ASEG-ZERO'), 'video/MP2T');
   return send(404, 'nf');
 });
 
@@ -169,26 +170,29 @@ async function req(base, path, opts = {}) {
     const segRel = r0.text.split(/\r?\n/).find(l => l.startsWith(`/proxy-ruby-fb/${rubySid}/`));
     const seg = await req(pxBase, segRel);
     assert.strictEqual(seg.status, 200);
-    assert.strictEqual(seg.text, 'VSEG-ZERO');
+    assert.ok(seg.text.includes('VSEG-ZERO'));
     const partial = await fetch(pxBase + segRel, { headers: { Range: 'bytes=0-3' } });
     assert.strictEqual(partial.status, 206);
-    assert.strictEqual(await partial.text(), 'VSEG');
-    assert.strictEqual(partial.headers.get('content-range'), 'bytes 0-3/9');
+    assert.deepStrictEqual([...Buffer.from(await partial.arrayBuffer())], [0x47, 0x40, 0x00, 0x10]);
+    assert.strictEqual(partial.headers.get('content-range'), 'bytes 0-3/13');
     const head = await fetch(pxBase + segRel, { method: 'HEAD' });
     assert.strictEqual(head.status, 200);
-    assert.strictEqual(head.headers.get('content-length'), '9');
+    assert.strictEqual(head.headers.get('content-length'), '13');
     const badRange = await fetch(pxBase + segRel, { headers: { Range: 'bytes=99-' } });
     assert.strictEqual(badRange.status, 416);
     void sess;
   });
 
-  await checkAsync('expired token: 5 concurrent segment requests -> exactly one re-mint (embed delta = 1)', async () => {
+  await checkAsync('expired token: 5 concurrent segment requests -> exactly one re-mint, all healed positionally (embed delta = 1)', async () => {
     const r0 = await req(pxBase, variantFb);
     const segRel = r0.text.split(/\r?\n/).find(l => l.startsWith(`/proxy-ruby-fb/${rubySid}/`));
     mint++; // rotate token: all stored signed URLs now stale
     const hitsBefore = embedHits;
     const results = await Promise.all(Array.from({ length: 5 }, () => req(pxBase, segRel)));
-    assert.ok(results.every(r => r.status === 502 || r.status === 410), 'stale segments fail closed');
+    // Phase 11T: stale held indices self-heal — one single-flight
+    // remint, then each segment is re-resolved positionally and
+    // served real TS bytes (previously 502/410 text at a media URL).
+    assert.ok(results.every(r => r.status === 200 && r.text.includes('VSEG-ZERO')), 'stale segments healed with real media');
     assert.strictEqual(embedHits - hitsBefore, 1, `embed hits delta ${embedHits - hitsBefore}`);
     // After re-mint, master + segments work again under the same sid.
     void r0;
@@ -203,7 +207,7 @@ async function req(base, path, opts = {}) {
     const segRel = vr.text.split(/\r?\n/).find(l => l.startsWith(`/proxy-ruby-fb/${rubySid}/`));
     const seg = await req(pxBase, segRel);
     assert.strictEqual(seg.status, 200);
-    assert.strictEqual(seg.text, 'VSEG-ZERO');
+    assert.ok(seg.text.includes('VSEG-ZERO'));
   });
 
   await checkAsync('unknown ruby sid -> 410', async () => {
@@ -239,10 +243,10 @@ async function req(base, path, opts = {}) {
     const segRel = r.text.split(/\r?\n/).find(l => l.startsWith(`/proxy-hls-seg/${hlsSid}/`));
     const seg = await req(pxBase, segRel);
     assert.strictEqual(seg.status, 200);
-    assert.strictEqual(seg.text, 'SEG:seg0.ts');
+    assert.ok(seg.text.includes('SEG:seg0.ts'));
     const partial = await fetch(pxBase + segRel, { headers: { Range: 'bytes=4-7' } });
     assert.strictEqual(partial.status, 206);
-    assert.strictEqual(await partial.text(), 'seg0');
+    assert.strictEqual(await partial.text(), 'SEG:');
     const head = await fetch(pxBase + segRel, { method: 'HEAD' });
     assert.strictEqual(head.status, 200);
   });

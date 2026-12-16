@@ -1075,7 +1075,12 @@ function normalizeSorozatCcStream(s, epLabel, langHint = '') {
     // DTube HLS path); top-level resolver internals never reach Nuvio.
     const prevHints = (s.behaviorHints && typeof s.behaviorHints === 'object') ? s.behaviorHints : {};
     const keptHints = {};
-    if (prevHints.proxyHeaders) keptHints.proxyHeaders = prevHints.proxyHeaders;
+    // Phase 11T: drop present-but-empty proxyHeaders (proxied
+    // backend-session streams) — it triggers the player's local
+    // /proxy/ route, which breaks relative HLS segment paths,
+    // while injecting no headers. Non-empty requests (DTube) stay.
+    const phReq = prevHints.proxyHeaders && prevHints.proxyHeaders.request;
+    if (phReq && typeof phReq === 'object' && Object.keys(phReq).length > 0) keptHints.proxyHeaders = prevHints.proxyHeaders;
     out.behaviorHints = {
       notWebReady: false,
       ...keptHints,
