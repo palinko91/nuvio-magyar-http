@@ -284,12 +284,38 @@ function withAttemptSignal(promise, attemptSignal, totalSignal) {
 
 // ---------- Transport (pinned) ----------
 
+// Phase 11S: single source of truth for Content-Length handling in
+// both pinned and legacy transports. Actual byte length of the body
+// as written (Buffer.byteLength handles string->UTF8 and Buffer);
+// a correct caller value is preserved (original key case kept),
+// a wrong one is repaired, duplicates collapsed. No body -> headers
+// unchanged. Empty string/Buffer -> '0'.
+function headersWithContentLength(headers, body) {
+  if (body == null) return headers;
+  const actual = String(Buffer.byteLength(body));
+  const out = {};
+  let has = false;
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (k.toLowerCase() === 'content-length') {
+      if (!has) { out[k] = String(v) === actual ? v : actual; has = true; }
+    } else {
+      out[k] = v;
+    }
+  }
+  if (!has) out['Content-Length'] = actual;
+  return out;
+}
+
 function defaultTransport({ ip, family, port, servername, hostHeader, path, method, headers, body, timeoutMs, useTls, signal, attemptTimeoutMs, tlsOptions }) {
   const socketTimeoutMs = Number.isFinite(attemptTimeoutMs) ? attemptTimeoutMs : timeoutMs;
   return new Promise((resolve, reject) => {
     const lib = useTls ? https : http;
+    // Phase 11R/S: strict servers (e.g. katalog.estranky.cz) reject
+    // chunked POST bodies with 411 — always send a correct
+    // Content-Length for bodies (undici fetch did this implicitly).
+    const sendHeaders = headersWithContentLength(headers, body);
     const reqOpts = {
-      hostname: ip, family, port, path, method, headers,
+      hostname: ip, family, port, path, method, headers: sendHeaders,
       servername: useTls ? servername : undefined,
       timeout: socketTimeoutMs,
     };
@@ -594,7 +620,7 @@ function createFetchBackedFetcher(fetchImpl) {
 module.exports = {
   safeFetch, createSafeFetcher, validateSafeUrl, resolveValidated,
   orderValidatedAddresses, isRetryablePreResponseError, isCertificateError, CONNECT_ATTEMPT_TIMEOUT_MS,
-  isProhibitedIp, ipv4MappedV4, isLoopbackHost, cleanHeaders, SafeFetchError,
+  isProhibitedIp, ipv4MappedV4, isLoopbackHost, cleanHeaders, SafeFetchError, headersWithContentLength,
   getSafeFetcher, setSafeFetcherForTests, safeFetchText, safeFetchBytes, responseLike,
   createFetchBackedFetcher,
 };

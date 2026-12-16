@@ -361,6 +361,7 @@ async function probeMp4Signature(url, headers = {}, timeoutMs = 2500, signal = n
     return 'unverified';
   };
   let ownTimeout = false;
+  const startedAt = Date.now();
   try {
     if (!url) return { verdict: 'unverified', reason: 'provider_request_failed' };
     const { safeFetchBytes } = require('./safeFetch');
@@ -395,7 +396,7 @@ async function probeMp4Signature(url, headers = {}, timeoutMs = 2500, signal = n
     }
   } catch (e) {
     if (signal && signal.aborted) return { verdict: 'unverified', reason: 'cancelled' };
-    if (ownTimeout) return { verdict: 'unverified', reason: 'media_validation_timeout' };
+    if (ownTimeout || Date.now() - startedAt >= Math.max(1, timeoutMs) - 25) return { verdict: 'unverified', reason: 'media_validation_timeout' };
     let reason = 'provider_request_failed';
     try { reason = diagFromErr(e, signal); } catch {}
     return { verdict: 'unverified', reason };

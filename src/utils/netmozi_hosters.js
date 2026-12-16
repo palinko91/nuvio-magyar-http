@@ -5,7 +5,7 @@ const https = require('https');
 const crypto = require('crypto');
 const { prepareStreamRuby, registerRubySession, resolveProxyBase, RUBY_HEADERS } = require('./streamruby');
 const net = require('node:net');
-const { isProhibitedIp, resolveValidated, isLoopbackHost, orderValidatedAddresses, isRetryablePreResponseError } = require('./safeFetch');
+const { isProhibitedIp, resolveValidated, isLoopbackHost, orderValidatedAddresses, isRetryablePreResponseError, headersWithContentLength } = require('./safeFetch');
 const { parseEmbedUrl, regIs, segIs, hosterGate } = require('./hostMatch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
@@ -133,11 +133,11 @@ function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
           path: u.pathname + u.search,
           method,
           timeout: options.timeout || 7000,
-          headers: {
+          headers: headersWithContentLength({
             'User-Agent': UA,
             ...(options.headers || {}),
             Host: u.host
-          }
+          }, options.body)
         }, (res) => {
           gotResponse = true;
           finish({ handled: true }, false);
