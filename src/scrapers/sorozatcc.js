@@ -28,7 +28,17 @@ const BASE = 'https://sorozat.cc';
 // batch (see resolveLinkTargetsInBatches). The attempt cap only bounds
 // failure paths — unlike the old fixed first-4 slice, supported links
 // ranked after several unsupported/dead ones are still reached.
-const MAX_LINK_ATTEMPTS_PER_EPISODE = 10;
+// Phase 13: measured episodes carry ~14 hoster links; a cap of 10
+// silently discarded ranks 11-14 even when every earlier link failed
+// unsupported/dead. The cap is now 16 (still bounded) with batch size
+// 4 at the call site: ceil(16/4)=4 waves, no worse than the old
+// ceil(10/2)=5 (adversarial E correction — 16-at-3 would be 6).
+// Per-link work is additionally bounded by the extractor aggregate
+// deadline (playerExtract totalBudgetMs) and the caller signal; the
+// Phase 12A evidence-aware early stop is unchanged: search still
+// stops as soon as a media-proven HU stream at known height >= 720
+// settles, and settled siblings survive the provider race abort.
+const MAX_LINK_ATTEMPTS_PER_EPISODE = 16;
 // Phase 12A: hoster resolutions abandoned by an abort/early-stop keep
 // running detached (their own internal timeouts bound them). Count them
 // process-wide and refuse to start new batches while too many are in
@@ -1511,8 +1521,16 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     const iframeTargets = parseLinkButtons(linksRes.html, target.epId);
     const tableRows = parseDirectLinkTables(linksRes.html);
     const allTargets = selectEpisodeLinks(iframeTargets, tableRows, targetEpisode, 999);
+    // Phase 13: direct links on download-only file hosts (katfile,
+    // savefiles, … — the shared fail-closed DOWNLOAD_ONLY list) can
+    // never yield playable media by design; drop them before the
+    // attempt budget like bigwarp decoys, so playable hosters ranked
+    // after them are still attempted. Unknown-but-plausible hosts are
+    // never pre-filtered: they reach the generic extractor.
+    const { isDownloadOnlyHost: sorozatIsDownloadOnly } = require('../utils/netmozi_hosters');
     const rankedTargets = allTargets
-      .filter(t => !(t.kind === 'direct' && t.host && UNSUPPORTED_DIRECT_HOSTS.some(h => String(t.host).toLowerCase().includes(h))));
+      .filter(t => !(t.kind === 'direct' && t.host && UNSUPPORTED_DIRECT_HOSTS.some(h => String(t.host).toLowerCase().includes(h))))
+      .filter(t => !(t.kind === 'direct' && t.url && sorozatIsDownloadOnly(t.url)));
     if (rankedTargets.length === 0) {
       if (allTargets.length > 0) diag('unsupported_host', 'embed'); else diag('no_links', 'site');
       return [];
@@ -1552,7 +1570,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       } catch {
         return [];
       }
-    }, { batchSize: 2, maxAttempts: MAX_LINK_ATTEMPTS_PER_EPISODE, signal, shouldStop: (b) => hasSettledEpisodeEvidence(b, epLabel), canStart: () => detachedResolveCount < MAX_DETACHED_RESOLUTIONS });
+    }, { batchSize: 4, maxAttempts: MAX_LINK_ATTEMPTS_PER_EPISODE, signal, shouldStop: (b) => hasSettledEpisodeEvidence(b, epLabel), canStart: () => detachedResolveCount < MAX_DETACHED_RESOLUTIONS });
     // Dedupe by URL keeping the BEST-evidence instance: the same media
     // reached via a direct row (none) and an iframe (pts) must surface
     // with its strongest evidence, not whichever target ranked first.

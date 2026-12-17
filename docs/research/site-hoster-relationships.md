@@ -102,3 +102,20 @@ any site×hoster pair. OK.ru manifest fetching moved behind pinned
 safeFetch without XFF (filmezek); whether OK.ru relationships still
 resolve live is unverified this phase. See
 [phase11h-findings.md](./phase11h-findings.md).
+
+## Phase 13 update (2026-12-17, uncommitted)
+
+- **sorozatcc → minochinos**: now extracted (generic path, redirect to
+  callistanise + packed JWPlayer unpack) live on South Park S28E3,
+  emitted unverified/demoted after segment-sync probing (PNG-wrapped
+  TS per journal; a successful prefix fetch rejects fail-closed).
+  Relationship status is "extracted", not playback-validated.
+- **sorozatcc → waaw**: generic attempt (nested iframe) reaches a signed
+  candidate; sampled link fails validation (expired). Previously never
+  attempted.
+- **sorozatcc attempt budget**: download-only direct links (katfile,
+  savefiles) are pre-filtered like bigwarp; cap 16 at batch 4 so ranks
+  11–14 are attempted. Sandman S2E4 inventory with per-link failure
+  stages: see phase13-findings.md.
+- All other relationships unchanged; movie paths spot-checked live
+  (Dune: Part Two, 4 streams via unchanged providers).

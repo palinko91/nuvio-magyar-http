@@ -182,3 +182,33 @@ Security-relevant changes only:
   `src/discovery/` (not wired into production dispatch).
   Hungarian-audio evidence unchanged everywhere (`pts` StreamRuby only;
   no new `inband`/`rendition` producers).
+
+## Phase 13 update — generic extraction + coverage (2026-12-17, uncommitted)
+
+- **Shared static harvester** (`src/utils/playerExtract.js`): structured
+  player config, media tags/meta, escaped/relative/protocol-relative
+  media URLs, packed text, one nested-iframe level; probe-gated emission
+  (HLS playlist fetch / MP4 ftyp). Used by the packer family, a new
+  host-gated **generic fallback** for adapter-less hosts, and
+  vTube/LuluVid. No JavaScript execution anywhere.
+- **Minochinos → Callistanise**: was unimplemented (100% silent loss).
+  Now extracted via the generic path (South Park S28E3 live). After
+  adversarial review, HLS emission is segment-sync-probed: PNG-wrapped
+  prefixes are definite-invalid when the prefix fetch succeeds;
+  inconclusive fetches emit unverified/demoted only. Playback still
+  needs a strip-proxy decision; do not call this playable.
+- **Waaw**: generic attempt now reaches the nested player; the sampled
+  Sandman candidate failed validation (expired signed CDN).
+- **Packer HLS** is now probe-validated; dead HLS no longer shadows MP4
+  siblings. Direct `.m3u8` passthrough is probe-gated and runs after
+  specific adapters.
+- **StreamRuby clones** (`rubystream/rubyvidhub/sruby`): routed to the
+  domain-agnostic prepare path; offline-fixture tested, live-unproven.
+- **Vidara** `.com` routed alongside `.to` (exact registrables),
+  alternate response keys, probe-decided HLS/MP4. **Byse** bare-code
+  links resolve; top-2 sources emitted, probe-gated with verified flags.
+- **Filemoon.to SPA** remains `player_config_missing` (Byse API 404 on
+  that origin — not the Byse template). **MxDrop** sampled link is an
+  anti-bot challenge (fail-closed). **Streamtape** sampled link 404.
+- Statuses are evidence-based: extraction ≠ playlist-validated ≠
+  segment-playable ≠ playback-verified. Site support unchanged.

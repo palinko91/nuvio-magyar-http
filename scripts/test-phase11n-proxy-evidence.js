@@ -84,8 +84,10 @@ async function checkAsync(name, fn) {
     assert.ok(calls >= 4, `expected >=4 call sites (decl+main+live+mk-direct...), got ${calls}`);
   });
   check('packer mp4 matches beyond probe cap are emitted demoted (source pin)', () => {
-    const src = fs.readFileSync(path.join(__dirname, '..', 'src/utils/hosters.js'), 'utf8');
-    assert.ok(/let mp4Verified = false/.test(src), 'packer must default mp4Verified=false before cap check');
+    // Phase 13: packer MP4 emission moved to the shared
+    // playerExtract builder (same default-demoted semantics).
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src/utils/playerExtract.js'), 'utf8');
+    assert.ok(/unverifiedMp4/.test(src) && /mp4Verified: verified/.test(src), 'packer MP4 must default to demoted (mp4Verified=false) unless the probe verifies');
   });
 
   // --- probe reads a true prefix against Range-ignoring servers (11N-D HIGH) ---

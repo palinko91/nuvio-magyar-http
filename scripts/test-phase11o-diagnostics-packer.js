@@ -96,6 +96,11 @@ const PUB = [{ address: '93.184.216.34', family: 4 }];
       // Phase 11P: probe reads via pinned transport now — serve a
       // valid ftyp body for .mp4 probe paths.
       if (/\.mp4([?#]|$)/i.test(String(args.path || ''))) return fakeResp(200, FTYP.toString('latin1'));
+      // Phase 13: HLS candidates are probe-gated — serve a real master
+      // playlist for .m3u8 probe paths (the old fixture served the
+      // embed HTML for every path, i.e. exactly the HTML-as-media
+      // decoy the probe exists to reject).
+      if (/\.m3u8([?#]|$)/i.test(String(args.path || ''))) return fakeResp(200, '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nv.m3u8\n#EXTINF:4,\nseg.ts\n');
       return fakeResp(200, pageBody);
     }
   });

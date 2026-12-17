@@ -29,7 +29,15 @@ function addStub(id, fn) {
 }
 async function withStubbedFetch(text, fn) {
   const orig = global.fetch;
-  global.fetch = async () => ({ ok: true, status: 200, url: 'https://embed.example.com/e/x', text: async () => text, headers: new Map() });
+  // Phase 13: .m3u8 probe paths serve a real (resolution-less) media
+  // playlist; everything else serves the embed HTML fixture.
+  global.fetch = async (u) => {
+    const isMedia = /\.m3u8([?#]|$)/i.test(String(u || ''));
+    const body = /\.ts([?#]|$)/i.test(String(u || ''))
+      ? 'G' + '\x00'.repeat(187) + 'G' + '\x00'.repeat(187)
+      : (isMedia ? '#EXTM3U\n#EXTINF:4,\nseg.ts\n' : text);
+    return { ok: true, status: 200, url: 'https://embed.example.com/e/x', text: async () => body, headers: new Map() };
+  };
   try { return await fn(); } finally { global.fetch = orig; }
 }
 
@@ -59,7 +67,10 @@ check('packer HLS does not invent 1080p', async () => {
   assert.strictEqual(out.length, 1, JSON.stringify(out));
   assert.strictEqual(out[0].height, 0);
   assert.strictEqual(out[0].heightSource, 'none');
-  assert.strictEqual(out[0].hlsVerified, false);
+  // Phase 13: the probe verified a real playlist (no RESOLUTION ->
+  // height stays honestly 0/'none'); previously this was emitted
+  // unverified without any fetch.
+  assert.strictEqual(out[0].hlsVerified, true);
 });
 
 check('Vidmoly extraction does not invent 1080p', async () => {

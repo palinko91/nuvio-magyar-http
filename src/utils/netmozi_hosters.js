@@ -212,7 +212,7 @@ function httpRequest(targetUrl, options = {}, redirectsLeft = 4) {
 function generalUnpack(html) {
   const results = [];
   if (!html) return results;
-  const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\((['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\((['"])\|\7\)/g;
+  const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]{0,8192}?\}\((['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\((['"])\|\7\)/g;
   for (const m of html.matchAll(re)) {
     let p = m[2];
     const a = parseInt(m[3], 10);
@@ -228,7 +228,7 @@ function generalUnpack(html) {
     };
     while (c--) {
       if (k[c]) {
-        p = p.replace(new RegExp('\\b' + encode(c) + '\\b', 'g'), k[c]);
+        p = p.replace(new RegExp('\\b' + encode(c) + '\\b', 'g'), () => k[c]); // Phase 13 (B2): literal replacement, no $-pattern expansion
       }
     }
     results.push(p);
@@ -400,48 +400,74 @@ async function extractStreamRuby(url, sourceLabel, customTitle, hostUrl = null, 
   })];
 }
 
+// Phase 13 test seam: extractor page fetches route through fetchPage so
+// offline fixtures can serve pages without real network. Production
+// behavior is httpRequest unchanged (DNS-pinned, redirects validated).
+let httpRequestOverride = null;
+function fetchPage(targetUrl, options) {
+  return httpRequestOverride ? httpRequestOverride(targetUrl, options) : httpRequest(targetUrl, options);
+}
+function __setHttpRequestForTests(fn) {
+  // Phase 13 (adversarial C): the transport-bypassing seam is inert
+  // unless explicitly enabled by the test harness environment.
+  if (fn !== null && process.env.PHASE13_ALLOW_TEST_SEAMS !== '1') return;
+  httpRequestOverride = typeof fn === 'function' ? fn : null;
+}
+
 async function extractVtube(url, sourceLabel, customTitle, signal = null) {
-  const res = await httpRequest(url, { headers: { Referer: 'https://mindjart.megnezed.com/' }, signal });
+  // Phase 13: shared candidate harvesting + probe-gated emission
+  // (was: first .m3u8 regex match, no unpacking, no validation, and a
+  // title-inferred height that escaped honesty demotion).
+  const res = await fetchPage(url, { headers: { Referer: 'https://mindjart.megnezed.com/' }, signal });
   const html = res.body || '';
-  const m3u8 = html.match(/https?:\/\/[^\s"'`<>]+\.m3u8[^\s"'`<>]*/i)?.[0];
-  if (!m3u8) return [];
+  if (!html) return [];
+  const { extractMediaCandidates, buildStreamsFromCandidates } = require('./playerExtract');
   const origin = new URL(res.finalUrl || url).origin;
-  const pageTitle = html.match(/<title>([^<]+)<\/title>/i)?.[1] || '';
-  return [buildStreamObject({
-    url: m3u8,
-    playerUrl: res.finalUrl || url,
-    sourceLabel,
-    customTitle,
-    hosterName: 'vTube',
-    height: inferHeightWithSource(pageTitle).height,
-    heightSource: inferHeightWithSource(pageTitle).source,
-    isHls: true,
-    headers: { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA }
-  })];
+  const headers = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
+  const candidates = extractMediaCandidates(html, res.finalUrl || url).filter(c => c.kind === 'hls' || c.kind === 'unknown');
+  if (!candidates.length) return [];
+  const built = await buildStreamsFromCandidates(candidates, {
+    sourceLabel, customTitle, hosterName: 'vTube', headers, signal,
+  });
+  return built.map(s => {
+    const o = buildStreamObject({
+      url: s.url, playerUrl: res.finalUrl || url, sourceLabel, customTitle,
+      hosterName: 'vTube', height: s.height, heightSource: s.heightSource,
+      isHls: true, headers,
+    });
+    o.hlsVerified = s.hlsVerified;
+    return o;
+  });
 }
 
 async function extractLuluvid(url, sourceLabel, customTitle, signal = null) {
   const u = new URL(url);
-  const code = u.pathname.split('/').filter(Boolean).pop()?.replace(/\.html$/i, '');
+  const code = u.pathname.split('/').filter(Boolean).pop()?.replace(/\.(html?|m3u8)$/i, '');
   if (!code) return [];
   const embedUrl = `${u.origin}/e/${code}`;
-  const res = await httpRequest(embedUrl, { headers: { Referer: `${u.origin}/` }, signal });
+  const res = await fetchPage(embedUrl, { headers: { Referer: `${u.origin}/` }, signal });
+  // Phase 13: shared harvesting over unpacked + raw text with
+  // probe-gated emission (was: first regex match over unpacked-first
+  // haystack — a decoy packer block could shadow the real player —
+  // emitted unverified with a title-inferred height).
+  const { extractMediaCandidates, buildStreamsFromCandidates } = require('./playerExtract');
   const unpackedList = generalUnpack(res.body);
-  const haystack = unpackedList.join('\n') + '\n' + (res.body || '');
-  const m3u8 = haystack.match(/https?:\/\/[^\s"'`<>]+\.m3u8[^\s"'`<>]*/i)?.[0];
-  if (!m3u8) return [];
-  const pageTitle = (res.body || '').match(/<title>([^<]+)<\/title>/i)?.[1] || '';
-  return [buildStreamObject({
-    url: m3u8,
-    playerUrl: embedUrl,
-    sourceLabel,
-    customTitle,
-    hosterName: 'LuluVid',
-    height: inferHeightWithSource(pageTitle).height,
-    heightSource: inferHeightWithSource(pageTitle).source,
-    isHls: true,
-    headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
-  })];
+  const haystack = (res.body || '') + '\n' + unpackedList.join('\n');
+  const candidates = extractMediaCandidates(haystack, res.finalUrl || embedUrl).filter(c => c.kind === 'hls' || c.kind === 'unknown');
+  if (!candidates.length) return [];
+  const headers = { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA };
+  const built = await buildStreamsFromCandidates(candidates, {
+    sourceLabel, customTitle, hosterName: 'LuluVid', headers, signal,
+  });
+  return built.map(s => {
+    const o = buildStreamObject({
+      url: s.url, playerUrl: embedUrl, sourceLabel, customTitle,
+      hosterName: 'LuluVid', height: s.height, heightSource: s.heightSource,
+      isHls: true, headers,
+    });
+    o.hlsVerified = s.hlsVerified;
+    return o;
+  });
 }
 
 async function extractMixdrop(url, sourceLabel, customTitle, signal = null) {
@@ -450,12 +476,20 @@ async function extractMixdrop(url, sourceLabel, customTitle, signal = null) {
   const code = parts[1] || parts[0];
   if (!code) return [];
   const embedUrl = `${u.origin}/e/${code}`;
-  const res = await httpRequest(embedUrl, { headers: { Referer: `${u.origin}/` }, signal });
+  const res = await fetchPage(embedUrl, { headers: { Referer: `${u.origin}/` }, signal });
+  // Phase 13: search unpacked AND raw text (was unpacked-only), and
+  // resolve relative/protocol-relative wurl values against the page
+  // URL before probing (was: relative values reached the probe raw
+  // and were emitted unverified on transport failure).
+  const { isEmittableUrl } = require('./playerExtract');
   const unpackedList = generalUnpack(res.body);
-  const unpacked = unpackedList.join('\n');
-  let mp4 = unpacked.match(/(?:MDCore\.)?wurl\s*=\s*["']([^"']+)["']/i)?.[1];
+  const haystack = unpackedList.join('\n') + '\n' + (res.body || '');
+  let mp4 = haystack.match(/(?:MDCore\.)?wurl\s*=\s*["']([^"']+)["']/i)?.[1];
   if (!mp4 || mp4.trim().length < 5) return [];
+  mp4 = mp4.trim().replace(/&amp;/g, '&');
   if (mp4.startsWith('//')) mp4 = 'https:' + mp4;
+  try { mp4 = new URL(mp4, res.finalUrl || embedUrl).href; } catch { return []; }
+  if (!isEmittableUrl(mp4)) return [];
   const pageTitle = (res.body || '').match(/<title>([^<]+)<\/title>/i)?.[1] || '';
   // Phase 11M: bounded MP4 signature probe (definite-invalid dropped).
   const { probeMp4Signature } = require('./crypto_decoders');
@@ -482,11 +516,11 @@ async function extractVidara(url, sourceLabel, customTitle, signal = null) {
   const code = u.pathname.match(/\/(?:v|e)\/([a-zA-Z0-9]+)/)?.[1] || u.pathname.split('/').filter(Boolean).pop();
   if (!code) return [];
   const apiUrl = `${u.origin}/api/stream`;
-  const res = await httpRequest(apiUrl, {
+  const res = await fetchPage(apiUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Referer: url,
+      Referer: url.split('?')[0], /* Phase 13 (adversarial C): never send embed query (tokens) as Referer */
       Origin: u.origin
     },
     body: JSON.stringify({ filecode: code }),
@@ -495,18 +529,29 @@ async function extractVidara(url, sourceLabel, customTitle, signal = null) {
   if (res.status !== 200 || !res.body) return [];
   try {
     const data = JSON.parse(res.body);
-    if (!data.streaming_url || !data.streaming_url.startsWith('http')) return [];
-    return [buildStreamObject({
-      url: data.streaming_url,
-      playerUrl: url,
-      sourceLabel,
-      customTitle,
-      hosterName: 'Vidara',
-      height: inferHeightWithSource(data.title || '').height,
-      heightSource: inferHeightWithSource(data.title || '').source,
-      isHls: true,
-      headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
-    })];
+    // Phase 13: accept the alternate response keys and probe-gate the
+    // result. Previously only `streaming_url` was read and the URL was
+    // labelled HLS unconditionally, whatever it actually served.
+    const mediaUrl = [data.streaming_url, data.source, data.file, data.url, data.hls]
+      .find(v => typeof v === 'string' && v.startsWith('http'));
+    if (!mediaUrl) return [];
+    const { kindOfUrl, isEmittableUrl, buildStreamsFromCandidates } = require('./playerExtract');
+    if (!isEmittableUrl(mediaUrl)) return [];
+    const headers = { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA };
+    const built = await buildStreamsFromCandidates(
+      [{ url: mediaUrl, kind: kindOfUrl(mediaUrl), via: 'api' }],
+      { sourceLabel, customTitle, hosterName: 'Vidara', headers, signal }
+    );
+    return built.map(s => {
+      const o = buildStreamObject({
+        url: s.url, playerUrl: url, sourceLabel, customTitle,
+        hosterName: 'Vidara', height: s.height, heightSource: s.heightSource,
+        isHls: s.isHls, headers,
+      });
+      if (s.hlsVerified !== undefined) o.hlsVerified = s.hlsVerified;
+      if (s.mp4Verified !== undefined) o.mp4Verified = s.mp4Verified;
+      return o;
+    });
   } catch {
     return [];
   }
@@ -514,33 +559,60 @@ async function extractVidara(url, sourceLabel, customTitle, signal = null) {
 
 async function extractByse(url, sourceLabel, customTitle, signal = null) {
   const u = new URL(url);
-  const code = u.pathname.match(/\/(?:d|e|v|f)\/([a-zA-Z0-9]+)/)?.[1];
+  // Phase 13: bare-code links (`/<code>`, extension stripped) resolve
+  // too — previously they returned [] terminally at the dispatcher.
+  // Adversarial A7: bare codes need >=8 chars (so /player, /watch1
+  // style words never become API codes); the prefixed form accepts
+  // [-_] in codes.
+  let code = u.pathname.match(/\/(?:d|e|v|f)\/([a-zA-Z0-9_-]+)/)?.[1];
+  if (!code) {
+    const last = (u.pathname.split('/').filter(Boolean).pop() || '').replace(/\.(html?|mp4|m3u8)$/i, '');
+    if (/^[a-zA-Z0-9][a-zA-Z0-9_-]{7,}$/.test(last)) code = last;
+  }
   if (!code) return [];
   const apiUrl = `${u.origin}/api/videos/${code}`;
-  const res = await httpRequest(apiUrl, { headers: { Referer: `${u.origin}/e/${code}` }, signal });
+  const res = await fetchPage(apiUrl, { headers: { Referer: `${u.origin}/e/${code}` }, signal });
   if (res.status !== 200 || !res.body) return [];
   try {
     const data = JSON.parse(res.body);
     const decrypted = decryptBysePlayback(data.playback);
     if (!decrypted || !Array.isArray(decrypted.sources) || decrypted.sources.length === 0) return [];
+    const { kindOfUrl, isEmittableUrl, buildStreamsFromCandidates } = require('./playerExtract');
     const sorted = [...decrypted.sources]
-      .filter(s => s && typeof s.url === 'string' && s.url.startsWith('http'))
+      .filter(x => x && typeof x.url === 'string' && x.url.startsWith('http') && isEmittableUrl(x.url))
       .sort((a, b) => (b.height || 0) - (a.height || 0));
     if (sorted.length === 0) return [];
-    const best = sorted[0];
-    const inf = inferHeightWithSource(best.label || data.title || '');
-    const h = Number(best.height) || inf.height;
-    return [buildStreamObject({
-      url: best.url,
-      playerUrl: `${u.origin}/e/${code}`,
-      sourceLabel,
-      customTitle,
-      hosterName: 'Filemoon',
-      height: h,
-      heightSource: Number(best.height) ? 'declared' : inf.source,
-      isHls: best.url.includes('.m3u8') || (best.mime_type || '').includes('mpegurl'),
-      headers: { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA }
-    })];
+    // Phase 13 (adversarial D H1/E): sources are probe-gated through the
+    // shared builder and carry verified flags — previously emitted
+    // unprobed with title-inferred heights that escaped sorter demotion.
+    // Best TWO probed sources are emitted (was best-only unprobed).
+    // Height: probed height wins; else the API's numeric height
+    // ('declared'); label/title text never invents a height.
+    const top = sorted.slice(0, 2);
+    const byUrl = new Map(top.map(x => [x.url, x]));
+    const headers = { Referer: `${u.origin}/`, Origin: u.origin, 'User-Agent': UA };
+    const built = await buildStreamsFromCandidates(
+      top.map(x => ({ url: x.url, kind: (x.mime_type || '').includes('mpegurl') ? 'hls' : kindOfUrl(x.url), via: 'byse-api' })),
+      { sourceLabel, customTitle, hosterName: 'Filemoon', headers, signal, probeAllKinds: true }
+    );
+    return built.map(s2 => {
+      const src = byUrl.get(s2.url) || {};
+      const declaredH = Number(src.height) || 0;
+      const o = buildStreamObject({
+        url: s2.url,
+        playerUrl: `${u.origin}/e/${code}`,
+        sourceLabel,
+        customTitle,
+        hosterName: 'Filemoon',
+        height: s2.height || declaredH,
+        heightSource: s2.height ? 'probe' : (declaredH ? 'declared' : 'none'),
+        isHls: s2.isHls,
+        headers,
+      });
+      if (s2.hlsVerified !== undefined) o.hlsVerified = s2.hlsVerified;
+      if (s2.mp4Verified !== undefined) o.mp4Verified = s2.mp4Verified;
+      return o;
+    });
   } catch {
     return [];
   }
@@ -565,7 +637,7 @@ async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTit
 
   if (isDownloadOnlyHost(url)) return [];
 
-  if (['rubystm', 'streamruby', 'nuvorel', 'rubyvid'].some(s => segIs(P, s))
+  if (['rubystm', 'streamruby', 'nuvorel', 'rubyvid', 'rubystream', 'rubyvidhub', 'sruby'].some(s => segIs(P, s)) /* Phase 13: clone SLDs routed to the same domain-agnostic prepareStreamRuby (offline-fixture tested; live-unproven) */
     // Offline-fixture routing only: loopback test servers carry the
     // StreamRuby marker in the path. Production safeFetch rejects
     // loopback destinations fail-closed inside prepareStreamRuby, so
@@ -573,7 +645,7 @@ async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTit
     || (isLoopbackHost(P.host) && P.pathname.includes('/streamruby./'))) {
     return await extractStreamRuby(url, sourceLabel, customTitle, hostUrl, signal);
   }
-  if (regIs(P, 'vtbe.to')) {
+  if (regIs(P, 'vtbe.to')) { /* Phase 13: vtbe.to (any-TLD segIs reverted per adversarial A4 — unproven mirror TLDs must not reach the trusted adapter) */
     return await extractVtube(url, sourceLabel, customTitle, signal);
   }
   if (['luluvid', 'luluvdo', 'lulustream'].some(s => segIs(P, s))) {
@@ -582,7 +654,7 @@ async function resolveExtraNetMoziHoster(url, sourceLabel = 'NetMozi', customTit
   if (['mxdrop', 'mixdrop'].some(s => segIs(P, s))) {
     return await extractMixdrop(url, sourceLabel, customTitle, signal);
   }
-  if (regIs(P, 'vidara.to')) {
+  if (regIs(P, 'vidara.to') || regIs(P, 'vidara.com')) { /* Phase 13: vidara.com routed too (was .to only); exact registrables per adversarial A4 */
     return await extractVidara(url, sourceLabel, customTitle, signal);
   }
   if (['bysesayeveum', 'byselapuix', 'bysetayico', 'byse', 'filemoon', 'moonmov'].some(s => segIs(P, s))) {
@@ -601,5 +673,6 @@ module.exports = {
   buildStreamObject,
   httpRequest,
   HTTP_REQUEST_MAX_BODY_BYTES,
-  resolveExtraNetMoziHoster
+  resolveExtraNetMoziHoster,
+  __setHttpRequestForTests
 };

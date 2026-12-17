@@ -102,10 +102,10 @@ function unpackPacker(str) {
   while (c--) {
     if (k[c]) {
       const token = encodeBase(c);
-      p = p.replace(new RegExp(`\\b${token}\\b`, 'g'), k[c]);
+      p = p.replace(new RegExp(`\\b${token}\\b`, 'g'), () => k[c]); // Phase 13 (adversarial B2): function replacer — $', $&, $$ in dictionary entries must be literal, never replacement-pattern expansion
     }
   }
-  return p;
+  return p.length > 4 * 1024 * 1024 ? p.slice(0, 4 * 1024 * 1024) : p; // Phase 13 (B2): bounded output
 }
 
 /**
@@ -340,11 +340,14 @@ async function probeHlsMaster(url, headers = {}, timeoutMs = 2500, signal = null
  */
 async function probeMp4Signature(url, headers = {}, timeoutMs = 2500, signal = null) {
   const analyzePrefix = (buf) => {
-    if (!buf || buf.length < 8) return 'unverified';
+    if (!buf || !buf.length) return 'unverified';
     const headText = buf.subarray(0, 64).toString('utf8');
-    if (headText.trimStart().startsWith('<') || headText.trimStart().startsWith('#EXTM3U')) {
+    // Phase 13 (adversarial D M5): HTML/JSON/playlist prefixes are
+    // definite-invalid even in very short bodies.
+    if (headText.trimStart().startsWith('<') || headText.trimStart().startsWith('{') || headText.trimStart().startsWith('#EXTM3U')) {
       return 'invalid';
     }
+    if (buf.length < 8) return 'unverified';
     let offset = 0;
     let firstType = null;
     while (offset + 8 <= buf.length) {
@@ -576,7 +579,7 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
 function unpackPackerAll(str) {
   const results = [];
   const body = String(str || '');
-  const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\((['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\((['"])\|\7\)/g;
+  const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]{0,8192}?\}\((['"])([\s\S]*?)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])([\s\S]*?)\5\.split\((['"])\|\7\)/g;
   for (const m of body.matchAll(re)) {
     let p = m[2];
     const a = parseInt(m[3], 10);
@@ -589,9 +592,9 @@ function unpackPackerAll(str) {
       return prefix + (rem > 35 ? String.fromCharCode(rem + 29) : rem.toString(36));
     };
     while (c--) {
-      if (k[c]) p = p.replace(new RegExp('\\b' + encode(c) + '\\b', 'g'), k[c]);
+      if (k[c]) p = p.replace(new RegExp('\\b' + encode(c) + '\\b', 'g'), () => k[c]); // Phase 13 (B2): literal replacement, no $-pattern expansion
     }
-    results.push(p);
+    results.push(p.length > 4 * 1024 * 1024 ? p.slice(0, 4 * 1024 * 1024) : p); // Phase 13 (B2): bounded output
   }
   return results;
 }

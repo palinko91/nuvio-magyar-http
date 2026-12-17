@@ -17,6 +17,11 @@
 
 const SECOND_LEVEL_SUFFIXES = new Set([
   'co.uk', 'org.uk', 'com.au', 'net.au', 'co.jp', 'com.br', 'co.nz',
+  // Phase 13 (adversarial A3): common second-level suffixes whose
+  // absence made segIs routing fail closed-dead (SLD computed as
+  // "co"/"com") and inverted hostgate checks on such hosts.
+  'co.in', 'com.cn', 'co.kr', 'com.tw', 'co.za', 'com.mx', 'co.il',
+  'com.sg', 'com.hk', 'co.id', 'com.pl', 'com.tr', 'com.ar', 'com.co',
 ]);
 
 function registrableOf(host) {

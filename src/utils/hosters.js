@@ -409,7 +409,11 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
           hlsHeight = pr.height;
           driftMistimed = pr.driftMistimed;
         }
-        if (data.source && data.source.startsWith('http')) {
+        // Phase 13: payload-derived HLS URLs pass the same emit gate
+        // as packer candidates (no credentials/private literals) —
+        // startsWith('http') alone let credentialed/private hosts
+        // reach the player even though the probe was gated.
+        if (data.source && data.source.startsWith('http') && isEmittableDecodedUrl(data.source)) {
           const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
           streams.push({
             name: `🇭🇺 ${sourceLabel}\n${label} HLS`,
@@ -471,7 +475,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
         if (!u.startsWith('http')) {
           try { u = Buffer.from(u, 'base64').toString('utf8'); } catch {}
         }
-        if (u.startsWith('http')) {
+        if (u.startsWith('http') && isEmittableDecodedUrl(u)) {
           streams.push({
             name: `🇭🇺 ${sourceLabel}\nHLS`,
             title: `🎬 ${customTitle || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 VOE Direct`,
@@ -492,81 +496,32 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
 }
 
 async function extractPackerHoster(embedUrl, sourceLabel = 'Stream', customTitle = '', hostName = 'Hoster', signal = null) {
-  const streams = [];
+  // Phase 13: shared static harvesting (playerExtract) replaces the
+  // bare absolute-URL regex. Strategies, in order: structured player
+  // config values, media tags/meta, absolute/escaped/protocol-relative/
+  // relative media URLs, packed-block text (bounded static unpackers),
+  // then one level of nested-iframe traversal when the page itself
+  // yields no candidates. Emission is probe-gated: HLS candidates must
+  // fetch as playlists and MP4s pass the ftyp probe (definite-invalid
+  // dropped without shadowing siblings; unverified kept demoted).
+  // Phase 11I (2C): pinned safeFetch transport (Tier-2).
   try {
-    // Phase 11I (2C): Tier-2 pinned safeFetch (embed URL is page-derived;
-    // dispatcher hostname-gates it). https/default-port only now.
-    const r = await safeFetchText(embedUrl, {
-      headers: { 'User-Agent': UA, Referer: embedUrl },
-      signal, timeoutMs: 6000, maxBytes: 2 * 1024 * 1024
-    });
-    if (!r.ok) { noteReason(reasonForHttpStatus(r.status), 'embed'); return streams; }
-    const html = await r.text();
-    // Phase 11K (Agent B): prefer the bounded multi-block unpacker
-    // (quote variants + c<=10000); legacy single-block copy remains
-    // as fallback, then raw HTML.
-    const unpackedAll = unpackPackerAll(html);
-    const unpacked = (unpackedAll.length ? unpackedAll.join('\n') : null) || unpackPacker(html) || html;
-    const origin = new URL(r.url || embedUrl).origin;
+    const { extractFromEmbedPage } = require('./playerExtract');
+    const origin = new URL(embedUrl).origin;
     const headers = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
-
-    const m3u8Matches = [...unpacked.matchAll(/(https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*)/gi)];
-    const seen = new Set();
-    for (const m of m3u8Matches) {
-      const u = m[1].replace(/\\+/g, '');
-      // Phase 11O: the sample-decoy filter existed only in the MP4
-      // branch; a BBB .m3u8 here suppressed MP4 probing entirely and
-      // shadowed the dedicated extractor terminally.
-      if (seen.has(u) || u.toLowerCase().includes('big_buck_bunny')) continue;
-      if (!isEmittableDecodedUrl(u)) { noteReason('invalid_url_or_redirect', 'embed'); continue; }
-      seen.add(u);
-      streams.push({
-        name: `🇭🇺 ${sourceLabel}\nHLS`,
-        title: `🎬 ${customTitle || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 ${hostName}`,
-        url: u,
-        quality: 'HLS',
-        height: 0,
-        heightSource: 'none',
-        huEvidence: 'none',
-        hlsVerified: false,
-        isHls: true,
-        headers
-      });
-    }
-
-    if (streams.length === 0) {
-      const mp4Matches = [...unpacked.matchAll(/(https?:\/\/[^\s"'<>\\]+\.mp4[^\s"'<>\\]*)/gi)];
-      // Phase 11M: bounded signature probe per match (definite
-      // invalid dropped; unverified kept but demoted). Matches are
-      // normally 1-3; cap probes at 3 to bound latency.
-      let probed = 0;
-      for (const m of mp4Matches) {
-        const u = m[1].replace(/\\+/g, '');
-        if (seen.has(u) || u.toLowerCase().includes('big_buck_bunny')) continue;
-        if (!isEmittableDecodedUrl(u)) { noteReason('invalid_url_or_redirect', 'embed'); continue; }
-        seen.add(u);
-        let mp4Verified = false;
-        if (probed < 3) {
-          probed++;
-          const sig = await probeMp4Signature(u, headers, 1500, signal);
-          if (sig.verdict === 'invalid') { noteReason(sig.reason || 'invalid_media', 'media'); continue; }
-          mp4Verified = sig.verdict === 'valid' ? true : false;
-        }
-        streams.push({
-          name: `🇭🇺 ${sourceLabel}\nMP4`,
-          title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen • 🌐 ${hostName}`,
-          url: u,
-          quality: 'MP4',
-          height: 0,
-          heightSource: 'none',
-          mp4Verified,
-          huEvidence: 'none',
-          headers
-        });
-      }
-    }
+    const { streams } = await extractFromEmbedPage(embedUrl, {
+      signal,
+      timeoutMs: 6000,
+      maxBytes: 2 * 1024 * 1024,
+      unpackText: (html) => {
+        const all = unpackPackerAll(html);
+        return (all.length ? all.join('\n') : null) || unpackPacker(html) || null;
+      },
+      buildOpts: { sourceLabel, customTitle, hosterName: hostName, headers },
+    });
+    return streams;
   } catch {}
-  return streams;
+  return [];
 }
 
 async function extractOkRu(embedUrl, sourceLabel = 'OK.ru', customTitle = '', signal = null) {
@@ -724,37 +679,67 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     noteReason('extraction_failed', 'embed');
   }
 
-  // Direct .m3u8 or .mp4 URL (pathname extension only — a media
-  // extension in query/fragment is not a media endpoint)
-  if (/\.m3u8$/i.test(P.pathname)) {
-    const origin = new URL(url).origin;
-    return [{
-      name: `🇭🇺 ${sourceLabel}\nHLS`,
-      title: `🎬 ${customTitle || sourceLabel}\n📺 HLS Stream • 🔊 Nyelv ismeretlen`,
-      url,
-      quality: 'HLS',
-      height: 0,
-      heightSource: 'none',
-      huEvidence: 'none',
-      hlsVerified: false,
-      isHls: true,
-      headers: { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA }
-    }];
-  }
+  // Phase 13: specific secondary adapters (StreamRuby clones, vTube,
+  // LuluVid, MixDrop, Vidara, Byse) run BEFORE the direct-media
+  // passthroughs. Previously a recognized hoster URL ending in .m3u8
+  // bypassed session-proxy/AES/API extraction entirely and was emitted
+  // raw. A recognized-but-failed secondary now falls through to the
+  // probe-gated passthroughs below instead of terminating the search.
   const { resolveExtraNetMoziHoster } = require('./netmozi_hosters');
   const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle, hostUrl, signal);
+  let extraRecognized = false;
   if (extraStreams !== null) {
+    extraRecognized = true;
     if (extraStreams.length === 0) {
       noteReason('extraction_failed', 'embed');
-      // Phase 11P: a recognized-but-failed secondary must not block
-      // the direct-.mp4 passthrough below (pathname-proven file).
-      if (!/\.mp4$/i.test(P.pathname)) return extraStreams;
     } else {
       return extraStreams;
     }
   }
 
-  if (/\.mp4$/i.test(P.pathname)) {
+  // Direct .m3u8 passthrough (pathname extension only — a media
+  // extension in query/fragment is not a media endpoint), now
+  // probe-gated: a .m3u8 pathname alone is not media evidence.
+  // Definite-invalid (HTTP error / HTML body) is dropped; unverified
+  // (transport/timeout) is kept but demoted via hlsVerified:false.
+  // Phase 13 (adversarial A1/A5d): passthrough emission requires the
+  // emit gate (no credentials/private literals), a default port, and
+  // a non-download-only host — probe transport failures (unverified)
+  // must never emit loopback/metadata/non-default-port URLs.
+  const passthroughBlocked = (() => {
+    try { if (require('./netmozi_hosters').isDownloadOnlyHost(url)) return true; } catch {}
+    // Loopback fixture exemption ONLY under a test fetcher that itself
+    // allows loopback (offline fixture servers, Phase 11M style);
+    // production fetchers never carry the test tag.
+    let loopbackFixture = false;
+    try { loopbackFixture = require('./safeFetch').testFetcherAllowsLoopback() && isLoopbackHost(P.host); } catch {}
+    if (!loopbackFixture && !isEmittableDecodedUrl(url)) return true;
+    if (!loopbackFixture && P.u.port && P.u.port !== '443' && P.u.port !== '80') return true;
+    return false;
+  })();
+  if (/\.m3u8$/i.test(P.pathname) && !passthroughBlocked) {
+    const origin = new URL(url).origin;
+    const reqHeaders = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
+    const { probeHlsCandidate } = require('./playerExtract');
+    const pr = await probeHlsCandidate(url, reqHeaders, signal, 2500);
+    if (pr.verdict === 'invalid') { noteReason(pr.reason || 'invalid_media', 'media'); return []; }
+    if (signal && signal.aborted) { noteReason('cancelled', 'embed'); return []; }
+    const h = pr.height || 0;
+    return [{
+      name: `🇭🇺 ${sourceLabel}\n${h ? `${h}p ` : ''}HLS`,
+      title: `🎬 ${customTitle || sourceLabel}\n📺 ${h ? `${h}p ` : ''}HLS Stream • 🔊 Nyelv ismeretlen`,
+      url,
+      quality: h ? `${h}p` : 'HLS',
+      height: h,
+      heightSource: h ? 'probe' : 'none',
+      huEvidence: 'none',
+      hlsVerified: pr.verdict === 'valid',
+      isHls: true,
+      headers: reqHeaders
+    }];
+  }
+
+  if (/\.mp4$/i.test(P.pathname) && !passthroughBlocked) {
     const origin = new URL(url).origin;
     const reqHeaders = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
     // Phase 11M: a `.mp4` pathname alone is not media evidence.
@@ -762,6 +747,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     // unverified is kept but flagged for demotion downstream.
     const sig = await probeMp4Signature(url, reqHeaders, 2000, signal);
     if (sig.verdict === 'invalid') { noteReason(sig.reason || 'invalid_media', 'media'); return []; }
+    if (signal && signal.aborted) { noteReason('cancelled', 'embed'); return []; }
     return [{
       name: `🇭🇺 ${sourceLabel}\nMP4`,
       title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen`,
@@ -781,6 +767,92 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     }];
   }
 
+  // Phase 13: generic static player extraction for hosts with no
+  // dedicated adapter. One bounded embed fetch (pinned safeFetch),
+  // shared candidate harvesting (structured config / media tags /
+  // bare + relative + escaped URLs / packed text / one nested-iframe
+  // level), probe-gated emission. Excluded: hosts already attempted
+  // above (packer family fetched the same page, secondary-recognized
+  // hosts, VOE candidates, Vidmoly), download-only and bigwarp hosts,
+  // and non-https / gated-out URLs. An unknown host is never declared
+  // dead from this alone — failure here means "no statically
+  // extractable, probe-valid media on this page". Eligibility is
+  // host-gated (embed path shape, no query, no brand smuggling —
+  // see below), mirroring the Phase 11I VOE-guess precedent.
+  let genericAttempted = false;
+  {
+    const { isDownloadOnlyHost: isDownloadOnlyHostGeneric } = require('./netmozi_hosters');
+    const packerFamily = ['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'];
+    // Phase 13 hostgate (Phase 11I contract, strengthened per
+    // adversarial A2/A3/A8): the generic fallback fetches an untrusted
+    // host, so eligibility requires embed-shaped paths, no query
+    // string, and no trusted-brand smuggling anywhere it can be
+    // checked: host prefix labels or SLD (exact, suffixed, or
+    // prefixed forms, ASCII or unicode-decoded), or path segments.
+    const TRUSTED_SLD_WORDS = ['voe', 'videa', 'videakid', 'indavideo', 'filemoon', 'streamruby', 'rubystm', 'vidmoly', 'bigwarp', 'rpmstream', 'streamwish', 'mxdrop', 'mixdrop', 'luluvid', 'vidara', 'vtbe', 'byse', 'rubystream', 'rubyvidhub', 'sruby', 'rubyvid', 'nuvorel', 'moonmov', 'ok', 'lulustream', 'wishembed', 'vidoza', 'kerapoxy', 'speedfiles', 'goodstream', 'supervideo'];
+    const trustedHit = (label) => {
+      const l = String(label || '').toLowerCase();
+      return TRUSTED_SLD_WORDS.some(w => l === w || l.endsWith(w) || (w.length >= 4 && l.startsWith(w)));
+    };
+    const trustedSldHit = (sld) => {
+      const l = String(sld || '').toLowerCase();
+      return TRUSTED_SLD_WORDS.some(w => l !== w && (l.endsWith(w) || (w.length >= 4 && l.startsWith(w))));
+    };
+    const { registrableOf } = require('./hostMatch');
+    function hostSuspicious(hostStr) {
+      const labels = String(hostStr || '').toLowerCase().split('.').filter(Boolean);
+      if (!labels.length) return true;
+      const regParts = registrableOf(labels.join('.')).split('.').filter(Boolean);
+      const prefix = labels.slice(0, Math.max(0, labels.length - regParts.length));
+      const sld = regParts[0] || '';
+      return prefix.some(trustedHit) || trustedSldHit(sld);
+    }
+    let unicodeHost = P.host;
+    try { unicodeHost = require('node:url').domainToUnicode(P.host); } catch {}
+    const suspiciousHost = hostSuspicious(P.host) || hostSuspicious(unicodeHost);
+    const pathSegs = P.pathname.split('/').filter(Boolean);
+    const segTrusted = pathSegs.some(sg => trustedHit(sg.replace(/\.(html?|php)$/i, '')));
+    const EMBED_PREFIXES = ['e', 'f', 'd', 'v', 'embed', 'watch', 'player', 'video', 'stream', 'clip', 'play'];
+    const BARE_WORDS = ['watch', 'player', 'video', 'embed', 'stream', 'clip', 'play', 'index', 'home'];
+    let embedShape = false;
+    if (!P.u.search && !segTrusted && pathSegs.length >= 1 && pathSegs.length <= 4) {
+      const dottedSeg = pathSegs.some((sg, i) => sg.includes('.') && !(i === pathSegs.length - 1 && /\.(html?|php)$/i.test(sg)));
+      if (!dottedSeg) {
+        if (pathSegs.length === 1) {
+          const sg = pathSegs[0].replace(/\.(html?|php)$/i, '');
+          embedShape = /^[A-Za-z0-9]{6,24}$/.test(sg) && !BARE_WORDS.includes(sg.toLowerCase());
+        } else if (EMBED_PREFIXES.includes(pathSegs[0].toLowerCase())) {
+          const codeSeg = pathSegs[1].replace(/\.(html?|php)$/i, '');
+          embedShape = /^[A-Za-z0-9_-]{4,}$/.test(codeSeg);
+        }
+      }
+    }
+    const genericEligible = hosterGate(P) && P.u.protocol === 'https:' && !extraRecognized
+      && !isVoeCandidate && embedShape && !suspiciousHost
+      && !segIs(P, 'bigwarp') && !segIs(P, 'vidmoly') && !segIs(P, 'sbot') && !segIs(P, 'streambot')
+      && !packerFamily.some(s => segIs(P, s))
+      && !isDownloadOnlyHostGeneric(url);
+    if (genericEligible) {
+      genericAttempted = true;
+      try {
+        const { extractFromEmbedPage } = require('./playerExtract');
+        const originG = new URL(url).origin;
+        const headersG = { Referer: `${originG}/`, Origin: originG, 'User-Agent': UA };
+        const { streams: genericStreams } = await extractFromEmbedPage(url, {
+          signal,
+          timeoutMs: 6000,
+          maxBytes: 2 * 1024 * 1024,
+          unpackText: (htmlG) => {
+            const allG = unpackPackerAll(htmlG);
+            return (allG.length ? allG.join('\n') : null) || unpackPacker(htmlG) || null;
+          },
+          buildOpts: { sourceLabel, customTitle, hosterName: P.host.replace(/^www\./, ''), headers: headersG },
+        });
+        if (genericStreams.length > 0) return genericStreams;
+      } catch (e) {}
+    }
+  }
+
   // Smart fallback: check if unknown URL might be an unlisted VOE mirror.
   // Phase 11I: evaluated on the parsed URL behind the same hard gate
   // (https, no creds — checked above — default port, ASCII host), and
@@ -789,6 +861,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   // page must still speak the VOE payload shape to emit anything.
   const { isDownloadOnlyHost } = require('./netmozi_hosters');
   if (hosterGate(P) && P.u.protocol === 'https:' && !P.u.search
+    && !extraRecognized && !genericAttempted
     && !segIs(P, 'bigwarp')
     && !['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'].some(s => segIs(P, s))
     && !isDownloadOnlyHost(url)

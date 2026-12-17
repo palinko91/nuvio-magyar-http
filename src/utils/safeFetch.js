@@ -542,6 +542,9 @@ function createSafeFetcher(deps = {}) {
     return u;
   };
 
+  // Phase 13: loopback-fixture introspection for test-only exemptions
+  // (production fetchers carry no test tag; see testFetcherAllowsLoopback).
+  try { safeFetch.__allowLoopbackHttp = (defaults && defaults.allowLoopbackHttp === true); } catch {}
   return safeFetch;
 }
 
@@ -556,7 +559,14 @@ function getSafeFetcher() {
   return sharedFetcher;
 }
 function setSafeFetcherForTests(fetcher) {
+  if (fetcher) { try { fetcher.__isTestFetcher = true; } catch {} }
   sharedFetcher = fetcher || null;
+}
+/** Phase 13: true only when a test fetcher with allowLoopbackHttp
+ *  defaults is installed (loopback fixture servers). Production
+ *  fetchers never carry the test tag, so this is false in prod. */
+function testFetcherAllowsLoopback() {
+  return !!(sharedFetcher && sharedFetcher.__isTestFetcher && sharedFetcher.__allowLoopbackHttp === true);
 }
 
 function responseLike(result) {
@@ -621,6 +631,6 @@ module.exports = {
   safeFetch, createSafeFetcher, validateSafeUrl, resolveValidated,
   orderValidatedAddresses, isRetryablePreResponseError, isCertificateError, CONNECT_ATTEMPT_TIMEOUT_MS,
   isProhibitedIp, ipv4MappedV4, isLoopbackHost, cleanHeaders, SafeFetchError, headersWithContentLength,
-  getSafeFetcher, setSafeFetcherForTests, safeFetchText, safeFetchBytes, responseLike,
+  getSafeFetcher, setSafeFetcherForTests, testFetcherAllowsLoopback, safeFetchText, safeFetchBytes, responseLike,
   createFetchBackedFetcher,
 };

@@ -82,6 +82,9 @@ const FTYP = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'),
       seen.push(`${args.servername}${args.path}`);
       // Probe path: serve a valid ftyp body for .mp4 requests.
       if (/\.mp4([?#]|$)/i.test(String(args.path || ''))) return fakeResp(200, FTYP.toString('latin1'));
+      // Phase 13: HLS candidates are probe-gated - serve a playlist for .m3u8 probe paths.
+      if (/\.m3u8([?#]|$)/i.test(String(args.path || ''))) return fakeResp(200, '#EXTM3U\n#EXTINF:4,\nseg.ts\n');
+      if (/\.ts([?#]|$)/i.test(String(args.path || ''))) return fakeResp(200, 'G' + '\x00'.repeat(187) + 'G' + '\x00'.repeat(187));
       return fakeResp(200, pageBody);
     }
   });
