@@ -908,21 +908,31 @@ async function getStreams(type, rawId, config = {}) {
         return [];
       }
       let released = false;
-      let forceTimer = null;
+      let graceTimer = null;
       const releaseOnce = () => {
         if (released) return;
         released = true;
-        if (forceTimer) clearTimeout(forceTimer);
+        if (graceTimer) clearTimeout(graceTimer);
         try { if (releaseProvider) releaseProvider(); } catch {}
       };
-      // Slot is held until the underlying invocation actually settles
-      // (race loss does not free it: the socket/closure is still live);
-      // force-release after race budget + grace bounds never-settlers.
-      forceTimer = setTimeout(() => {
-        console.log(`[Limiter] force-release provider=${scraper.id} type=${type} id=${id}`);
+      // Phase 12A: the provider slot is held until the UNDERLYING
+      // invocation actually settles. The caller already settles promptly
+      // via the race below (and the vod scrape slot frees with the raced
+      // aggregate), so a signal-ignoring resolver cannot hold the
+      // caller's budget; releasing early (the pre-12A race+5s timer)
+      // would let detached work accumulate past the per-provider cap.
+      // Liveness backstop (adversarial B/D): a resolver that never
+      // settles would brick the provider until restart, so after a long
+      // grace (60s past the race budget — far beyond every in-repo
+      // resolver's internal timeouts) the slot is recycled exactly
+      // once; detached work is then rate-bounded (at most cap slots per
+      // grace window) rather than unbounded, and late settles remain
+      // discarded with no unhandled rejection (both branches handled).
+      graceTimer = setTimeout(() => {
+        console.log(`[Limiter] grace-release provider=${scraper.id} type=${type} id=${id}`);
         releaseOnce();
-      }, raceMs + 5000);
-      if (forceTimer.unref) forceTimer.unref();
+      }, raceMs + 60000);
+      if (graceTimer.unref) graceTimer.unref();
       const providerMeta = { ...meta, signal: combineSignal(overallCtrl.signal, raceMs), deadlineAt };
       // Phase 11O Batch A: each provider runs in its own ALS status
       // context so extractor reason events stay request-private.

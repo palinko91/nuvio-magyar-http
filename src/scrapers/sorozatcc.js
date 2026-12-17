@@ -17,9 +17,24 @@ const { safeFetchText } = require('../utils/safeFetch');
 const { resolveAnyEmbed, extractDtube } = require('../utils/hosters');
 const { decodeHunter } = require('../utils/crypto_decoders');
 const { combineSignal } = require('../utils/deadline');
+// Phase 12: stage diagnostics through the closed scraper_status allowlist.
+// No-op outside an ALS diagnostic context; never throws.
+function diag(code, stage) {
+  try { require('../utils/scraper_status').noteReason(code, stage); } catch {}
+}
 
 const BASE = 'https://sorozat.cc';
-const MAX_LINKS_PER_EPISODE = 4;
+// Phase 12: link attempts are batched and stop at the first playable
+// batch (see resolveLinkTargetsInBatches). The attempt cap only bounds
+// failure paths — unlike the old fixed first-4 slice, supported links
+// ranked after several unsupported/dead ones are still reached.
+const MAX_LINK_ATTEMPTS_PER_EPISODE = 10;
+// Phase 12A: hoster resolutions abandoned by an abort/early-stop keep
+// running detached (their own internal timeouts bound them). Count them
+// process-wide and refuse to start new batches while too many are in
+// flight, so repeated aborted scrapes cannot accumulate unbounded work.
+let detachedResolveCount = 0;
+const MAX_DETACHED_RESOLUTIONS = 8;
 const PAGE_TIMEOUT_MS = 7000;
 const LW_TIMEOUT_MS = 7000;
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -44,6 +59,8 @@ const MAX_SEARCH_CACHE = 50;
 // only; Livewire snapshots are re-extracted per call and stale snapshots
 // are retried once against a freshly fetched page (never cached blindly).
 const seasonPageCache = new Map();
+const seasonPageInflight = new Map();
+let seasonFetchSeq = 0;
 const PAGE_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_PAGE_CACHE = 64;
 
@@ -333,6 +350,7 @@ function buildLivewireHeaders(state, pageUrl) {
 async function livewireCall(pageUrl, componentName, { method = null, params = [], updates = {}, session = null, maxAttempts = 2, signal = null } = {}) {
   let state = normalizeLivewireSession(session);
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal && signal.aborted) return null;
     try {
       if (!state) {
         const pageRes = await cfRequest(pageUrl, { timeoutMs: PAGE_TIMEOUT_MS, signal });
@@ -428,7 +446,7 @@ function buildTitleQueries(cleanTitle, englishTitle) {
  * for series-type queries; [] for anything else or on failure.
  * Never throws; no login required.
  */
-async function searchSorozatCc(query, type = null) {
+async function searchSorozatCc(query, type = null, opts = {}) {
   try {
     if (type && type !== 'series' && type !== 'tv') return [];
     const clean = String(query || '').trim();
@@ -436,12 +454,17 @@ async function searchSorozatCc(query, type = null) {
     const cacheKey = normalizeTitle(clean);
     const cached = searchCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < (cached.ttlMs || SEARCH_CACHE_TTL_MS)) return cached.results;
-    const res = await livewireCall(`${BASE}/`, 'search', { updates: { searchkeyword: clean } });
+    const res = await livewireCall(`${BASE}/`, 'search', { updates: { searchkeyword: clean }, signal: (opts && opts.signal) || null });
+    if (!res) diag('provider_request_failed', 'site');
     const results = res && res.html ? parseSeriesSearchResults(res.html) : [];
     // Empty results may be a transient Livewire failure: cache them only
-    // briefly so a failure cannot suppress discovery for hours.
+    // briefly so a failure cannot suppress discovery for hours. Results
+    // of an aborted fetch are never cached (detached late writes must
+    // not poison later requests).
     const ttlMs = results.length ? SEARCH_CACHE_TTL_MS : 2 * 60 * 1000;
-    setBoundedCache(searchCache, cacheKey, { ts: Date.now(), results, ttlMs }, MAX_SEARCH_CACHE);
+    if (!((opts && opts.signal && opts.signal.aborted))) {
+      setBoundedCache(searchCache, cacheKey, { ts: Date.now(), results, ttlMs }, MAX_SEARCH_CACHE);
+    }
     return results;
   } catch {
     return [];
@@ -545,18 +568,68 @@ async function resolveSeriesSlug(seriesId, cachedTitle = '') {
  * trusted across calls: every Livewire interaction re-extracts state from
  * HTML and retries once with a fresh fetch on failure.
  */
-async function fetchSeasonPageRaw(seriesId, slug, season, { force = false, signal = null } = {}) {
-  const key = `${seriesId}:${season}`;
+const PAGE_PARTIAL_TTL_MS = 60 * 1000;
+async function fetchSeasonPageRaw(seriesId, slug, season, { force = false, signal = null, cfRequestFn = null } = {}) {
+  const key = `${seriesId}:${slug}:${season}`;
+  if (signal && signal.aborted) return { status: null, html: null, completeness: 'aborted' };
   if (!force) {
     const cached = seasonPageCache.get(key);
-    if (cached && Date.now() - cached.ts < PAGE_CACHE_TTL_MS) return { status: 200, html: cached.html };
+    if (cached && Date.now() - cached.ts < (cached.ttlMs || PAGE_CACHE_TTL_MS)) {
+      return { status: 200, html: cached.html, completeness: cached.completeness || 'partial' };
+    }
   }
-  const url = `${BASE}/sorozat/${seriesId}/${slug}/evad/${season}`;
-  const res = await cfRequest(url, { timeoutMs: PAGE_TIMEOUT_MS, signal }).catch(() => null);
-  const status = res && Number.isFinite(res.status) ? res.status : null;
-  const html = status === 200 && res && res.text ? res.text : null;
-  if (html) setBoundedCache(seasonPageCache, key, { ts: Date.now(), html }, MAX_PAGE_CACHE);
-  return { status, html };
+  let promise = seasonPageInflight.get(key);
+  if (!promise) {
+    const seq = ++seasonFetchSeq;
+    // Deferred start (Promise.resolve().then) so the finally cleanup can
+    // never observe an uninitialized binding if the fetch fn throws
+    // synchronously; the rejected promise is always removed from the
+    // inflight map. The shared fetch runs WITHOUT any single caller's
+    // signal (cfRequest's own timeoutMs bounds it) so one caller's abort
+    // cannot poison joiners; per-caller abort is applied by racing below.
+    promise = Promise.resolve().then(async () => {
+      try {
+        const url = `${BASE}/sorozat/${seriesId}/${slug}/evad/${season}`;
+        const doFetch = typeof cfRequestFn === 'function' ? cfRequestFn : cfRequest;
+        let res = null;
+        try { res = await doFetch(url, { timeoutMs: PAGE_TIMEOUT_MS, signal: null }); } catch { res = null; }
+        const status = res && Number.isFinite(res.status) ? res.status : null;
+        const html = status === 200 && res && res.text ? res.text : null;
+        if (!html) return { status, html: null, completeness: 'failed' };
+        const cls = classifySeasonPageHtml(html);
+        // Write-order guard: a slow fetch that started earlier must not
+        // overwrite the entry written by a fetch that started later.
+        const existing = seasonPageCache.get(key);
+        const newerAlreadyWrote = existing && Number.isFinite(existing.fetchedSeq) && existing.fetchedSeq > seq;
+        if (!newerAlreadyWrote && (cls.completeness === 'complete' || cls.completeness === 'partial' || cls.completeness === 'empty')) {
+          const existingFreshComplete = existing && existing.completeness === 'complete' && Date.now() - existing.ts < (existing.ttlMs || PAGE_CACHE_TTL_MS);
+          if (!(existingFreshComplete && cls.completeness !== 'complete')) {
+            setBoundedCache(seasonPageCache, key, {
+              ts: Date.now(), html, completeness: cls.completeness, fetchedSeq: seq,
+              ttlMs: cls.completeness === 'complete' ? PAGE_CACHE_TTL_MS : PAGE_PARTIAL_TTL_MS,
+            }, MAX_PAGE_CACHE);
+          }
+        }
+        return { status, html, completeness: cls.completeness };
+      } finally {
+        if (seasonPageInflight.get(key) === promise) seasonPageInflight.delete(key);
+      }
+    });
+    seasonPageInflight.set(key, promise);
+  }
+  if (!signal) return promise;
+  // Per-caller abort: this caller stops waiting (its own deadline), the
+  // shared fetch continues for joiners and may still populate the cache.
+  if (typeof signal.addEventListener !== 'function') return promise;
+  let onAbort = null;
+  const abortedP = new Promise(res => { onAbort = () => res('__aborted__'); signal.addEventListener('abort', onAbort, { once: true }); });
+  try {
+    const raced = await Promise.race([promise.then(() => '__done__', () => '__done__'), abortedP]);
+    if (raced === '__aborted__') return { status: null, html: null, completeness: 'aborted' };
+    return await promise;
+  } finally {
+    try { signal.removeEventListener('abort', onAbort); } catch {}
+  }
 }
 
 async function fetchSeasonPage(seriesId, slug, season, opts = {}) {
@@ -641,7 +714,7 @@ function parseEpisodeRowsFallback(html, seriesId) {
       if (seen.has(epId)) continue;
       const chunkEnd = i + 1 < starts.length ? starts[i + 1].index : Math.min(h.length, end + 6000);
       const chunk = h.slice(end, Math.min(chunkEnd, end + 6000));
-      const nm = chunk.match(/(\d+)\s*\.\s*(?:rész|epizód)/i);
+      const nm = chunk.match(/(\d+)\s*\.?\s*(?:r[eé]sz|epiz[oó]d)/i);
       if (!nm) continue;
       seen.add(epId);
       out.push({ ep: parseInt(nm[1], 10), epId, seriesId: String(seriesId || '') });
@@ -659,16 +732,183 @@ function hasEpisodeMarkers(html) {
 }
 
 /**
+ * Phase 12: a season page is cacheable as a complete-season snapshot
+ * only when it carries episode evidence (episode row markers or parsed
+ * getLinks rows). Marker-less 200 responses are returned to the caller
+ * but never cached. Pure; never throws.
+ */
+function isCacheableSeasonHtml(html) {
+  try {
+    if (!html) return false;
+    return hasEpisodeMarkers(html) || parseEpisodeRows(html).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Phase 12A season-page completeness classification. Evidence, in order:
+ * anti-bot/challenge markup -> 'invalid'; episode evidence (row markers
+ * or parsed getLinks rows) plus a closed document (</html> at end) and
+ * balanced table tags -> 'complete'; episode evidence without document
+ * closure -> 'partial' (truncated render — the requested episode may be
+ * present, but the season as a whole is not proven retrieved); a closed
+ * document with no episode evidence -> 'empty'; a structurally unusable
+ * fragment -> 'invalid'. Sorozat.cc season pages are single-page
+ * enumerations (no pagination/lazy-load controls observed), so document
+ * closure + tag balance is the completeness evidence available; sites
+ * without such evidence must stay conservative ('partial').
+ * Pure; never throws.
+ */
+function classifySeasonPageHtml(html) {
+  try {
+    const raw = String(html || '');
+    if (!raw.trim()) return { completeness: 'invalid', hasEpisodeEvidence: false, closedDocument: false };
+    // Evidence and structural counts must come from markup, not from
+    // comments or script strings (Livewire payloads embed markup text).
+    const h = raw
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '');
+    const hasEpisodeEvidence = isCacheableSeasonHtml(h);
+    // Anti-bot interstitials are 'invalid' only when they carry no real
+    // episode evidence (a genuine page may ship a Turnstile widget).
+    if (/just a moment|cf-challenge|_cf_chl|challenge-platform/i.test(h) && !hasEpisodeEvidence) {
+      return { completeness: 'invalid', hasEpisodeEvidence: false, closedDocument: false };
+    }
+    if (/captcha|turnstile/i.test(h) && !hasEpisodeEvidence && !/<table[\s>]/i.test(h)) {
+      return { completeness: 'invalid', hasEpisodeEvidence: false, closedDocument: false };
+    }
+    const closedDocument = /<\/html>/i.test(h.slice(-2000));
+    const opens = (h.match(/<table[\s>]/gi) || []).length;
+    const closes = (h.match(/<\/table>/gi) || []).length;
+    const balancedTables = opens === closes;
+    // Pagination / load-more controls mean this page is one slice of a
+    // larger enumeration: never 'complete' regardless of closure.
+    const paginated = /[?&]page=\d+/.test(h)
+      || /page\s+\d+\s+(?:of|\/)\s*\d+/i.test(h)
+      || /load[-_ ]?more/i.test(h)
+      || /class="[^"]*pagination/i.test(h);
+    if (hasEpisodeEvidence) {
+      const complete = closedDocument && balancedTables && !paginated;
+      return { completeness: complete ? 'complete' : 'partial', hasEpisodeEvidence: true, closedDocument };
+    }
+    const looksLikeDocument = /<html[\s>]/i.test(h) || /<body[\s>]/i.test(h);
+    if (!looksLikeDocument) return { completeness: 'invalid', hasEpisodeEvidence: false, closedDocument };
+    return { completeness: closedDocument ? 'empty' : 'partial', hasEpisodeEvidence: false, closedDocument };
+  } catch {
+    return { completeness: 'invalid', hasEpisodeEvidence: false, closedDocument: false };
+  }
+}
+
+/**
  * Exact episode lookup within parsed rows. Pure; never throws.
  */
 function pickEpisode(rows, episode) {
+  // Phase 12: shared exact lookup semantics — dedupes by site episode id
+  // and only ever matches an explicit episode number, never by row
+  // position. Returns the original row object (callers/tests rely on the
+  // parsed row shape); findExplicitEpisodeRow is the normalized variant.
   try {
     const want = Number(episode);
     if (!Number.isFinite(want)) return null;
-    return (Array.isArray(rows) ? rows : []).find(r => Number(r.ep) === want) || null;
+    const seen = new Set();
+    for (const r of Array.isArray(rows) ? rows : []) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.epId != null && r.epId !== '') {
+        if (seen.has(String(r.epId))) continue;
+        seen.add(String(r.epId));
+      }
+      const epRaw = r.episode != null ? r.episode : r.ep;
+      const epNum = epRaw == null || epRaw === '' ? NaN : Number(epRaw);
+      if (Number.isFinite(epNum) && epNum === want) return r;
+    }
+    return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Phase 12: resolves ranked episode link targets in bounded parallel
+ * batches, stopping when the caller's shouldStop predicate accepts
+ * the accumulated results (default: first non-empty batch).
+ * Previously every one of the first 4 links was resolved before the
+ * provider returned, so a slow/dead later link could push the whole
+ * scrape past the addon race budget and discard a stream already found;
+ * and links ranked after the first 4 were never attempted even when all
+ * 4 were unsupported. Now: stop on first playable batch, otherwise keep
+ * trying subsequent targets up to `maxAttempts`. Aborts mid-batch
+ * keep already-settled sibling results. `resolveOne(target)`
+ * must return a Promise of a stream list (possibly empty). Returns
+ * { batches: [{list, lang}], attempted, stoppedEarly }. Never throws.
+ */
+async function resolveLinkTargetsInBatches(targets, resolveOne, { batchSize = 2, maxAttempts = MAX_LINK_ATTEMPTS_PER_EPISODE, signal = null, shouldStop = null, canStart = null } = {}) {
+  const out = { batches: [], attempted: 0, stoppedEarly: false, aborted: false };
+  try {
+    const list = Array.isArray(targets) ? targets : [];
+    const cap = Math.max(1, Math.floor(Number(maxAttempts) || 0));
+    const bs = Math.max(1, Math.floor(Number(batchSize) || 2));
+    for (let i = 0; i < list.length && out.attempted < cap; i += bs) {
+      if (signal && signal.aborted) { out.stoppedEarly = true; out.aborted = true; break; }
+      if (typeof canStart === 'function') {
+        let ok = true;
+        try { ok = !!canStart(); } catch { ok = false; }
+        if (!ok) { out.stoppedEarly = true; break; }
+      }
+      const batch = list.slice(i, Math.min(i + bs, list.length, cap - out.attempted + i));
+      if (!batch.length) break;
+      // Track per-target settlement so a signal abort mid-batch keeps any
+      // stream already resolved instead of waiting on a hanging sibling.
+      // shouldStop is also evaluated on EVERY sibling settle: a strong
+      // stream settles the batch immediately without waiting for a slow
+      // sibling (the sibling keeps running detached, bounded by the
+      // caller's detached-work counter in scrapeSorozatCc).
+      const settled = new Array(batch.length).fill(null);
+      let stopResolve = null;
+      const stopP = new Promise(res => { stopResolve = res; });
+      const allDone = Promise.all(batch.map(async (t, idx) => {
+        try {
+          const r = await resolveOne(t);
+          settled[idx] = { list: Array.isArray(r) ? r : [], lang: (t && t.lang) || '' };
+        } catch {
+          settled[idx] = { list: [], lang: (t && t.lang) || '' };
+        }
+        if (typeof shouldStop === 'function') {
+          try {
+            const soFar = out.batches.concat(settled.filter(Boolean).filter(r => r.list.length));
+            if (soFar.length && shouldStop(soFar, out.attempted)) stopResolve('__settled__');
+          } catch {}
+        }
+        return settled[idx];
+      }));
+      let results;
+      const racers = [allDone.then(() => '__done__'), stopP];
+      let onAbort = null;
+      if (signal && typeof signal.addEventListener === 'function') {
+        racers.push(new Promise(res => { onAbort = () => res('__aborted__'); signal.addEventListener('abort', onAbort, { once: true }); }));
+      }
+      const raced = await Promise.race(racers);
+      if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+      if (raced === '__aborted__') { out.aborted = true; out.stoppedEarly = true; }
+      results = settled.filter(Boolean);
+      out.attempted += batch.length;
+      for (const r of results) if (r.list.length) out.batches.push(r);
+      if (out.aborted) break;
+      // Stop decision is caller-defined (shouldStop over accumulated raw
+      // batches): Sorozat.cc only stops early on strong final evidence,
+      // so a weak none/en or known-low stream never suppresses later links.
+      let stop = out.batches.length > 0;
+      if (typeof shouldStop === 'function' && out.batches.length > 0) {
+        // A throwing predicate must never settle the search on weak data.
+        try { stop = !!shouldStop(out.batches, out.attempted); } catch { stop = false; }
+      }
+      if (stop) {
+        out.stoppedEarly = out.attempted < Math.min(cap, list.length);
+        break;
+      }
+    }
+  } catch {}
+  return out;
 }
 
 /**
@@ -1010,7 +1250,7 @@ function classifyLangHint(langHint) {
 
 function normalizeSorozatCcStream(s, epLabel, langHint = '') {
   try {
-    if (!s || !s.url) return null;
+    if (!s || !s.url || !String(s.url).trim()) return null;
     const urlStr = String(s.url);
     // Builders that honestly report unknown height (heightSource none/
     // invented or unverified HLS) must not have a height resurrected from
@@ -1096,6 +1336,30 @@ function finalizeSorozatCcStream(s, epLabel, langHint = '') {
   return normalizeSorozatCcStream(s, epLabel, langHint);
 }
 
+// Phase 12/12A (adversarial D/C): early-stop predicate for batched link
+// attempts. Only a FINALIZED stream with media-proven Hungarian evidence
+// (pts/inband/rendition) at a known height >= 720 settles the search; a
+// site 'row' hint alone, unknown/invented height, or weak none/en
+// evidence keeps trying later links up to the attempt cap (weak streams
+// are retained as fallback), so a proven stream later in the ranking is
+// never suppressed by an early hint. Pure.
+const HU_EVIDENCE_RANK = { pts: 0, inband: 1, rendition: 2, row: 3, none: 4, en: 5 };
+function hasSettledEpisodeEvidence(batches, epLabel) {
+  try {
+    for (const b of Array.isArray(batches) ? batches : []) {
+      for (const raw of (b && b.list) || []) {
+        const fin = finalizeSorozatCcStream(raw, epLabel, (b && b.lang) || '');
+        if (!fin) continue;
+        const rank = HU_EVIDENCE_RANK[fin.huEvidence];
+        if (rank != null && rank <= 2 && fin.height >= 720) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Scrapes Sorozat.cc for one series episode.
  * Supports the addon-engine meta object ({ hungarianTitle, englishTitle,
@@ -1111,6 +1375,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
   let hostUrl = null;
   let signal = null;
   let imdbId = '';
+  let seams = {};
 
   if (typeof metaOrTitle === 'object' && metaOrTitle !== null) {
     cleanTitle = metaOrTitle.hungarianTitle || metaOrTitle.englishTitle || '';
@@ -1122,6 +1387,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     hostUrl = metaOrTitle.hostUrl || null;
     signal = metaOrTitle.signal || null;
     imdbId = metaOrTitle.imdbId || metaOrTitle.id || '';
+    seams = (metaOrTitle.__testSeams && typeof metaOrTitle.__testSeams === 'object') ? metaOrTitle.__testSeams : {};
   } else {
     cleanTitle = String(metaOrTitle || '').trim();
   }
@@ -1153,6 +1419,14 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     queries.unshift(directTitle);
   }
 
+  const throwIfAborted = () => {
+    if (signal && signal.aborted) { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
+  };
+  const seamSearch = typeof seams.searchFn === 'function' ? seams.searchFn : (q) => searchSorozatCc(q, 'series', { signal });
+  const seamFetchPage = typeof seams.fetchSeasonPageFn === 'function' ? seams.fetchSeasonPageFn : fetchSeasonPage;
+  const seamLivewire = typeof seams.livewireFn === 'function' ? seams.livewireFn : livewireCall;
+  const seamResolveEmbed = typeof seams.resolveEmbedFn === 'function' ? seams.resolveEmbedFn : resolveSorozatCcEmbed;
+
   try {
     let seriesId = directSeriesId;
     let slug = directSlug || getSorozatCcSlug(seriesId);
@@ -1161,7 +1435,8 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       // Try each distinct title independently; stop at the first reliable
       // (exact, year-consistent) match. Never merges unrelated results.
       for (const q of queries.length > 0 ? queries : [cleanTitle]) {
-        const candidates = await searchSorozatCc(q, 'series');
+        if (signal && signal.aborted) break;
+        const candidates = await seamSearch(q, 'series');
         const matched = pickSeriesCandidate(candidates, normTargets, targetYear ? parseInt(targetYear, 10) : null);
         if (matched) {
           seriesId = matched.seriesId;
@@ -1169,25 +1444,28 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
           break;
         }
       }
-      if (!seriesId) return [];
+      if (!seriesId) { diag('no_episode', 'site'); throwIfAborted(); return []; }
     }
-    if (!seriesId) return [];
+    if (!seriesId) { diag('no_episode', 'site'); throwIfAborted(); return []; }
     if (!slug) slug = getSorozatCcSlug(seriesId);
 
     // Season page also carries the IMDb link: cross-check when available.
-    let seasonHtml = slug ? await fetchSeasonPage(seriesId, slug, targetSeason, { signal }) : null;
+    let seasonHtml = slug ? await seamFetchPage(seriesId, slug, targetSeason, { signal }) : null;
     if (!seasonHtml && seriesId) {
       // Slug unknown (e.g. cold id-only lookup): recover it through verified
       // public routes — exact title search, then the sitemap index.
       // (The bare /sorozat/{id} URL is a 404, not a redirect.)
       slug = await resolveSeriesSlug(seriesId, cleanTitle || titles[0] || '');
-      if (slug) seasonHtml = await fetchSeasonPage(seriesId, slug, targetSeason, { force: true, signal });
+      if (slug) seasonHtml = await seamFetchPage(seriesId, slug, targetSeason, { force: true, signal });
     }
-    if (!seasonHtml) return [];
+    if (!seasonHtml) { diag('provider_request_failed', 'site'); throwIfAborted(); return []; }
+    if (classifySeasonPageHtml(seasonHtml).completeness === 'invalid') {
+      diag('provider_request_failed', 'site'); throwIfAborted(); return [];
+    }
 
     if (imdbId && /^tt\d+/.test(String(imdbId))) {
       const pageImdb = extractImdbId(seasonHtml);
-      if (pageImdb && pageImdb !== String(imdbId).split(':')[0]) return [];
+      if (pageImdb && pageImdb !== String(imdbId).split(':')[0]) { diag('no_episode', 'site'); throwIfAborted(); return []; }
     }
 
     const titleMatch = seasonHtml.match(/<h1[^>]*>\s*([^<]+?)\s*(?:<span|<\/h1>)/i);
@@ -1198,72 +1476,107 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     let rows = parseEpisodeRows(seasonHtml);
     if (rows.length === 0) rows = parseEpisodeRowsFallback(seasonHtml, seriesId);
     rows = rows.filter(r => !r.seriesId || String(r.seriesId) === String(seriesId));
+    // Phase 12: a 200 page whose parsed rows lack the requested episode
+    // may be a partial/truncated render. Retry once against a freshly
+    // fetched page before declaring the episode absent (single bounded
+    // refetch; the short-TTL partial cache cannot loop); adopt the fresh
+    // parse when it contains the target, or when the first parse had none.
+    if (!pickEpisode(rows, targetEpisode) && slug && !(signal && signal.aborted)) {
+      const freshHtml = await seamFetchPage(seriesId, slug, targetSeason, { force: true, signal }).catch(() => null);
+      if (freshHtml && freshHtml !== seasonHtml) {
+        let freshRows = parseEpisodeRows(freshHtml);
+        if (freshRows.length === 0) freshRows = parseEpisodeRowsFallback(freshHtml, seriesId);
+        freshRows = freshRows.filter(r => !r.seriesId || String(r.seriesId) === String(seriesId));
+        if (pickEpisode(freshRows, targetEpisode) || rows.length === 0) {
+          if (freshRows.length > 0) { rows = freshRows; seasonHtml = freshHtml; }
+        }
+      }
+    }
     const target = pickEpisode(rows, targetEpisode);
-    if (!target) return [];
+    if (!target) { diag('no_episode', 'site'); throwIfAborted(); return []; }
 
     const seasonUrl = `${BASE}/sorozat/${seriesId}/${slug}/evad/${targetSeason}`;
-    const linksRes = await livewireCall(seasonUrl, 'series.episode-links', {
+    const linksRes = await seamLivewire(seasonUrl, 'series.episode-links', {
       signal,
       method: 'getLinks',
       params: [Number(targetEpisode), Number(target.epId), Number(seriesId)]
     });
-    if (!linksRes || !linksRes.html) return [];
+    if (!linksRes || !linksRes.html) { diag('provider_request_failed', 'site'); throwIfAborted(); return []; }
     // Both link formats are merged: setIframeUrl buttons (older uploads) and
     // direct outbound-link tables (newer uploads). Hungarian-dubbed rows go
-    // first; unknown-language links are kept; the cap bounds the request
-    // count either way.
+    // first; unknown-language links are kept. Phase 12: targets are ranked
+    // without the old first-4 slice and direct links on hosts that can
+    // never yield media (bigwarp ad decoys) are dropped before attempting,
+    // so they cannot consume the bounded attempt budget.
     const iframeTargets = parseLinkButtons(linksRes.html, target.epId);
     const tableRows = parseDirectLinkTables(linksRes.html);
-    const linkTargets = selectEpisodeLinks(iframeTargets, tableRows, targetEpisode, MAX_LINKS_PER_EPISODE);
-    if (linkTargets.length === 0) return [];
+    const allTargets = selectEpisodeLinks(iframeTargets, tableRows, targetEpisode, 999);
+    const rankedTargets = allTargets
+      .filter(t => !(t.kind === 'direct' && t.host && UNSUPPORTED_DIRECT_HOSTS.some(h => String(t.host).toLowerCase().includes(h))));
+    if (rankedTargets.length === 0) {
+      if (allTargets.length > 0) diag('unsupported_host', 'embed'); else diag('no_links', 'site');
+      return [];
+    }
 
     const epLabel = `${pageTitle || cleanTitle || 'Sorozat.cc'} S${targetSeason}E${targetEpisode}`;
     const streams = [];
-    const seen = new Set();
 
-    // Link targets are independent: resolve in parallel batches,
-    // sharing the getLinks session (read-only; never mutated).
+    // Link targets are independent: resolve in parallel batches (sharing
+    // the getLinks session, read-only; never mutated) and stop at the
+    // first batch that yields playable streams. A stream already found
+    // must never be discarded because a later batch outlived the race.
     const linkSession = (linksRes && linksRes.session) || null;
-    for (let i = 0; i < linkTargets.length; i += 2) {
-      const batch = linkTargets.slice(i, i + 2);
-      const batchRes = await Promise.all(batch.map(async (target) => {
-        try {
-          if (target.kind === 'direct') {
-            const list = await resolveSorozatCcEmbed(target.url, epLabel, clientIp, hostUrl, signal);
-            return { list, lang: target.lang || '' };
+    const resolved = await resolveLinkTargetsInBatches(rankedTargets, async (t) => {
+      try {
+        if (t.kind === 'direct') {
+          detachedResolveCount++;
+          try { return await seamResolveEmbed(t.url, epLabel, clientIp, hostUrl, signal); }
+          finally { detachedResolveCount = Math.max(0, detachedResolveCount - 1); }
+        }
+        const embedRes = await seamLivewire(
+          seasonUrl,
+          'series.episode-links',
+          {
+            signal,
+            method: 'setIframeUrl',
+            params: [Number(t.epId), Number(t.linkId)],
+            session: linkSession
           }
-          const { epId, linkId } = target;
-          const embedRes = await livewireCall(
-            seasonUrl,
-            'series.episode-links',
-            {
-              signal,
-              method: 'setIframeUrl',
-              params: [Number(epId), Number(linkId)],
-              session: linkSession
-            }
-          );
-          if (!embedRes) return { list: [], lang: '' };
-          const embedUrl = extractEmbedUrl(embedRes.snapshot);
-          if (!embedUrl) return { list: [], lang: '' };
-          const list = await resolveSorozatCcEmbed(embedUrl, epLabel, clientIp, hostUrl, signal);
-          return { list, lang: '' };
-        } catch {
-          return { list: [], lang: '' };
-        }
-      }));
-      for (const { list, lang } of batchRes) {
-        for (const s of list || []) {
-          if (!s || !s.url || seen.has(s.url)) continue;
-          seen.add(s.url);
-          const fin = finalizeSorozatCcStream(s, epLabel, lang || '');
-          if (fin) streams.push(fin);
-        }
+        );
+        if (!embedRes) return [];
+        const embedUrl = extractEmbedUrl(embedRes.snapshot);
+        if (!embedUrl) return [];
+        detachedResolveCount++;
+        try { return await seamResolveEmbed(embedUrl, epLabel, clientIp, hostUrl, signal); }
+        finally { detachedResolveCount = Math.max(0, detachedResolveCount - 1); }
+      } catch {
+        return [];
+      }
+    }, { batchSize: 2, maxAttempts: MAX_LINK_ATTEMPTS_PER_EPISODE, signal, shouldStop: (b) => hasSettledEpisodeEvidence(b, epLabel), canStart: () => detachedResolveCount < MAX_DETACHED_RESOLUTIONS });
+    // Dedupe by URL keeping the BEST-evidence instance: the same media
+    // reached via a direct row (none) and an iframe (pts) must surface
+    // with its strongest evidence, not whichever target ranked first.
+    const byUrl = new Map();
+    for (const { list, lang } of resolved.batches) {
+      for (const s of list || []) {
+        if (!s || !s.url || !String(s.url).trim()) continue;
+        const fin = finalizeSorozatCcStream(s, epLabel, lang || '');
+        if (!fin) continue;
+        const prev = byUrl.get(fin.url);
+        if (!prev) { byUrl.set(fin.url, fin); continue; }
+        const rank = (x) => { const r = HU_EVIDENCE_RANK[x.huEvidence]; return r == null ? 9 : r; };
+        if (rank(fin) < rank(prev) || (rank(fin) === rank(prev) && (fin.height || 0) > (prev.height || 0))) byUrl.set(fin.url, fin);
       }
     }
-
+    streams.push(...byUrl.values());
+    if (resolved.aborted && streams.length === 0) {
+      diag('timeout', 'provider_race');
+      throwIfAborted();
+    }
+    if (streams.length === 0) diag('extraction_failed', 'embed');
     return streams;
-  } catch {
+  } catch (e) {
+    if (signal && signal.aborted) throw e;
     return [];
   }
 }
@@ -1383,7 +1696,18 @@ async function getSorozatCcSeriesEpisodes(sorozatccId, opts = {}) {
     const parseRows = (html) => {
       let rows = parseEpisodeRows(html);
       if (rows.length === 0) rows = parseEpisodeRowsFallback(html, seriesId);
-      return rows;
+      rows = rows.filter(r => !r.seriesId || String(r.seriesId) === String(seriesId));
+      // Phase 12: one catalog entry per episode number. Duplicate rows
+      // (site re-uploads listing the same episode under two epIds) must
+      // not emit duplicate sorozatcc video ids.
+      const seenEp = new Set();
+      return rows.filter(r => {
+        const epNum = Number(r.ep);
+        if (!Number.isFinite(epNum)) return false;
+        if (seenEp.has(epNum)) return false;
+        seenEp.add(epNum);
+        return true;
+      });
     };
 
     const s1raw = await fetchRaw(seriesId, slug, 1).catch(() => ({ status: null, html: null }));
@@ -1419,7 +1743,7 @@ async function getSorozatCcSeriesEpisodes(sorozatccId, opts = {}) {
           probeUsed = true;
           continue;
         }
-        failedSeasons.push({ season: probeSeason, reason: hasEpisodeMarkers(pr.html) ? 'parse' : 'empty' });
+        failedSeasons.push({ season: probeSeason, reason: classifySeasonPageHtml(pr.html).completeness === 'invalid' || hasEpisodeMarkers(pr.html) ? 'parse' : 'empty' });
         break;
       }
       failedSeasons.push({ season: probeSeason, reason: 'fetch' });
@@ -1466,10 +1790,14 @@ async function getSorozatCcSeriesEpisodes(sorozatccId, opts = {}) {
             return { sNum, failed: status === 404 ? 'not-found' : 'fetch' };
           }
           const rows = parseRows(html);
+          const completeness = classifySeasonPageHtml(html).completeness;
           if (rows.length === 0) {
-            return { sNum, failed: hasEpisodeMarkers(html) ? 'parse' : 'empty' };
+            return { sNum, failed: completeness === 'empty' ? 'empty' : 'parse' };
           }
-          return { sNum, rows };
+          // Phase 12A: rows on a non-complete page (truncated/paginated)
+          // are usable for this crawl but the season is NOT complete —
+          // recorded so the crawl verdict (and its 6h meta TTL) stays honest.
+          return { sNum, rows, completeness };
         } catch {
           return { sNum, failed: 'fetch' };
         }
@@ -1479,6 +1807,9 @@ async function getSorozatCcSeriesEpisodes(sorozatccId, opts = {}) {
         if (entry.failed) {
           failedSeasons.push({ season: entry.sNum, reason: entry.failed });
           continue;
+        }
+        if (entry.completeness && entry.completeness !== 'complete') {
+          failedSeasons.push({ season: entry.sNum, reason: 'partial' });
         }
         const encTitle = encodeURIComponent(title);
         seasonsMap[String(entry.sNum)] = [...entry.rows]
@@ -1551,6 +1882,10 @@ module.exports = {
   parseEpisodeRowsFallback,
   findSorozatCcSeriesByImdb,
   pickEpisode,
+  isCacheableSeasonHtml,
+  classifySeasonPageHtml,
+  resolveLinkTargetsInBatches,
+  hasSettledEpisodeEvidence,
   parseLinkButtons,
   parseDirectLinkTables,
   selectEpisodeLinks,

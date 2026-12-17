@@ -4,6 +4,7 @@ const { decodeHunter, extractVoeDirectStreams } = require('../utils/crypto_decod
 const { extractVideaStreams } = require('./videa');
 const { extractIndavideoStreams } = require('./indavideo');
 const { extractOkRuStreams } = require('./filmezek');
+const { parseEpisodeEvidence, parseLabelledSeason } = require('../utils/episodeDiscovery');
 
 function normalizeTitle(str) {
   if (!str) return '';
@@ -126,11 +127,30 @@ async function resolveHosterStream(rawUrl, epLabel) {
  */
 function parseSorozatokEpisodeNums(epTitle) {
   const t = String(epTitle || '');
-  const sx = t.match(/s(\d+)\s*e(\d+)/i) || t.match(/(\d+)\s*x\s*(\d+)/i);
-  if (sx) return { season: parseInt(sx[1], 10), episode: parseInt(sx[2], 10), anchored: true };
-  const ev = t.match(/(\d+)\s*\.?\s*(?:évad|evad)/i) || t.match(/season\s*(\d+)/i);
-  const ep = t.match(/(\d+)\s*\.?\s*(?:rész|resz|epizód|epizod)/i) || t.match(/(?:episode|epizód|epizod)\s*(\d+)/i);
-  if (ev && ep) return { season: parseInt(ev[1], 10), episode: parseInt(ep[1], 10), anchored: true };
+  // Phase 12: anchored evidence comes from the shared parser (SxE / NxM
+  // with resolution guard, labelled évad+rész, unaccented variants). The
+  // last-two-integers heuristic remains ONLY as the demoted fallback.
+  const ev = parseEpisodeEvidence(t);
+  if ((ev.evidence === 'se' || ev.evidence === 'labelled') && ev.season != null && ev.episode != null) {
+    // A contradicting labelled season ("3. évad S02E04") demotes the
+    // anchored claim: dual numbering evidence is ambiguous, never clean.
+    const labelledSeason = parseLabelledSeason(t);
+    if (labelledSeason != null && labelledSeason !== ev.season) {
+      return { season: labelledSeason, episode: ev.episode, anchored: false };
+    }
+    return { season: ev.season, episode: ev.episode, anchored: true };
+  }
+  // Labelled episode without season evidence: a plausible bare season
+  // integer directly before it ("Show 2 4. rész") is the demoted
+  // fallback; otherwise report season unknown instead of inventing one
+  // from a year/resolution fragment ("1920x1080 4. rész").
+  if (ev.evidence === 'episode-only' && ev.episode != null) {
+    const nums = [...t.matchAll(/\d+/g)].map((n) => parseInt(n[0], 10));
+    if (nums.length >= 2 && nums[nums.length - 1] === ev.episode && nums[nums.length - 2] <= 99) {
+      return { season: nums[nums.length - 2], episode: ev.episode, anchored: false };
+    }
+    return { season: null, episode: ev.episode, anchored: false };
+  }
   const nums = [...t.matchAll(/\d+/g)].map((n) => parseInt(n[0], 10));
   if (nums.length >= 2) {
     return { season: nums[nums.length - 2], episode: nums[nums.length - 1], anchored: false };

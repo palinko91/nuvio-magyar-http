@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const pkg = require('./package.json');
 const { createBoundedCache } = require('./src/cache');
 const { diagLimiter, liveLimiter, getProviderLimiter } = require('./src/utils/limiter');
+const { combineSignal } = require('./src/utils/deadline');
 const { isProhibitedIp, isLoopbackHost } = require('./src/utils/safeFetch');
 function isClientGone(req, res) { return Boolean((req && req.clientSignal && req.clientSignal.aborted) || (res && (res.writableEnded || res.destroyed))); }
 // Phase 11K (Agent E): secret-safe error bucket for logs/responses.
@@ -1365,7 +1366,7 @@ app.get('/api/provider-test', async (req, res) => {
       episode,
       hostUrl: getHostUrl(req),
       clientIp,
-      signal: req.clientSignal
+      signal: combineSignal(req.clientSignal, 15000)
     };
 
     // Each diagnostic runs inside its own AsyncLocalStorage status context,
@@ -1378,8 +1379,14 @@ app.get('/api/provider-test', async (req, res) => {
     const runResult = await runWithScraperStatus(providerId, async () => {
       try { diagCtx = require('./src/utils/scraper_status').getStatusContext(); } catch {}
       let raceTimer = null;
+      const fnP = Promise.resolve().then(() => scraper.fn(meta));
+      // Phase 12A: shared per-provider slot is released when the
+      // underlying invocation actually settles (idempotent release also
+      // runs in finally), matching addon semantics on the same limiter.
+      fnP.then(() => { try { if (releaseProvider) releaseProvider(); } catch {} },
+               () => { try { if (releaseProvider) releaseProvider(); } catch {} });
       const s = await Promise.race([
-        scraper.fn(meta),
+        fnP,
         new Promise((_, reject) => { raceTimer = setTimeout(() => reject(Object.assign(new Error('Időtúllépés (15s)'), { code: 'TIMEOUT' })), 15000); if (raceTimer.unref) raceTimer.unref(); })
       ]).finally(() => { if (raceTimer) clearTimeout(raceTimer); });
 

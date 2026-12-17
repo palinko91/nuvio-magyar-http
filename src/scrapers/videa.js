@@ -1,5 +1,6 @@
 const { combineSignal } = require('../utils/deadline');
 const { safeFetchText } = require('../utils/safeFetch');
+const { evaluateEpisodeMatch } = require('../utils/episodeDiscovery');
 /**
  * Videa.hu Scraper & Direct Stream Extractor
  * Extracts 1080p, 720p, etc. direct MP4 streams using native RC4 XML decryption.
@@ -545,90 +546,14 @@ function isTitleMatch(targetTitle, candidateTitle, targetYear, isSeries = false)
 }
 
 function matchesEpisode(title, season, episode, epTitle = '') {
-  // Phase 11O: season/episode 0 (specials) are real values — missing
-  // means null/undefined only, never falsy.
-  if (season == null && episode == null) return true;
-  const t = title.toLowerCase();
-  const sNum = season != null ? parseInt(season, 10) : null;
-  const eNum = episode != null ? parseInt(episode, 10) : null;
-  // Phase 11K (Agent A): episode-title comparison must use the same
-  // diacritic-insensitive form as title matching — raw includes()
-  // never matched unaccented candidate titles against accented
-  // episode titles (and vice versa).
-  const normEp = (s) => String(s || '').toLowerCase()
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-  const tNorm = normEp(t);
-  const epNorm = epTitle && epTitle.length >= 4 ? normEp(epTitle) : '';
-  const epTitleHit = !!epNorm && tNorm.includes(epNorm);
-
-  // Reject immediately if an explicit "X. évad" or "Season X" in the title contradicts the requested season
-  const evadMatch = t.match(/(\d+)\s*\.?\s*[eé]vad/i) || t.match(/season\s*(\d+)/i);
-  if (evadMatch && sNum != null) {
-    const s = parseInt(evadMatch[1], 10);
-    if (!isNaN(s) && s !== sNum) {
-      return false;
-    }
-  }
-
-  // Check SxxExx or sxxexx or SxEx
-  const seMatch = t.match(/s(\d+)\s*e(\d+)/i) || t.match(/(\d+)x(\d+)/i);
-  if (seMatch) {
-    const s = parseInt(seMatch[1], 10);
-    const e = parseInt(seMatch[2], 10);
-    return e === eNum && (sNum == null || s === sNum || isNaN(s));
-  }
-
-  // Phase 11P: an explicit episode number contradicts the request —
-  // epTitle similarity must not override numeric evidence.
-  if (eNum != null) {
-    const explicitEp = (t.match(/(\d+)\s*\.?\s*r[eé]sz/i) || t.match(/(\d+)\s*\.?\s*epizód/i) || t.match(/episode\s*(\d+)/i) || [])[1];
-    if (explicitEp != null && parseInt(explicitEp, 10) !== eNum) return false;
-  }
-
-  // If requesting Season > 1 (or Season 0 specials) and there is no
-  // SxxExx / NxM / "X. évad" in the title (unless episode title
-  // matches), reject bare "N. rész" — it carries no season evidence.
-  if (sNum != null && sNum !== 1 && !evadMatch) {
-    if (epTitleHit) {
-      return true;
-    }
-    return false;
-  }
-
-  // If episode title is known (e.g. "A vérdíj")
-  if (epTitleHit) {
-    return true;
-  }
-
-  // Check "X. rész" or "X.resz"
-  const reszMatch = t.match(/(\d+)\s*\.?\s*r[eé]sz/i);
-  if (reszMatch) {
-    const e = parseInt(reszMatch[1], 10);
-    return e === eNum;
-  }
-
-  // Check "X. epizód"
-  const epMatch = t.match(/(\d+)\s*\.?\s*epiz[oó]d/i);
-  if (epMatch) {
-    const e = parseInt(epMatch[1], 10);
-    return e === eNum;
-  }
-
-  // Check "Episode X" / "Epizód X" (number after the word)
-  const epAfterMatch = t.match(/\b(?:episode|epiz[oó]d)\s*(\d+)/i);
-  if (epAfterMatch) {
-    const e = parseInt(epAfterMatch[1], 10);
-    return e === eNum;
-  }
-
-  // Phase 11K (Agent A): when an episode was requested and none of the
-  // notations above matched, the title carries no positive episode
-  // evidence — do not default-accept (a bare show title silently
-  // matched every episode). Season-only requests keep accepting here
-  // (contradicting seasons were already rejected above).
-  if (eNum != null && !isNaN(eNum)) return false;
-  return true;
+  // Phase 12: episode numbering evidence is shared (utils/episodeDiscovery)
+  // so videa/indavideo/mesefilm/videakid and sorozatok.net cannot drift
+  // apart. Semantics preserved from the Phase 11K/P/O matcher; the shared
+  // parser additionally rejects resolution-shaped NxM (1920x1080) and
+  // accepts unaccented resz/epizod/evad spellings.
+  try {
+    return evaluateEpisodeMatch(title, { season, episode, episodeTitle: epTitle }).match;
+  } catch { return false; }
 }
 
 /**

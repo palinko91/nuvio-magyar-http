@@ -134,3 +134,17 @@ accepted offline: off-allowlist mirror/API hosts on migrated sites now
 fail closed (e.g. third JobbMintATV mirrors, off-host DooPlayer APIs,
 http:// player APIs); may need live re-verification before any support
 claim changes.
+
+## Phase 12 update (2026-12-17, offline + bounded live)
+
+No site/hoster support status changed. General episode-discovery
+reliability work only (see [phase12-findings.md](./phase12-findings.md)):
+shared episode-evidence parser now backs videa/indavideo/mesefilm/
+videakid (`matchesEpisode`) and sorozatok.net anchored parsing;
+sorozatcc link attempts stop on strong final HU evidence (bounded at 10
+attempts, bigwarp directs not counted), season-page cache is
+completeness-classified (complete 10 min; partial/empty 60 s), and
+crawl emits one entry per episode number. Bounded live checks:
+Sandman S2E4 via sorozatcc (StreamRuby 1080p), Rick & Morty S1E1 via
+videa (sorozatcc extraction failed there), Dune: Part Two movie path
+(7 streams). LG playback remains unverified.
