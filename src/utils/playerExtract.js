@@ -82,6 +82,8 @@ function resolveCandidate(raw, baseUrl) {
   let s = decodeCandidateValue(raw);
   if (!s || /\s/.test(s)) return null;
   if (s.startsWith('//')) s = 'https:' + s;
+  // Phase 15: scheme-less host/path references (cdn.example.com/x.m3u8)
+  else if (!s.startsWith('/') && /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(:\d+)?\//i.test(s) && (/^[a-z0-9-]+(\.[a-z0-9-]+){2,}(:\d+)?\//i.test(s) || /\.(m3u8|mp4)(\?|$)/i.test(s))) s = 'https://' + s;
   try {
     const abs = baseUrl ? new URL(s, baseUrl).href : new URL(s).href;
     return isEmittableUrl(abs) ? abs : null;
@@ -104,7 +106,15 @@ function isDecoyPath(u) {
   return /(^|[\/_-])(sample|trailer|promo)([\/_.-]|$)/.test(path);
 }
 
-const STRUCTURED_KEYS = ['file', 'source', 'src', 'url', 'hls', 'mp4', 'stream', 'playUrl', 'videoUrl', 'mediaUrl'];
+const STRUCTURED_KEYS = ['file', 'source', 'src', 'url', 'hls', 'mp4', 'stream', 'playUrl', 'videoUrl', 'mediaUrl',
+  // Phase 15: common player-config key variants
+  'manifest', 'hlsUrl', 'playbackUrl', 'mp4Url', 'm3u8Url', 'streamUrl', 'sourceUrl', 'fileUrl', 'video_url', 'hls_url', 'stream_url'];
+/** Phase 15 (Waaw starvation fix): obvious document assets are never
+ *  media candidates and must not consume probe budget. */
+const ASSET_EXT_RE = /\.(css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|map)(\?|#|$)/i; // Phase 15: .js kept probeable only via structured keys (deferred); .txt removed (text playlists exist)
+function isAssetPath(u) {
+  try { return ASSET_EXT_RE.test(new URL(u).pathname); } catch { return false; }
+}
 
 function looksUrlishValue(s) {
   if (!s) return false;
@@ -113,6 +123,14 @@ function looksUrlishValue(s) {
   if (/^(https?:)?\/\//i.test(t)) return true;
   if (t.startsWith('/') && /\.(m3u8|mp4)(\?|#|$)/i.test(t + '?')) return true;
   if (/^\.\.?\//.test(t) && /\.(m3u8|mp4)(\?|#|$)/i.test(t + '?')) return true;
+  // Phase 15: scheme-less host/path carrying a media extension.
+  if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(:\d+)?\/\S*\.(m3u8|mp4)(\?\S*)?$/i.test(t)) return true;
+  // Phase 15: extensionless relative references with a path separator
+  // (resolved against the page URL downstream; emission still requires
+  // a valid probe for extensionless candidates).
+  if (/^\/[a-z0-9][a-z0-9._~-]*(\/[a-z0-9._~-]+)+(\?\S*)?$/i.test(t) && t.length >= 8) return true;
+  if (!t.startsWith('/') && /^[a-z0-9][a-z0-9._~-]*(\/[a-z0-9._~-]+)+(\?\S*)?$/i.test(t) && t.length >= 8) return true;
+  if (/^\.\.?\/[a-z0-9][a-z0-9._~-]*(\/[a-z0-9._~-]+)*(\?\S*)?$/i.test(t) && t.length >= 8) return true;
   return false;
 }
 
@@ -126,30 +144,77 @@ function extractMediaCandidates(text, baseUrl) {
   const seen = new Set();
   // Phase 13 (adversarial B1/B6/B11): bound work — comments stripped
   // (bait in comments never harvested), input sliced, candidate cap.
-  const doc = String(text || '').slice(0, 2 * 1024 * 1024).replace(/<!--[\s\S]*?-->/g, ' ');
+  const doc = String(text || '').slice(0, 3 * 1024 * 1024).replace(/<!--[\s\S]*?-->/g, ' ');
+  // Phase 15: prioritized caps — structured/tag/meta (highest value)
+  // capped at 64; bare matches get their own additional budget so a
+  // decoy flood in plain text cannot evict structured configuration.
+  // Phase 15 (A4): kind-aware caps — known-extension candidates get
+  // their own budget so extensionless structured junk cannot evict
+  // the genuine config; structured unknowns are deferred (below).
+  let knownCount = 0;
+  let unknownCount = 0;
+  let bareCount = 0;
   const push = (raw, via) => {
-    if (out.length >= 64) return;
     const abs = resolveCandidate(raw, baseUrl);
-    if (!abs || seen.has(abs) || isDecoyPath(abs)) return;
+    if (!abs || seen.has(abs) || isDecoyPath(abs) || (via !== 'structured' && isAssetPath(abs))) return;
+    const kind = kindOfUrl(abs);
+    if (via === 'bare') { if (bareCount >= 48) return; bareCount++; }
+    else if (kind === 'unknown') { if (unknownCount >= 32) return; unknownCount++; }
+    else { if (knownCount >= 64) return; knownCount++; }
     seen.add(abs);
-    out.push({ url: abs, kind: kindOfUrl(abs), via });
+    out.push({ url: abs, kind, via });
+  };
+  const deferredStructured = [];
+  const pushStructured = (raw) => {
+    const abs = resolveCandidate(raw, baseUrl);
+    if (abs && kindOfUrl(abs) === 'unknown') { deferredStructured.push(raw); return; }
+    push(raw, 'structured');
   };
   try {
+    // Phase 15: iframe tags are removed before structured harvesting —
+    // an iframe src is a player page (chased via extractIframeSrcs),
+    // never a media candidate; probing it as extensionless media
+    // burned the aggregate budget on cross-host ad frames (Waaw case).
+    // Bare .m3u8/.mp4 URLs inside iframe srcs still match pass 3 below.
+    const docNoIframe = doc.replace(/<iframe\b[^>]*>/gi, ' ');
     // 1. Structured keys (quoted or unquoted JSON/JS values).
     const keyRe = new RegExp(`["']?\\b(${STRUCTURED_KEYS.join('|')})["']?\\s*[:=]\\s*["']([^"'\\s<>]{4,})["']`, 'gi');
-    for (const m of doc.matchAll(keyRe)) {
+    for (const m of docNoIframe.matchAll(keyRe)) {
       // Skip keys glued to a preceding word/hyphen char (data-src=…).
-      if (m.index > 0 && /[\w-]/.test(doc[m.index - 1])) continue;
-      if (looksUrlishValue(m[2])) push(m[2], 'structured');
+      if (m.index > 0 && /[\w-]/.test(docNoIframe[m.index - 1])) continue;
+      if (looksUrlishValue(m[2])) pushStructured(m[2]);
+    }
+    // 1b. Unquoted structured values (file:https://…, file:/path/x.m3u8).
+    const keyRe2 = new RegExp(`\\b(${STRUCTURED_KEYS.join('|')})\\s*[:=]\\s*(https?:\\/\\/[^\\s"'<>]{4,}|\\/\\/[^\\s"'<>]{4,}|[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}(:\\d+)?\\/[^\\s"'<>]{4,}|\\/[^\\s"'<>]{4,})`, 'gi');
+    for (const m of docNoIframe.matchAll(keyRe2)) {
+      if (m.index > 0 && /[\w-]/.test(docNoIframe[m.index - 1])) continue;
+      const v = String(m[2]).replace(/[}\])>,;]+$/, ''); // Phase 15: unquoted values can capture trailing JS punctuation
+      if (looksUrlishValue(v)) pushStructured(v);
     }
     // 2. Media tags + meta.
-    for (const m of doc.matchAll(/<(?:video|source)[^>]{0,1024}?\bsrc\s*=\s*["']([^"']+)["']/gi)) push(m[1], 'tag');
-    for (const m of doc.matchAll(/<meta[^>]{0,1024}?(?:og:video(?::secure_url)?|twitter:player:stream)[^>]{0,1024}?content\s*=\s*["']([^"']+)["']/gi)) push(m[1], 'meta');
-    for (const m of doc.matchAll(/<meta[^>]{0,1024}?content\s*=\s*["']([^"']+)["'][^>]{0,1024}?(?:og:video(?::secure_url)?|twitter:player:stream)/gi)) push(m[1], 'meta');
+    for (const m of docNoIframe.matchAll(/<(?:video|source)[^>]{0,1024}?\bsrc\s*=\s*["']([^"']+)["']/gi)) push(m[1], 'tag');
+    for (const m of docNoIframe.matchAll(/<meta\b[^>]{0,1024}>/gi)) {
+      const tag = m[0];
+      if (!/(?:og:video(?::secure_url)?|twitter:player:stream)/i.test(tag)) continue;
+      const cm = tag.match(/content\s*=\s*["']([^"']+)["']/i);
+      if (cm) push(cm[1], 'meta');
+    }
+    // 2b. Deferred extensionless structured values (after tags/meta,
+    // before bare — A4: structured junk no longer evicts known media).
+    for (const raw of deferredStructured) push(raw, 'structured');
     // 3. Bare media URLs: absolute, escaped, protocol-relative, relative.
     //    The extension lookahead stops `.m3u8.mp4` truncating at `.m3u8`.
-    const bareRe = /(?:^|["'=\s(])(https?:\\?\/\\?\/[^\s"'`<>|]{1,768}?\.(?:m3u8|mp4)(?![A-Za-z0-9.])(?:[?#][^\s"'`<>|]{0,512})?|\/\/[^\s"'`<>|]{1,768}?\.(?:m3u8|mp4)(?![A-Za-z0-9.])(?:[?#][^\s"'`<>|]{0,512})?|\/[^\s"'`<>|]{1,768}?\.(?:m3u8|mp4)(?![A-Za-z0-9.])(?:[?#][^\s"'`<>|]{0,512})?)/gi;
+    const bareRe = /(?:^|["'=\s(>:;,\u0060{\[])(https?:\\?\/\\?\/[^\s"'`<>|]{1,1024}?\.(?:m3u8|mp4)(?![A-Za-z0-9.])(?:[?#][^\s"'`<>|]{0,2048})?|\/\/[^\s"'`<>|]{1,1024}?\.(?:m3u8|mp4)(?![A-Za-z0-9.])(?:[?#][^\s"'`<>|]{0,2048})?|\/[^\s"'`<>|]{1,1024}?\.(?:m3u8|mp4)(?![A-Za-z0-9.])(?:[?#][^\s"'`<>|]{0,2048})?)/gi;
     for (const m of doc.matchAll(bareRe)) push(m[1], 'bare');
+    // 4. Iframe srcs as candidates (A6): SAME-registrable direct-media
+    // iframes (extensionless) become probe candidates. Cross-host
+    // extensionless iframe srcs are indistinguishable from ad frames —
+    // probing them was the Waaw starvation vector — while cross-host
+    // .m3u8/.mp4 srcs still arrive via the bare pass above.
+    for (const src of extractIframeSrcs(doc, baseUrl, 8)) {
+      if (baseUrl && !sameRegistrable(src, baseUrl)) continue;
+      push(src, 'iframe-src');
+    }
   } catch {}
   return out;
 }
@@ -191,8 +256,17 @@ function sameRegistrable(a, b) {
   try {
     const reg = (u) => {
       const h = new URL(u).hostname.toLowerCase();
+      // Phase 15 (F3): for listed multi-tenant suffixes the registrable
+      // domain is <tenant>.<suffix> (three labels) — tenants are NOT
+      // the same registrable domain. Narrow explicit list (PSL private
+      // section entries in common use), not a general last-3 rule.
       for (const suf of MULTI_TENANT_SUFFIXES) {
-        if (h === suf || h.endsWith('.' + suf)) return h.split('.').slice(-2).join('.');
+        if (h === suf) return h;
+        if (h.endsWith('.' + suf)) {
+          const parts = h.split('.').filter(Boolean);
+          const sufLabels = suf.split('.').length;
+          return parts.slice(-(sufLabels + 1)).join('.');
+        }
       }
       return registrableHost(h);
     };
@@ -277,6 +351,16 @@ async function fetchPrefixBytes(url, headers, signal, timeoutMs) {
       headers: { 'User-Agent': UA_STR, ...headers, Range: 'bytes=0-255' },
       signal, timeoutMs, maxBytes: 16384, prefixBytes: 4096,
     });
+    if (res && (res.status === 405 || res.status === 416)) {
+      // Phase 15 (B5): Range-hostile segment origin — retry once
+      // without Range (prefix-capped read still bounds it) so the
+      // sync check can classify actual bytes; same proof bar.
+      const retryHeaders = { 'User-Agent': UA_STR, ...headers };
+      for (const hk of Object.keys(retryHeaders)) if (/^range$/i.test(hk)) delete retryHeaders[hk];
+      const r2 = await safeFetchBytes(url, { headers: retryHeaders, signal, timeoutMs, maxBytes: 16384, prefixBytes: 4096 });
+      if (!r2 || (r2.status !== 200 && r2.status !== 206)) return null;
+      return Buffer.from(await r2.arrayBuffer());
+    }
     if (!res || (res.status !== 200 && res.status !== 206)) return null;
     return Buffer.from(await res.arrayBuffer());
   } catch { return null; }
@@ -422,8 +506,9 @@ async function buildStreamsFromCandidates(candidates, opts = {}) {
     }
   }
 
-  // Extensionless: valid probe only.
-  if (!validHls.length && !validMp4.length && !aborted()) {
+  // Extensionless: valid probe only (skippable by caller to reserve
+  // budget for iframe traversal first — Phase 15 Waaw starvation fix).
+  if (!opts.skipUnknown && !validHls.length && !validMp4.length && !aborted()) {
     let tried = 0;
     for (const c of list.filter(x => x.kind === 'unknown')) {
       if (tried >= 3 || aborted()) break;
@@ -478,10 +563,11 @@ async function extractFromEmbedPage(embedUrl, opts = {}) {
   const harvest = (html, pageUrl) => {
     let text = String(html || '');
     if (typeof unpackText === 'function') {
-      try { const u = unpackText(text); if (u) text = `${text}\n${String(u).slice(0, 1024 * 1024)}`; } catch {} // Phase 13 (B2): bounded unpacked contribution
+      try { const u = unpackText(text); if (u) text = `${String(u).slice(0, 1024 * 1024)}\n${text}`; } catch {} // Phase 15: unpacked config first (highest value, slice-safe)
     }
     return extractMediaCandidates(text, pageUrl);
   };
+  const hasValidStream = (ss) => (ss || []).some(x => x.hlsVerified === true || x.mp4Verified === true);
 
   let r;
   try { r = await fetchDoc(embedUrl, embedUrl); } catch { noteReason('provider_request_failed', 'embed'); return { streams: [], candidates: [], fetchedShapes, fetchOk: false }; }
@@ -490,23 +576,34 @@ async function extractFromEmbedPage(embedUrl, opts = {}) {
   const finalUrl = r.url || embedUrl;
   fetchedShapes.push(shapeOf(finalUrl));
 
-  const hasValidStream = (ss) => (ss || []).some(x => x.hlsVerified === true || x.mp4Verified === true);
-  let candidates = harvest(html, finalUrl);
-  let streams = candidates.length
-    ? await buildStreamsFromCandidates(candidates, { signal: totalSignal, ...buildOpts })
+  // Phase 15 ordering (Waaw starvation + A1/A2 fixes):
+  //  1. Primary known-extension candidates (extensionless deferred).
+  //  2. Same-registrable iframe chase (known-extension only per doc).
+  //  3. Deferred extensionless probing ONCE over the union of primary
+  //     and iframe unknowns (primary first), valid-only gate inside.
+  const primaryCandidates = harvest(html, finalUrl);
+  let candidates = primaryCandidates;
+  let streams = primaryCandidates.length
+    ? await buildStreamsFromCandidates(primaryCandidates, { signal: totalSignal, ...buildOpts, skipUnknown: true })
     : [];
   if (streams.length && hasValidStream(streams)) return { streams, candidates, fetchedShapes, fetchOk: true };
-  // Phase 13 (adversarial B4): unverified-only results are a fallback,
-  // not a terminal answer — still chase iframes for a valid source.
   let fallbackStreams = streams.length ? streams : [];
+  const deferredUnknowns = [];
+  const seenUnknown = new Set();
+  const collectUnknowns = (list) => {
+    for (const c of list || []) {
+      if (c.kind !== 'unknown' || seenUnknown.has(c.url)) continue;
+      seenUnknown.add(c.url);
+      deferredUnknowns.push(c);
+    }
+  };
+  collectUnknowns(primaryCandidates);
 
-  if (looksLikeChallenge(html) && !candidates.length) {
+  if (looksLikeChallenge(html) && !primaryCandidates.length) {
     noteReason('blocked_or_auth', 'embed');
-    return { streams: [], candidates: [], fetchedShapes, fetchOk: true };
+    return { streams: [], candidates: primaryCandidates, fetchedShapes, fetchOk: true };
   }
 
-  // Same-registrable-domain iframe chase only (adversarial C): adverts
-  // and trackers on foreign registrables are never fetched.
   const iframes = extractIframeSrcs(html, finalUrl, maxIframes + 2)
     .filter(f => sameRegistrable(f, finalUrl))
     .slice(0, maxIframes);
@@ -518,14 +615,21 @@ async function extractFromEmbedPage(embedUrl, opts = {}) {
     const fHtml = await fr.text();
     fetchedShapes.push(shapeOf(fr.url || fUrl));
     const fCands = harvest(fHtml, fr.url || fUrl);
+    collectUnknowns(fCands);
     if (!fCands.length) {
       if (looksLikeChallenge(fHtml)) noteReason('blocked_or_auth', 'embed');
       continue;
     }
     candidates = fCands;
-    const fStreams = await buildStreamsFromCandidates(fCands, { signal: totalSignal, ...buildOpts });
+    const fStreams = await buildStreamsFromCandidates(fCands, { signal: totalSignal, ...buildOpts, skipUnknown: true });
     if (fStreams.length && hasValidStream(fStreams)) { streams = fStreams; break; }
     if (fStreams.length && !fallbackStreams.length) fallbackStreams = fStreams;
+  }
+
+  if (!streams.length && deferredUnknowns.length && !(totalSignal && totalSignal.aborted)) {
+    const unk = await buildStreamsFromCandidates(deferredUnknowns, { signal: totalSignal, ...buildOpts });
+    if (unk.length && hasValidStream(unk)) streams = [...unk, ...fallbackStreams];
+    else if (unk.length && !fallbackStreams.length) fallbackStreams = unk;
   }
   if (!streams.length && fallbackStreams.length) streams = fallbackStreams;
   if (!streams.length && !candidates.length) noteReason('extraction_failed', 'embed');
@@ -538,6 +642,7 @@ module.exports = {
   resolveCandidate,
   kindOfUrl,
   isDecoyPath,
+  isAssetPath,
   extractMediaCandidates,
   extractIframeSrcs,
   sameRegistrable,

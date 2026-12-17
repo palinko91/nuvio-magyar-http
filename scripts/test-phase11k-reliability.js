@@ -385,32 +385,44 @@ checkAsync('RPM migration: oversize hex body capped via safeFetch (null, no decr
     assert.strictEqual(out, null);
   } finally { setSafeFetcherForTests(createSafeFetcher({ defaults: { allowLoopbackHttp: true } })); }
 });
-checkAsync('VOE-direct: HTTP redirect to evil host rejected (manual policy, no auto-follow)', async () => {
-  const orig = globalThis.fetch;
-  let calls = 0; let sawManual = false;
-  globalThis.fetch = async (url, opts) => {
-    calls++;
-    if (opts && opts.redirect === 'manual') sawManual = true;
-    return { status: 302, ok: false, headers: { get: (k) => (String(k).toLowerCase() === 'location' ? 'https://evil.example/phish' : null) }, body: null, text: async () => '' };
+checkAsync('VOE-direct: HTTP redirect to evil host rejected (pinned transport + final-host policy)', async () => {
+  // Phase 15 (F6): VOE-direct now rides the pinned safeFetch transport
+  // (per-hop DNS validation; redirects revalidated) and discards any
+  // body whose final host fails the strict VOE mirror policy.
+  const { Readable } = require('node:stream');
+  const fakeResp = (status, body, headers = {}) => {
+    const stream = Readable.from([Buffer.from(String(body))]);
+    return { status, headers, stream, destroy() { try { stream.destroy(); } catch {} } };
   };
+  const calls = [];
+  setSafeFetcherForTests(createSafeFetcher({
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async (args) => {
+      calls.push(`${args.servername}${args.path}`);
+      if (args.servername === 'voe.sx') return fakeResp(302, '', { location: 'https://evil.example/phish' });
+      return fakeResp(404, '');
+    },
+  }));
   try {
     const out = await extractVoeDirectStreams('https://voe.sx/e/abc12345', 'P', 'T', 'src', null);
-    assert.deepStrictEqual(out, []);
-    assert.ok(sawManual, 'fetch must use redirect:manual');
-    assert.strictEqual(calls, 1, 'rejected hop must not be followed');
-  } finally { globalThis.fetch = orig; }
+    assert.deepStrictEqual(out, [], 'evil-redirect content must be discarded');
+    assert.ok(calls.some(c => c.startsWith('voe.sx')), 'pinned transport must be used for the VOE leg');
+  } finally { setSafeFetcherForTests(createSafeFetcher({ defaults: { allowLoopbackHttp: true } })); }
 });
-checkAsync('VOE-direct: oversize body capped (reader cancels >2MiB)', async () => {
-  const orig = globalThis.fetch;
-  globalThis.fetch = async () => ({
-    status: 200, ok: true, headers: { get: () => null },
-    body: { getReader: () => ({ read: async () => ({ done: false, value: Buffer.alloc(1024 * 1024, 0x61) }), cancel: async () => {} }) },
-    text: async () => 'x',
-  });
+checkAsync('VOE-direct: oversize body capped via pinned transport', async () => {
+  const { Readable } = require('node:stream');
+  const fakeResp = (status, body, headers = {}) => {
+    const stream = Readable.from([Buffer.from(String(body))]);
+    return { status, headers, stream, destroy() { try { stream.destroy(); } catch {} } };
+  };
+  setSafeFetcherForTests(createSafeFetcher({
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async () => fakeResp(200, 'a'.repeat(3 * 1024 * 1024)),
+  }));
   try {
     const out = await extractVoeDirectStreams('https://voe.sx/e/abc12345', 'P', 'T', 'src', null);
-    assert.deepStrictEqual(out, []);
-  } finally { globalThis.fetch = orig; }
+    assert.deepStrictEqual(out, [], 'oversize body must be capped/rejected, never parsed');
+  } finally { setSafeFetcherForTests(createSafeFetcher({ defaults: { allowLoopbackHttp: true } })); }
 });
 function fakeReaderRes(status, chunks, headers = {}) {
   let i = 0;

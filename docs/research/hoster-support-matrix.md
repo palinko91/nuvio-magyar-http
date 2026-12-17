@@ -212,3 +212,32 @@ Security-relevant changes only:
   anti-bot challenge (fail-closed). **Streamtape** sampled link 404.
 - Statuses are evidence-based: extraction ≠ playlist-validated ≠
   segment-playable ≠ playback-verified. Site support unchanged.
+
+## Phase 15 update — budget/hostgate/fallback repair (2026-12-17, uncommitted)
+
+- **Waaw-class wrappers**: ad-script assets are no longer probed as media;
+  iframe-document chasing (same registrable) happens before extensionless
+  probing, within the aggregate per-embed deadline. Sandman Waaw link now
+  reaches its candidate (emitted unverified on that sample).
+- **Probe semantics unified**: MP4 and HLS probes now share HTTP-status
+  classification (404/410 invalid; 401/403/408/429/5xx inconclusive →
+  demoted-unverified; 405/416 Range-retry once without Range). Segment-sync
+  check gained the same Range retry.
+- **Generic hostgate widened safely**: query-bearing embeds, short/hyphen
+  codes, `.php` endpoints and VOE-mirror-word hosts are now attemptable;
+  brand-smuggling (encoded/unicode/prefix/suffix/query) stays blocked
+  (pinned by attack tests). `savefiles` joined the download-only list.
+- **Harvesting**: wider bare boundaries, unquoted config values, more
+  player keys, scheme-less/extensionless-relative resolution, 2048-char
+  queries preserved, prioritized candidate caps (decoy floods cannot evict
+  structured config), linear meta scan.
+- **Fallback discipline**: recognized-empty adapters and unverified-only
+  packer/extra results no longer shadow verified rescue paths; held
+  fallbacks return last and never after abort. StreamRuby-family hosts are
+  excluded from generic rescue (require the fixed mint pair/session).
+- **Orchestration**: per-wave soft deadline (1200 ms, Sorozat.cc) with a
+  short settle grace; detached slots leased (30 s) and counted across the
+  Livewire phase; refusal/wave-timeout diagnostics explicit.
+- Statuses: Minochinos remains extracted-not-playback-verified; Waaw
+  extraction-tested-live (unverified on sample); all other Phase 13
+  statuses unchanged. See phase15-findings.md.

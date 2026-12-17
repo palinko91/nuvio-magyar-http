@@ -2,6 +2,8 @@ const crypto = require('node:crypto');
 const { UA } = require('./meta');
 const { noteReason, diagFromErr } = require('./scraper_status');
 const { combineSignal } = require('./deadline');
+const { voeFamilyHost, voeHopAllowed, isEmittablePayloadUrl } = require('./hostMatch'); // Phase 15 F1/F3b/F6 shared strict helpers
+const { safeFetchText } = require('./safeFetch');
 // NOTE: the NetMozi linkpayload decoder lives only in ./linkpayload (live copy);
 // a duplicate copy previously here had zero callers and was removed (Phase 7).
 
@@ -333,9 +335,10 @@ async function probeHlsMaster(url, headers = {}, timeoutMs = 2500, signal = null
  * Fetches at most the first 64 KiB (Range) via the pinned safeFetch
  * transport and scans top-level ISO-BMFF boxes for `ftyp`.
  * verdict: 'valid' (ftyp signature present — container signature
- * only, never decode/probe verified), 'invalid' (HTTP error status,
- * HTML/playlist body, or an init/fragment segment masquerading as a
- * file), 'unverified' (timeout/transport/no signature either way).
+ * only, never decode/probe verified), 'invalid' (404/410, HTML/JSON/
+ * playlist body, or an init/fragment segment masquerading as a
+ * file), 'unverified' (inconclusive: timeout/transport, HTTP
+ * 401/403/408/429/5xx, or no signature either way — Phase 15).
  * Callers must keep 'unverified' streams demoted, never trusted.
  */
 async function probeMp4Signature(url, headers = {}, timeoutMs = 2500, signal = null) {
@@ -386,9 +389,39 @@ async function probeMp4Signature(url, headers = {}, timeoutMs = 2500, signal = n
         signal: ctrl.signal, timeoutMs, maxBytes: 128 * 1024, prefixBytes: 65536
       });
       if (res.status !== 200 && res.status !== 206) {
+        // Phase 15 (probe semantics unification): only 404/410 are
+        // definite-invalid (gone). 401/403 (hotlink/header/IP-gated),
+        // 408/429 (throttling) and 5xx are inconclusive — the same
+        // classification probeHlsCandidate applies — so callers keep
+        // the candidate demoted-unverified instead of dropping it.
+        if (res.status === 405 || res.status === 416) {
+          // Range-hostile origin: retry once without Range (the
+          // prefixBytes cap still bounds the read) and classify the
+          // actual bytes with the same signature rules.
+          try {
+            const retryHeaders = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', ...headers };
+            for (const hk of Object.keys(retryHeaders)) if (/^range$/i.test(hk)) delete retryHeaders[hk]; // Phase 15 (B2): caller Range must not defeat the retry
+            let retryStatus = 0;
+            const retry = await safeFetchBytes(url, {
+              headers: retryHeaders,
+              signal: ctrl.signal, timeoutMs, maxBytes: 128 * 1024, prefixBytes: 65536
+            });
+            retryStatus = retry.status;
+            if (retry.status === 200 || retry.status === 206) {
+              const buf2 = Buffer.from(await retry.arrayBuffer());
+              const v2 = analyzePrefix(buf2);
+              return { verdict: v2, reason: v2 === 'valid' ? undefined : v2 === 'invalid' ? 'invalid_media' : 'provider_request_failed' };
+            }
+            if (retry.status === 404) return { verdict: 'invalid', reason: 'expired_token' };
+            if (retry.status === 410) return { verdict: 'unverified', reason: 'expired_token' }; // Phase 15 (B2): 410 after our own Range request may be a token we burned — inconclusive, not definite-invalid
+          } catch {}
+          const rr = (typeof retryStatus === 'number') ? retryStatus : 0;
+          return { verdict: 'unverified', reason: rr === 401 || rr === 403 ? 'blocked_or_auth' : rr === 408 ? 'timeout' : 'provider_request_failed' };
+        }
+        if (res.status === 404 || res.status === 410) return { verdict: 'invalid', reason: 'expired_token' };
         const reason = res.status === 401 || res.status === 403 ? 'blocked_or_auth'
-          : res.status === 404 || res.status === 410 ? 'expired_token' : 'invalid_media';
-        return { verdict: 'invalid', reason };
+          : res.status === 408 ? 'timeout' : 'provider_request_failed';
+        return { verdict: 'unverified', reason };
       }
       const buf = Buffer.from(await res.arrayBuffer());
       const verdict = analyzePrefix(buf);
@@ -415,8 +448,13 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
     let currentUrl = String(voeUrl || '').replace(/&amp;/g, '&');
     if (currentUrl.startsWith('//')) currentUrl = 'https:' + currentUrl;
     if (!currentUrl.includes('/e/')) {
-      const m = currentUrl.match(/voe\.[a-z]+\/(?:e\/)?([a-zA-Z0-9]+)/i);
-      if (m) currentUrl = `https://voe.sx/e/${m[1]}`;
+      // Phase 15 (F3b): slug from the parsed pathname on a strict
+      // VOE-family host only (was a whole-URL substring regex).
+      try {
+        const pu = new URL(currentUrl);
+        const seg = pu.pathname.split('/').filter(Boolean)[0];
+        if (voeFamilyHost(pu.hostname) && seg && /^[a-zA-Z0-9]+$/.test(seg)) currentUrl = `https://voe.sx/e/${seg}`;
+      } catch {}
     }
 
     // Phase 11K consolidation (Agent C): was plain fetch() auto-following
@@ -428,43 +466,28 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
     // and hop budget unchanged.
     const VOE_MAX_BODY = 2 * 1024 * 1024;
     const fetchCappedManual = async (startUrl) => {
-      let u = startUrl;
-      for (let rh = 0; rh <= 3; rh++) {
-        const res = await fetch(u, {
+      // Phase 15 (F6): pinned safeFetch transport (DNS-validated +
+      // connected to validated addresses, per-hop revalidation);
+      // final host must satisfy the strict VOE mirror policy or the
+      // body is discarded. Replaces raw global fetch().
+      let start;
+      try { start = new URL(startUrl); } catch { return null; }
+      if (start.protocol !== 'https:' || start.username || start.password || (start.port && start.port !== '443')) return null;
+      let res;
+      try {
+        res = await safeFetchText(start.href, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
             'Referer': 'https://voe.sx/'
           },
-          redirect: 'manual',
-          signal: combineSignal(signal, 4500)
+          signal: combineSignal(signal, 4500), timeoutMs: 4500, maxBytes: VOE_MAX_BODY, maxRedirects: 3,
         });
-        if (res.status >= 300 && res.status < 400) {
-          const loc = res.headers.get('location');
-          try { if (res.body) await res.body.cancel(); } catch {}
-          if (!loc) return null;
-          let nu; try { nu = new URL(loc, u); } catch { return null; }
-          const nh = nu.hostname.toLowerCase();
-          let ch = null; try { ch = new URL(u).hostname.toLowerCase(); } catch {}
-          const isPrivate = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(nh);
-          if (nu.protocol !== 'https:' || nu.username || nu.password || (nu.port && nu.port !== '443') || isPrivate
-            || !(nh === ch || nh === 'susanexpectcare.com' || /(^|\.)voe\./.test(nh) || /(^|\.)voe-/.test(nh))) return null;
-          u = nu.href;
-          continue;
-        }
-        if (!res.ok) return null;
-        if (!res.body) return { status: res.status, text: await res.text() };
-        const reader = res.body.getReader();
-        const chunks = []; let total = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          total += value.length;
-          if (total > VOE_MAX_BODY) { try { await reader.cancel(); } catch {} return null; }
-          chunks.push(Buffer.from(value));
-        }
-        return { status: res.status, text: Buffer.concat(chunks).toString('utf8') };
-      }
-      return null;
+      } catch { return null; }
+      if (!res || !res.ok) return null;
+      let finalHost = null;
+      try { finalHost = new URL(res.url || start.href).hostname.toLowerCase(); } catch {}
+      if (finalHost && !voeHopAllowed(finalHost, start.hostname.toLowerCase())) return null;
+      return { status: res.status, text: await res.text() };
     };
 
     for (let hop = 0; hop < 3; hop++) {
@@ -485,9 +508,7 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
           const th = tu.hostname.toLowerCase();
           let ch = null;
           try { ch = new URL(currentUrl).hostname.toLowerCase(); } catch {}
-          const isPrivate = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(th);
-          if (tu.protocol === 'https:' && !tu.username && !tu.password && (!tu.port || tu.port === '443') && !isPrivate
-            && (th === ch || th === 'susanexpectcare.com' || /(^|\.)voe\./.test(th) || /(^|\.)voe-/.test(th))) {
+          if (tu.protocol === 'https:' && isEmittablePayloadUrl(tu.href) && voeHopAllowed(th, ch)) { // Phase 15 (F3b): strict registrable policy
             target = tu.href;
           }
         } catch {}
@@ -500,7 +521,7 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
         const decoded = decodeVoePayload(scriptMatch[1]);
         if (decoded) {
           const hlsUrl = decoded.source || decoded.file;
-          const mp4Url = decoded.direct_access_url && decoded.direct_access_url.startsWith('http') ? decoded.direct_access_url : null;
+          const mp4Url = decoded.direct_access_url && typeof decoded.direct_access_url === 'string' && decoded.direct_access_url.startsWith('http') && isEmittablePayloadUrl(decoded.direct_access_url) ? decoded.direct_access_url : null; // Phase 15 F1: gate before probe/emission
           // Probe the master only when an MP4 sibling exists (the case
           // where ordering matters); label from the playlist, never invent.
           let hlsHeight = 0;
@@ -509,8 +530,7 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
           let probeUrl = null;
           try {
             const pu = new URL(hlsUrl);
-            const ph = pu.hostname.toLowerCase();
-            if (pu.protocol === 'https:' && !pu.username && !pu.password && !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.|::1$|.*\.local$)/i.test(ph)) probeUrl = pu.href;
+            if (pu.protocol === 'https:' && isEmittablePayloadUrl(pu.href)) probeUrl = pu.href; // Phase 15 F1: same gate before probe
           } catch {}
           let driftMistimed = null;
           if (probeUrl && mp4Url) {
@@ -519,7 +539,7 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
             hlsHeight = pr.height;
             driftMistimed = pr.driftMistimed;
           }
-          if (hlsUrl && hlsUrl.startsWith('http')) {
+          if (hlsUrl && typeof hlsUrl === 'string' && hlsUrl.startsWith('http') && isEmittablePayloadUrl(hlsUrl)) {
             const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
             streams.push({
               name: `[HU] ${providerName} (VOE) ${label}`,
@@ -541,7 +561,7 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
             // (sibling HLS height is at most 'declared' for the MP4).
             const sig = await probeMp4Signature(mp4Url, {}, 2500, signal);
             if (sig.verdict === 'invalid') { try { noteReason(sig.reason || 'invalid_media', 'media'); } catch {} }
-            if (sig.verdict !== 'invalid') {
+            if (sig.verdict !== 'invalid' && !(signal && signal.aborted)) {
             const mp4Height = hlsHeight;
             const mp4Label = mp4Height > 0 ? `${mp4Height}p` : 'MP4';
             streams.push({

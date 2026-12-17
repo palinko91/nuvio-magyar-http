@@ -4,6 +4,7 @@ const { noteReason, diagFromErr, reasonForHttpStatus } = require('./scraper_stat
 const { extractVideaStreams, extractIndavideoStreams } = require('./videa_indavideo');
 const { combineSignal } = require('./deadline');
 const { safeFetchText, isLoopbackHost, isProhibitedIp } = require('./safeFetch');
+const { voeFamilyHost, voeHopAllowed, isEmittablePayloadUrl, hasPunycodeLabel } = require('./hostMatch'); // Phase 15 F1/F3b shared strict helpers
 // Phase 11P: page-derived media URLs must pass the same basic gate
 // as dispatcher inputs (no credentials, no loopback/private literal
 // hosts) before being emitted to the player.
@@ -13,7 +14,7 @@ function isEmittableDecodedUrl(u) {
     if (p.protocol !== 'http:' && p.protocol !== 'https:') return false;
     if (p.username || p.password) return false;
     const h = p.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-    if (!h || isLoopbackHost(h) || h.endsWith('.local')) return false;
+    if (!h || isLoopbackHost(h) || h.endsWith('.local') || h.endsWith('.localhost')) return false; // Phase 15 security repair: *.localhost is loopback-class (parity with isEmittablePayloadUrl/playerExtract gates)
     if (require('node:net').isIP(h) && isProhibitedIp(h)) return false;
     return true;
   } catch { return false; }
@@ -163,6 +164,7 @@ async function extractDtube(embedUrl, sourceLabel = 'DTube', customTitle = '', c
     const seen = new Set();
     for (const v of ordered) {
       if (!v || !v.url || seen.has(v.url)) continue;
+      if (!isEmittablePayloadUrl(v.url)) continue; // Phase 15 security repair: playlist-derived variant URLs pass the payload emit gate
       seen.add(v.url);
       const h = v.height || 0;
       const resLabel = h > 0 ? `${h}p HLS` : 'HLS';
@@ -286,35 +288,32 @@ function voeParseHop(rawUrl, baseUrl) {
 }
 
 function voeHostAllowed(host, sameHost = null) {
-  const h = String(host || '').toLowerCase();
-  if (sameHost && h === String(sameHost).toLowerCase()) return true;
-  if (VOE_ESTABLISHED_MIRROR_HOSTS.has(h)) return true;
-  return /(^|\.)voe\./.test(h) || /(^|\.)voe-/.test(h);
+  // Phase 15 (F3b): strict registrable-based policy (was a substring
+  // regex that accepted 'voe' as any interior label).
+  return voeHopAllowed(host, sameHost);
 }
 
-/** Validated fetch for VOE pages: manual redirects, max bounded hops. Returns Response or null. */
+/** Validated fetch for VOE pages via the pinned safeFetch transport
+ *  (Phase 15 F6): every hop is DNS-validated + connected to the
+ *  validated address (SNI/Host preserved), private/loopback/link-local
+ *  answers are rejected before connecting, and redirects are
+ *  revalidated per hop. The final host must ALSO satisfy the strict
+ *  VOE mirror policy (voeHopAllowed) or the body is discarded.
+ *  Returns a safeFetch response-like ({ok,status,url,text()}) or null. */
 async function voeFetchValidated(startUrl, headers, signal, timeoutMs = 5000) {
-  let current = voeParseHop(startUrl, null);
-  if (!current) return null;
-  for (let hop = 0; hop <= VOE_MAX_HTTP_REDIRECTS; hop++) {
-    const res = await fetch(current.href, {
-      headers,
-      redirect: 'manual',
-      signal: combineSignal(signal, timeoutMs),
+  const start = voeParseHop(startUrl, null);
+  if (!start) return null;
+  let res;
+  try {
+    res = await safeFetchText(start.href, {
+      headers, signal, timeoutMs, maxBytes: 2 * 1024 * 1024, maxRedirects: VOE_MAX_HTTP_REDIRECTS,
     });
-    const status = res && typeof res.status === 'number' ? res.status : (res && res.ok ? 200 : 0);
-    if (status >= 300 && status < 400) {
-      const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
-      try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch {}
-      if (!loc || hop === VOE_MAX_HTTP_REDIRECTS) return null;
-      const next = voeParseHop(loc, current.href);
-      if (!next || !voeHostAllowed(next.hostname, current.hostname)) return null;
-      current = next;
-      continue;
-    }
-    return res;
-  }
-  return null;
+  } catch { return null; }
+  if (!res) return null;
+  let finalHost = null;
+  try { finalHost = new URL(res.url || start.href).hostname.toLowerCase(); } catch {}
+  if (finalHost && !voeHostAllowed(finalHost, start.hostname.toLowerCase())) return null;
+  return res;
 }
 
 async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clientIp = null, signal = null) {
@@ -325,8 +324,14 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
     // headers were removed from the whole VOE request path.
     let currentUrl = embedUrl;
 
-    const slugMatch = currentUrl.match(/(?:voe\.[a-z]+|susanexpectcare\.com)\/(?:e\/|d\/)?([a-zA-Z0-9]+)/i);
-    const slug = slugMatch ? slugMatch[1] : null;
+    // Phase 15 (F3b): slug from the parsed pathname only (was a
+    // whole-URL substring regex that fired on lookalike hosts).
+    let slug = null;
+    try {
+      const segs = new URL(currentUrl).pathname.split('/').filter(Boolean);
+      const cand = (segs[0] === 'e' || segs[0] === 'd') ? segs[1] : segs[0];
+      if (cand && /^[a-zA-Z0-9]+$/.test(cand)) slug = cand;
+    } catch {}
 
     let html = '';
     try {
@@ -388,7 +393,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
     if (jsonScriptMatch) {
       const data = decodeVoePayload(jsonScriptMatch[1]);
       if (data) {
-        const mp4Url = data.direct_access_url && data.direct_access_url.startsWith('http') ? data.direct_access_url : null;
+        const mp4Url = data.direct_access_url && typeof data.direct_access_url === 'string' && data.direct_access_url.startsWith('http') && isEmittablePayloadUrl(data.direct_access_url) ? data.direct_access_url : null; // Phase 15 F1: gate BEFORE probe/emission (loopback/credentialed/non-default-port payloads never contacted)
         let hlsHeight = 0;
         // Phase 11E: only probe public https sources (never private/
         // credentialed URLs from an untrusted payload). Probe failure
@@ -396,7 +401,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
         let probeUrl = null;
         try {
           const pu = new URL(data.source);
-          if (pu.protocol === 'https:' && !pu.username && !pu.password && !voeIsPrivateHost(pu.hostname.toLowerCase())) probeUrl = pu.href;
+          if (pu.protocol === 'https:' && isEmittablePayloadUrl(pu.href)) probeUrl = pu.href; // Phase 15 F1: same gate before probe
         } catch {}
         let driftMistimed = null;
         if (probeUrl && mp4Url && typeof probeHlsMaster === 'function') {
@@ -413,7 +418,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
         // as packer candidates (no credentials/private literals) —
         // startsWith('http') alone let credentialed/private hosts
         // reach the player even though the probe was gated.
-        if (data.source && data.source.startsWith('http') && isEmittableDecodedUrl(data.source)) {
+        if (data.source && data.source.startsWith('http') && isEmittablePayloadUrl(data.source)) {
           const label = hlsHeight ? `${hlsHeight}p` : 'HLS';
           streams.push({
             name: `🇭🇺 ${sourceLabel}\n${label} HLS`,
@@ -441,7 +446,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
           // keeps it demoted (mp4Verified:false + no borrowed height).
           const sig = await probeMp4Signature(mp4Url, headers, 2500, signal);
           if (sig.verdict === 'invalid') noteReason(sig.reason || 'invalid_media', 'media');
-          if (sig.verdict !== 'invalid') {
+          if (sig.verdict !== 'invalid' && !(signal && signal.aborted)) {
           const mp4Height = hlsHeight;
           const mp4Label = mp4Height > 0 ? `${mp4Height}p MP4` : 'MP4';
           streams.push({
@@ -475,7 +480,7 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
         if (!u.startsWith('http')) {
           try { u = Buffer.from(u, 'base64').toString('utf8'); } catch {}
         }
-        if (u.startsWith('http') && isEmittableDecodedUrl(u)) {
+        if (u.startsWith('http') && isEmittablePayloadUrl(u)) {
           streams.push({
             name: `🇭🇺 ${sourceLabel}\nHLS`,
             title: `🎬 ${customTitle || sourceLabel}\n📺 HLS • 🔊 Nyelv ismeretlen • 🌐 VOE Direct`,
@@ -643,7 +648,10 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     return [];
   }
   const isVoeCandidate = isVoeCandidateHost(P);
+  let voeAttempted = false;
+  let fallbackUnverified = null;
   if (isVoeCandidate) {
+    voeAttempted = true;
     const voeStreams = await extractVoe(url, sourceLabel, customTitle, clientIp, signal);
     if (voeStreams && voeStreams.length > 0) return voeStreams;
     noteReason('extraction_failed', 'embed');
@@ -668,7 +676,12 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   if (hosterGate(P) && ['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'].some(s => segIs(P, s))) {
     const hostDomain = new URL(url).hostname.replace(/^www\./, '');
     const packed = await extractPackerHoster(url, sourceLabel, customTitle, hostDomain, signal);
-    if (packed.length > 0) return packed;
+    if (packed.length > 0 && packed.some(x => x.hlsVerified === true || x.mp4Verified === true)) return packed;
+    // Phase 15: unverified-only packer results do not shadow secondary
+    // adapters (Byse/LuluVid) or passthroughs that may verify; they are
+    // the fallback of last resort (returned at the end if nothing
+    // verified appears).
+    if (packed.length > 0) fallbackUnverified = packed;
     // Phase 11O: packer-empty falls through for the WHOLE packer
     // family (11K had narrowed this to filemoon/luluvdo). A decoded
     // but empty/unusable packer result must not terminally shadow
@@ -676,7 +689,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     // VOE-guess exclusion below prevents a duplicate VOE re-fetch
     // of these known non-VOE hosts. Successful packer results keep
     // exactly the previous terminal behavior.
-    noteReason('extraction_failed', 'embed');
+    if (!packed.length) noteReason('extraction_failed', 'embed');
   }
 
   // Phase 13: specific secondary adapters (StreamRuby clones, vTube,
@@ -688,12 +701,22 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   const { resolveExtraNetMoziHoster } = require('./netmozi_hosters');
   const extraStreams = await resolveExtraNetMoziHoster(url, sourceLabel, customTitle, hostUrl, signal);
   let extraRecognized = false;
+  let extraRecognizedEmpty = false;
   if (extraStreams !== null) {
     extraRecognized = true;
     if (extraStreams.length === 0) {
+      // Phase 15: recognized-but-empty adapters no longer block the
+      // generic rescue below (their page may still statically harvest).
+      extraRecognizedEmpty = true;
       noteReason('extraction_failed', 'embed');
-    } else {
+    } else if (extraStreams.some(x => x.hlsVerified === true || x.mp4Verified === true || x.huEvidence === 'pts')
+      || !extraStreams.some(x => x.hlsVerified === false || x.mp4Verified === false)) {
       return extraStreams;
+    } else {
+      // Phase 15 (B1): explicitly-unverified secondary results (e.g.
+      // a 403 MixDrop kept demoted) must not shadow generic rescue —
+      // hold as fallback, like unverified packer results.
+      fallbackUnverified = fallbackUnverified || extraStreams;
     }
   }
 
@@ -722,8 +745,9 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     const reqHeaders = { Referer: `${origin}/`, Origin: origin, 'User-Agent': UA };
     const { probeHlsCandidate } = require('./playerExtract');
     const pr = await probeHlsCandidate(url, reqHeaders, signal, 2500);
-    if (pr.verdict === 'invalid') { noteReason(pr.reason || 'invalid_media', 'media'); return []; }
-    if (signal && signal.aborted) { noteReason('cancelled', 'embed'); return []; }
+    if (pr.verdict === 'invalid') { noteReason(pr.reason || 'invalid_media', 'media'); /* Phase 15 (D1): definite-invalid input probe falls through — held unverified fallbacks and generic rescue must not be discarded by the input URL's own probe */ }
+    else if (signal && signal.aborted) { noteReason('cancelled', 'embed'); return []; }
+    else {
     const h = pr.height || 0;
     return [{
       name: `🇭🇺 ${sourceLabel}\n${h ? `${h}p ` : ''}HLS`,
@@ -737,6 +761,7 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
       isHls: true,
       headers: reqHeaders
     }];
+    }
   }
 
   if (/\.mp4$/i.test(P.pathname) && !passthroughBlocked) {
@@ -746,8 +771,9 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     // Definite-invalid (HTML/error/init-segment) is dropped;
     // unverified is kept but flagged for demotion downstream.
     const sig = await probeMp4Signature(url, reqHeaders, 2000, signal);
-    if (sig.verdict === 'invalid') { noteReason(sig.reason || 'invalid_media', 'media'); return []; }
-    if (signal && signal.aborted) { noteReason('cancelled', 'embed'); return []; }
+    if (sig.verdict === 'invalid') { noteReason(sig.reason || 'invalid_media', 'media'); /* Phase 15 (D1): fall through as above */ }
+    else if (signal && signal.aborted) { noteReason('cancelled', 'embed'); return []; }
+    else
     return [{
       name: `🇭🇺 ${sourceLabel}\nMP4`,
       title: `🎬 ${customTitle || sourceLabel}\n📺 Direct MP4 • 🔊 Nyelv ismeretlen`,
@@ -779,24 +805,16 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   // extractable, probe-valid media on this page". Eligibility is
   // host-gated (embed path shape, no query, no brand smuggling —
   // see below), mirroring the Phase 11I VOE-guess precedent.
-  let genericAttempted = false;
-  {
-    const { isDownloadOnlyHost: isDownloadOnlyHostGeneric } = require('./netmozi_hosters');
-    const packerFamily = ['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'];
-    // Phase 13 hostgate (Phase 11I contract, strengthened per
-    // adversarial A2/A3/A8): the generic fallback fetches an untrusted
-    // host, so eligibility requires embed-shaped paths, no query
-    // string, and no trusted-brand smuggling anywhere it can be
-    // checked: host prefix labels or SLD (exact, suffixed, or
-    // prefixed forms, ASCII or unicode-decoded), or path segments.
     const TRUSTED_SLD_WORDS = ['voe', 'videa', 'videakid', 'indavideo', 'filemoon', 'streamruby', 'rubystm', 'vidmoly', 'bigwarp', 'rpmstream', 'streamwish', 'mxdrop', 'mixdrop', 'luluvid', 'vidara', 'vtbe', 'byse', 'rubystream', 'rubyvidhub', 'sruby', 'rubyvid', 'nuvorel', 'moonmov', 'ok', 'lulustream', 'wishembed', 'vidoza', 'kerapoxy', 'speedfiles', 'goodstream', 'supervideo'];
     const trustedHit = (label) => {
       const l = String(label || '').toLowerCase();
-      return TRUSTED_SLD_WORDS.some(w => l === w || l.endsWith(w) || (w.length >= 4 && l.startsWith(w)));
+      return TRUSTED_SLD_WORDS.some(w => l === w || (w.length >= 3 && l.endsWith(w)) || (w.length >= 3 && l.startsWith(w))); // Phase 15: startsWith floor 3 (voe-prefixed labels), 'ok' (len 2) still excluded from suffix rules
     };
     const trustedSldHit = (sld) => {
       const l = String(sld || '').toLowerCase();
-      return TRUSTED_SLD_WORDS.some(w => l !== w && (l.endsWith(w) || (w.length >= 4 && l.startsWith(w))));
+      // Phase 15: endsWith requires a >=3-char trusted word (the
+      // 2-char 'ok' suffix-matched innocents like bok.xyz/look.xyz).
+      return TRUSTED_SLD_WORDS.some(w => l !== w && ((w.length >= 3 && l.endsWith(w)) || (w.length >= 3 && l.startsWith(w)))); // Phase 15: startsWith floor 3 (voe-prefixed SLDs), still excluding 2-char 'ok' prefix hits
     };
     const { registrableOf } = require('./hostMatch');
     function hostSuspicious(hostStr) {
@@ -810,25 +828,54 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
     let unicodeHost = P.host;
     try { unicodeHost = require('node:url').domainToUnicode(P.host); } catch {}
     const suspiciousHost = hostSuspicious(P.host) || hostSuspicious(unicodeHost);
+    const hasPunycode = hasPunycodeLabel(P.host); // Phase 15 (F2): IDN/punycode hosts are never generic-eligible (confusable folding is not a trust basis)
     const pathSegs = P.pathname.split('/').filter(Boolean);
     const segTrusted = pathSegs.some(sg => trustedHit(sg.replace(/\.(html?|php)$/i, '')));
     const EMBED_PREFIXES = ['e', 'f', 'd', 'v', 'embed', 'watch', 'player', 'video', 'stream', 'clip', 'play'];
     const BARE_WORDS = ['watch', 'player', 'video', 'embed', 'stream', 'clip', 'play', 'index', 'home'];
+    // Phase 15: query-bearing embeds are eligible unless the query
+    // itself smuggles a trusted brand or a nested URL (anti-smuggle
+    // rule from Phase 11I, kept precise instead of blanket-banning).
+    let queryOk = true;
+    if (P.u.search) {
+      const rawQ = P.u.search.slice(1);
+      let decQ = rawQ;
+      for (let di = 0; di < 2; di++) { try { const dn = decodeURIComponent(decQ.replace(/\+/g, ' ')); if (dn === decQ) break; decQ = dn; } catch { break; } } // Phase 15 (F4): bounded double-decode catches %2573-style evasion
+      const qLc = decQ.toLowerCase();
+      queryOk = rawQ.length <= 512 && !qLc.includes('://')
+        && !qLc.split(/[^a-z0-9]+/).filter(Boolean).some(trustedHit);
+    }
     let embedShape = false;
-    if (!P.u.search && !segTrusted && pathSegs.length >= 1 && pathSegs.length <= 4) {
+    if (queryOk && !segTrusted && pathSegs.length >= 1 && pathSegs.length <= 4) {
       const dottedSeg = pathSegs.some((sg, i) => sg.includes('.') && !(i === pathSegs.length - 1 && /\.(html?|php)$/i.test(sg)));
       if (!dottedSeg) {
         if (pathSegs.length === 1) {
           const sg = pathSegs[0].replace(/\.(html?|php)$/i, '');
-          embedShape = /^[A-Za-z0-9]{6,24}$/.test(sg) && !BARE_WORDS.includes(sg.toLowerCase());
+          embedShape = /^[A-Za-z0-9_-]{4,24}$/.test(sg) && !BARE_WORDS.includes(sg.toLowerCase());
         } else if (EMBED_PREFIXES.includes(pathSegs[0].toLowerCase())) {
           const codeSeg = pathSegs[1].replace(/\.(html?|php)$/i, '');
           embedShape = /^[A-Za-z0-9_-]{4,}$/.test(codeSeg);
         }
       }
     }
-    const genericEligible = hosterGate(P) && P.u.protocol === 'https:' && !extraRecognized
-      && !isVoeCandidate && embedShape && !suspiciousHost
+  let genericAttempted = false;
+  let genericFallback = null;
+  {
+    const { isDownloadOnlyHost: isDownloadOnlyHostGeneric } = require('./netmozi_hosters');
+    const packerFamily = ['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'];
+    // Phase 13 hostgate (Phase 11I contract, strengthened per
+    // adversarial A2/A3/A8): the generic fallback fetches an untrusted
+    // host, so eligibility requires embed-shaped paths, no query
+    // string, and no trusted-brand smuggling anywhere it can be
+    // checked: host prefix labels or SLD (exact, suffixed, or
+    // prefixed forms, ASCII or unicode-decoded), or path segments.
+    const genericEligible = hosterGate(P) && P.u.protocol === 'https:' && (!extraRecognized || extraRecognizedEmpty)
+      && embedShape && !suspiciousHost && !hasPunycode
+      // Phase 15 (D3): StreamRuby-family hosts are excluded from generic
+      // rescue — their media requires the fixed (UA, Accept-Language)
+      // mint pair + session re-mint that generic harvesting cannot do;
+      // a statically harvested master would be emitted raw/dead.
+      && !['rubystm', 'streamruby', 'nuvorel', 'rubyvid', 'rubystream', 'rubyvidhub', 'sruby'].some(x => segIs(P, x))
       && !segIs(P, 'bigwarp') && !segIs(P, 'vidmoly') && !segIs(P, 'sbot') && !segIs(P, 'streambot')
       && !packerFamily.some(s => segIs(P, s))
       && !isDownloadOnlyHostGeneric(url);
@@ -848,7 +895,13 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
           },
           buildOpts: { sourceLabel, customTitle, hosterName: P.host.replace(/^www\./, ''), headers: headersG },
         });
-        if (genericStreams.length > 0) return genericStreams;
+        if (genericStreams.length > 0) {
+          // Phase 15 (D5): verified generic results return now;
+          // unverified-only generic results are held so the VOE-guess
+          // payload path can still produce a verified result first.
+          if (genericStreams.some(x => x.hlsVerified === true || x.mp4Verified === true)) return genericStreams;
+          genericFallback = genericStreams;
+        }
       } catch (e) {}
     }
   }
@@ -861,8 +914,9 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
   // page must still speak the VOE payload shape to emit anything.
   const { isDownloadOnlyHost } = require('./netmozi_hosters');
   if (hosterGate(P) && P.u.protocol === 'https:' && !P.u.search
-    && !extraRecognized && !genericAttempted
-    && !segIs(P, 'bigwarp')
+    && !require('node:net').isIP(P.host) // Phase 15: IP-literal hosts never reach speculative VOE guessing (mirror-slug fetch on path alone)
+    && !extraRecognized && !voeAttempted && !suspiciousHost && !hasPunycode // Phase 15 (F5): suspicious/punycode hosts never reach speculative VOE guessing
+    && !segIs(P, 'bigwarp') && !segIs(P, 'vidmoly')
     && !['filemoon', 'kerapoxy', 'streamwish', 'wishembed', 'vidoza', 'speedfiles', 'luluvdo', 'goodstream', 'supervideo'].some(s => segIs(P, s))
     && !isDownloadOnlyHost(url)
     && /^\/(?:[a-zA-Z0-9]{8,20}|e\/[a-zA-Z0-9]+|d\/[a-zA-Z0-9]+)\/?$/.test(P.pathname)) {
@@ -870,6 +924,14 @@ async function resolveAnyEmbed(rawUrl, sourceLabel = 'Magyar', customTitle = '',
       const voeFallback = await extractVoe(url, sourceLabel, customTitle, clientIp, signal);
       if (voeFallback && voeFallback.length > 0) return voeFallback;
     } catch (e) {}
+  }
+
+  // Phase 15: unverified fallbacks are the last resort when no
+  // verified secondary/passthrough/generic/VOE result appeared —
+  // and never after caller abort (D7).
+  if (!(signal && signal.aborted)) {
+    if (fallbackUnverified && fallbackUnverified.length > 0) return fallbackUnverified;
+    if (genericFallback && genericFallback.length > 0) return genericFallback;
   }
 
   // Phase 11P: only claim unsupported when no earlier stage recorded

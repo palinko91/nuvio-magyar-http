@@ -13,7 +13,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const DOWNLOAD_ONLY_HOSTS = [
   'frdl.io', 'fredl.ru', 'katfile.', 'uploady.', 'rapidgator.', 'turbobit.',
   'nitroflare.', 'ddownload.', '1fichier.', 'mega.nz', 'mediafire.com',
-  'diablotorrent', 'myupload.us'
+  'diablotorrent', 'myupload.us', 'savefiles.' // Phase 15: savefiles.com is a download-only file host (was attempted, burning a 6s generic fetch)
 ];
 
 const IP_LOCKED_HOST_PATTERNS = [

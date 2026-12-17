@@ -64,8 +64,13 @@ const server = http.createServer((req, res) => {
   await checkAsync('mp4 probe: styp init segment disguised as file -> invalid', async () => {
     assert.strictEqual((await probeMp4Signature(`${base}/init.mp4`)).verdict, 'invalid');
   });
-  await checkAsync('mp4 probe: HTTP 403 -> invalid', async () => {
-    assert.strictEqual((await probeMp4Signature(`${base}/forbidden.mp4`)).verdict, 'invalid');
+  await checkAsync('mp4 probe: HTTP 403 -> inconclusive (unverified/blocked_or_auth)', async () => {
+    // Phase 15: unified probe semantics — 401/403 are inconclusive
+    // (hotlink/IP/header-gated), never definite-invalid; only
+    // 404/410 and contradictory bodies are invalid.
+    const v = await probeMp4Signature(`${base}/forbidden.mp4`);
+    assert.strictEqual(v.verdict, 'unverified');
+    assert.strictEqual(v.reason, 'blocked_or_auth');
   });
   await checkAsync('mp4 probe: timeout -> unverified (never valid)', async () => {
     assert.strictEqual((await probeMp4Signature(`${base}/slow.mp4`, {}, 300)).verdict, 'unverified');

@@ -95,6 +95,48 @@ const VOE_MIRROR_WORDS = [
   'audaciouscarpenter', 'fractional', 'timely', 'fidget', 'wolf', 'leona',
   'stephanie', 'donald', 'mikayla', 'greys',
 ];
+const net = require('node:net');
+const { isProhibitedIp, isLoopbackHost } = require('./safeFetch'); // safeFetch does not import hostMatch (no cycle)
+
+/** Phase 15 (F3b): strict VOE-family test on the PARSED registrable
+ *  domain — SLD exactly 'voe' or starting 'voe-'. Replaces the old
+ *  substring regex /(^|\.)voe\./ which accepted voe as any interior
+ *  label (sub.voe.attacker.example, voe.127001.example). */
+function voeFamilyHost(host) {
+  const reg = registrableOf(String(host || '').toLowerCase());
+  const sld = String(reg.split('.')[0] || '').toLowerCase();
+  return sld === 'voe' || sld.startsWith('voe-');
+}
+/** Phase 15 (F3b): redirect-hop policy — same host, the established
+ *  mirror, or a strict VOE-family registrable. */
+function voeHopAllowed(host, sameHost) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (h === 'susanexpectcare.com') return true;
+  if (sameHost && h === String(sameHost).toLowerCase().replace(/\.$/, '')) return true;
+  return voeFamilyHost(h);
+}
+/** Phase 15 (F1): payload-URL emission gate shared by both VOE paths.
+ *  http/https, no credentials, default port only, no loopback/private
+ *  literal hosts. Applied BEFORE any probe fetch. */
+function isEmittablePayloadUrl(u) {
+  try {
+    const p = new URL(u);
+    if (p.protocol !== 'https:' && p.protocol !== 'http:') return false;
+    if (p.username || p.password) return false;
+    if (p.port && p.port !== '443' && p.port !== '80') return false;
+    const h = p.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h || isLoopbackHost(h) || h.endsWith('.local') || h.endsWith('.localhost')) return false;
+    if (net.isIP(h) && isProhibitedIp(h)) return false;
+    return true;
+  } catch { return false; }
+}
+/** Phase 15 (F2): any punycode label present (IDN hostname). Generic
+ *  acceptance rejects these outright (fail-closed): confusable folding
+ *  is not a trust basis, and trusted adapters match ASCII SLDs anyway. */
+function hasPunycodeLabel(host) {
+  return String(host || '').toLowerCase().split('.').some(l => l.startsWith('xn--'));
+}
+
 function isVoeCandidateHost(P) {
   if (!hosterGate(P)) return false;
   if (segIs(P, 'voe') || P.sld.startsWith('voe-') || regIs(P, 'susanexpectcare.com')) return true;
@@ -104,4 +146,5 @@ function isVoeCandidateHost(P) {
 module.exports = {
   parseEmbedUrl, registrableOf, regIs, segIs, segHas, hosterGate,
   isVoeCandidateHost, VOE_MIRROR_WORDS,
+  voeFamilyHost, voeHopAllowed, isEmittablePayloadUrl, hasPunycodeLabel,
 };

@@ -119,3 +119,18 @@ resolve live is unverified this phase. See
   stages: see phase13-findings.md.
 - All other relationships unchanged; movie paths spot-checked live
   (Dune: Part Two, 4 streams via unchanged providers).
+
+## Phase 15 update (2026-12-17, uncommitted)
+
+- **sorozatcc → waaw**: generic attempt now reaches the nested same-host
+  player within budget (ad-script candidates deferred/filtered); Sandman
+  sample emits one unverified stream (candidate validation inconclusive
+  that run) instead of never being attempted.
+- **sorozatcc → savefiles**: now pre-filtered with other download-only
+  hosts (was burning a full attempt).
+- **sorozatcc orchestration**: per-wave deadline lets later waves start
+  inside the provider race; detached saturation is diagnosed explicitly.
+- **sorozatcc → minochinos / streamruby / voe / vidmoly / filemoon**:
+  unchanged outcomes on live samples (Minochinos verified HLS via
+  acek-cdn candidate on S28E3; VOE dead slugs; Filemoon SPA still
+  `player_config_missing`). Movie paths unchanged (Dune check: 4 streams).

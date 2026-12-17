@@ -266,7 +266,7 @@ async function main() {
         ['query-only mp4 not passthrough', 'https://cdn.example/watch?file=movie.mp4', null],
         ['fragment m3u8 not passthrough', 'https://evil.example/watch#episode.m3u8', null],
         ['legit videa dispatches', 'https://videa.hu/player?v=abcd1234abcd1234', 'videa.hu'],
-        ['legit voe dispatches (fetch leg)', 'https://voe.sx/e/abc12345', null], // VOE uses global fetch leg below
+        ['legit voe dispatches (fetch leg)', 'https://voe.sx/e/abc12345', null], // Phase 15 F6: VOE leg migrated to pinned safeFetch transport (seen leg below)
         ['legit direct mp4 passthrough', 'https://cdn.example.com/movie.mp4?token=x', null],
       ];
       for (const [label, url, expectHost] of cases) {
@@ -276,7 +276,7 @@ async function main() {
         const evilContacted = seen.some(a => ['evil.example', 'attacker.example'].some(h => a.servername.includes(h)))
           || fetchSeen.some(u => ['evil.example', 'attacker.example'].includes(((u.match(/^https?:\/\/([^\/@]+@)?([^\/:]+)/) || [])[2] || '')));
         if (label === 'legit voe dispatches (fetch leg)') {
-          check(label, fetchSeen.some(u => u.includes('voe.sx')), fetchSeen.slice(0, 2));
+          check(label, seen.some(a => a.servername === 'voe.sx'), seen.slice(0, 2).map(a => a.servername));
         } else if (label === 'legit direct mp4 passthrough') {
           check(label, Array.isArray(out) && out.length === 1 && out[0].url === url, out && out[0] && out[0].url);
         } else if (expectHost) {

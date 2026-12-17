@@ -852,8 +852,8 @@ function pickEpisode(rows, episode) {
  * must return a Promise of a stream list (possibly empty). Returns
  * { batches: [{list, lang}], attempted, stoppedEarly }. Never throws.
  */
-async function resolveLinkTargetsInBatches(targets, resolveOne, { batchSize = 2, maxAttempts = MAX_LINK_ATTEMPTS_PER_EPISODE, signal = null, shouldStop = null, canStart = null } = {}) {
-  const out = { batches: [], attempted: 0, stoppedEarly: false, aborted: false };
+async function resolveLinkTargetsInBatches(targets, resolveOne, { batchSize = 2, maxAttempts = MAX_LINK_ATTEMPTS_PER_EPISODE, signal = null, shouldStop = null, canStart = null, batchDeadlineMs = 0 } = {}) {
+  const out = { batches: [], attempted: 0, stoppedEarly: false, aborted: false, refused: false, waveTimeouts: 0 };
   try {
     const list = Array.isArray(targets) ? targets : [];
     const cap = Math.max(1, Math.floor(Number(maxAttempts) || 0));
@@ -863,7 +863,7 @@ async function resolveLinkTargetsInBatches(targets, resolveOne, { batchSize = 2,
       if (typeof canStart === 'function') {
         let ok = true;
         try { ok = !!canStart(); } catch { ok = false; }
-        if (!ok) { out.stoppedEarly = true; break; }
+        if (!ok) { out.stoppedEarly = true; out.refused = true; break; }
       }
       const batch = list.slice(i, Math.min(i + bs, list.length, cap - out.attempted + i));
       if (!batch.length) break;
@@ -897,9 +897,31 @@ async function resolveLinkTargetsInBatches(targets, resolveOne, { batchSize = 2,
       if (signal && typeof signal.addEventListener === 'function') {
         racers.push(new Promise(res => { onAbort = () => res('__aborted__'); signal.addEventListener('abort', onAbort, { once: true }); }));
       }
+      // Phase 15: per-wave soft deadline — a slow sibling must not
+      // stall later waves until the caller signal fires. On timeout
+      // the wave closes with settled siblings kept; unsettled work
+      // continues detached (bounded by the caller's detached counter).
+      let waveTimer = null;
+      if (batchDeadlineMs && Number.isFinite(batchDeadlineMs) && batchDeadlineMs > 0) {
+        racers.push(new Promise(res => { waveTimer = setTimeout(() => res('__wave_timeout__'), batchDeadlineMs); if (waveTimer.unref) waveTimer.unref(); }));
+      }
       const raced = await Promise.race(racers);
+      if (waveTimer) { try { clearTimeout(waveTimer); } catch {} }
       if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
       if (raced === '__aborted__') { out.aborted = true; out.stoppedEarly = true; }
+      if (raced === '__wave_timeout__') {
+        out.waveTimeouts++;
+        // Phase 15 (E-M1): short grace so children that settle just
+        // past the deadline are retained instead of silently lost.
+        const graceMs = Math.min(200, Math.max(0, Math.floor(batchDeadlineMs) || 0));
+        if (graceMs > 0) {
+          let graceTimer = null;
+          try {
+            await Promise.race([allDone, new Promise(res => { graceTimer = setTimeout(res, graceMs); if (graceTimer.unref) graceTimer.unref(); })]);
+          } catch {}
+          if (graceTimer) { try { clearTimeout(graceTimer); } catch {} }
+        }
+      }
       results = settled.filter(Boolean);
       out.attempted += batch.length;
       for (const r of results) if (r.list.length) out.batches.push(r);
@@ -1544,12 +1566,28 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     // first batch that yields playable streams. A stream already found
     // must never be discarded because a later batch outlived the race.
     const linkSession = (linksRes && linksRes.session) || null;
+    // Phase 15: detached-slot lease covering the WHOLE per-target work
+    // (including the setIframeUrl Livewire phase, previously uncounted),
+    // force-released after 30 s so a signal-ignoring resolver cannot
+    // hold a slot forever (E-M6).
+    const acquireDetachedSlot = () => {
+      detachedResolveCount++;
+      let released = false;
+      const timer = setTimeout(() => release(), 30000);
+      if (timer.unref) timer.unref();
+      const release = () => {
+        if (released) return;
+        released = true;
+        try { clearTimeout(timer); } catch {}
+        detachedResolveCount = Math.max(0, detachedResolveCount - 1);
+      };
+      return release;
+    };
     const resolved = await resolveLinkTargetsInBatches(rankedTargets, async (t) => {
+      const releaseDetached = acquireDetachedSlot();
       try {
         if (t.kind === 'direct') {
-          detachedResolveCount++;
-          try { return await seamResolveEmbed(t.url, epLabel, clientIp, hostUrl, signal); }
-          finally { detachedResolveCount = Math.max(0, detachedResolveCount - 1); }
+          return await seamResolveEmbed(t.url, epLabel, clientIp, hostUrl, signal);
         }
         const embedRes = await seamLivewire(
           seasonUrl,
@@ -1564,13 +1602,13 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
         if (!embedRes) return [];
         const embedUrl = extractEmbedUrl(embedRes.snapshot);
         if (!embedUrl) return [];
-        detachedResolveCount++;
-        try { return await seamResolveEmbed(embedUrl, epLabel, clientIp, hostUrl, signal); }
-        finally { detachedResolveCount = Math.max(0, detachedResolveCount - 1); }
+        return await seamResolveEmbed(embedUrl, epLabel, clientIp, hostUrl, signal);
       } catch {
         return [];
+      } finally {
+        releaseDetached();
       }
-    }, { batchSize: 4, maxAttempts: MAX_LINK_ATTEMPTS_PER_EPISODE, signal, shouldStop: (b) => hasSettledEpisodeEvidence(b, epLabel), canStart: () => detachedResolveCount < MAX_DETACHED_RESOLUTIONS });
+    }, { batchSize: 4, maxAttempts: MAX_LINK_ATTEMPTS_PER_EPISODE, signal, shouldStop: (b) => hasSettledEpisodeEvidence(b, epLabel), canStart: () => detachedResolveCount < MAX_DETACHED_RESOLUTIONS, batchDeadlineMs: 1200 });
     // Dedupe by URL keeping the BEST-evidence instance: the same media
     // reached via a direct row (none) and an iframe (pts) must surface
     // with its strongest evidence, not whichever target ranked first.
@@ -1591,7 +1629,14 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
       diag('timeout', 'provider_race');
       throwIfAborted();
     }
-    if (streams.length === 0) diag('extraction_failed', 'embed');
+    if (streams.length === 0 && resolved && resolved.refused) {
+      // Phase 15: detached-work saturation refused attempts —
+      // explicit provider-failure diagnostic (terminal-reason log;
+      // the scrape still returns [] per its contract).
+      diag('provider_request_failed', 'embed');
+    } else if (streams.length === 0 && resolved && resolved.waveTimeouts > 0) {
+      diag('timeout', 'provider_race');
+    } else if (streams.length === 0) diag('extraction_failed', 'embed');
     return streams;
   } catch (e) {
     if (signal && signal.aborted) throw e;
