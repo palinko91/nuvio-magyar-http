@@ -5,7 +5,7 @@ const fs = require('fs');
 const crypto = require('node:crypto');
 const pkg = require('./package.json');
 const { createBoundedCache } = require('./src/cache');
-const { diagLimiter, liveLimiter, getProviderLimiter } = require('./src/utils/limiter');
+const { createLimiter, admissionDisabled, diagLimiter, liveLimiter, getProviderLimiter } = require('./src/utils/limiter');
 const { combineSignal } = require('./src/utils/deadline');
 const { isProhibitedIp, isLoopbackHost } = require('./src/utils/safeFetch');
 function isClientGone(req, res) { return Boolean((req && req.clientSignal && req.clientSignal.aborted) || (res && (res.writableEnded || res.destroyed))); }
@@ -47,11 +47,15 @@ const {
   startNetMoziVerification,
   submitNetMoziVerification,
   fetchNetMoziCaptchaImage,
+  getNetMoziCaptchaSuggestion,
   getNetMoziDiagnostics
 } = require('./src/scrapers/netmozi');
+const captchaBenchmark = require('./src/utils/captchaBenchmark');
 
 // Lightweight per-IP throttle for verification submits (anti-abuse; the
-// endpoint only forwards a human-typed code, it never solves anything).
+// submit endpoint only forwards a human-typed code — the separate
+// suggestion endpoint may prefill a reading for proofreading, but the
+// human always confirms and submits manually).
 const netmoziVerifyAttempts = new Map();
 const VERIFY_SUBMIT_LIMIT = 20;
 const VERIFY_SUBMIT_WINDOW_MS = 10 * 60 * 1000;
@@ -67,6 +71,32 @@ function netmoziVerifyAllowed(ip) {
   if (entry.count > VERIFY_SUBMIT_LIMIT) return false;
   return true;
 }
+// Separate, stricter throttle for OCR suggestions (compute-bearing):
+// 5 per 10 min per IP, independent of the submit budget so suggestion
+// retries can never starve legitimate manual submits. The map is
+// size-capped (cleared wholesale past 512 keys) to bound growth.
+const netmoziSuggestAttempts = new Map();
+const VERIFY_SUGGEST_LIMIT = 5;
+function netmoziSuggestAllowed(ip) {
+  const key = ip || 'local';
+  const now = Date.now();
+  const entry = netmoziSuggestAttempts.get(key);
+  if (!entry || now - entry.resetAt > VERIFY_SUBMIT_WINDOW_MS) {
+    // Bounded growth without resetting everyone's budget: evict oldest
+    // keys first (Map insertion order) instead of clearing wholesale.
+    while (netmoziSuggestAttempts.size > 512) {
+      netmoziSuggestAttempts.delete(netmoziSuggestAttempts.keys().next().value);
+    }
+    netmoziSuggestAttempts.set(key, { count: 1, resetAt: now });
+    return true;
+  }
+  entry.count += 1;
+  if (entry.count > VERIFY_SUGGEST_LIMIT) return false;
+  return true;
+}
+// OCR runs are serialized process-wide (concurrency 1, reject-fast):
+// a WASM/binary OCR job must never pile up behind the addon's heap cap.
+const netmoziSuggestLimiter = createLimiter({ name: 'netmozi-ocr-suggest', maxConcurrent: 1, maxQueue: 0, retryAfterMs: 3000 });
 const {
   recordRequestMetric,
   isAuthorizedStatsRequest,
@@ -1471,8 +1501,9 @@ app.get('/api/provider-test', async (req, res) => {
   }
 });
 
-// NetMozi guest verification (human-solved CAPTCHA relayed to the genuine
-// website flow; the server never solves, forges, or bypasses anything).
+// NetMozi guest verification (human-confirmed CAPTCHA relayed to the
+// genuine website flow; an optional OCR suggestion may prefill the
+// operator's input for proofreading, but the human always submits).
 app.get(['/netmozi-verify', '/netmozi-verify.html'], (req, res) => {
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -1548,6 +1579,216 @@ app.post('/api/netmozi/verify/submit', express.json({ limit: '16kb' }), async (r
     res.json(result);
   } catch (err) {
     res.json({ ok: false, error: 'Az ellenőrzés nem sikerült.' });
+  }
+});
+
+// OCR suggestion for a pending CAPTCHA: computes at most one reading
+// per pending challenge for the operator to proofread and submit
+// manually. Never submits, never logs the suggestion, nothing cached
+// server-side beyond the in-flight promise on the pending entry.
+// Disabled entirely by NETMOZI_OCR_SUGGEST=0.
+app.post('/api/netmozi/verify/suggest', express.json({ limit: '16kb' }), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    if (process.env.NETMOZI_OCR_SUGGEST === '0') {
+      return res.json({ ok: false, code: 'ocr_unavailable', error: 'A javaslat nincs bekapcsolva.' });
+    }
+    // Throttle key from the socket address, NOT X-Forwarded-For (which
+    // getClientIp trusts): a direct client must not rotate its bucket.
+    const suggestKey = (req.socket && req.socket.remoteAddress) || getClientIp(req) || req.ip || 'local';
+    if (!netmoziSuggestAllowed(suggestKey)) {
+      return res.status(429).json({ ok: false, code: 'rate_limited', error: 'Túl sok próbálkozás, pihenj pár percet.' });
+    }
+    // ADMISSION_DISABLED makes acquireNow() uncounted — the concurrency
+    // cap would silently vanish. Refuse suggestions instead.
+    if (admissionDisabled()) {
+      return res.status(503).json({ ok: false, code: 'rate_limited', error: 'A javaslatkészítő nem érhető el.' });
+    }
+    let releaseSuggest = null;
+    try {
+      releaseSuggest = netmoziSuggestLimiter.acquireNow();
+    } catch (e) {
+      return res.status(429).json({ ok: false, code: 'rate_limited', error: 'A javaslatkészítő foglalt, próbáld később.' });
+    }
+    try {
+      const { pendingId } = req.body || {};
+      const result = await getNetMoziCaptchaSuggestion(pendingId);
+      res.json(result);
+    } finally {
+      try { releaseSuggest(); } catch {}
+    }
+  } catch (err) {
+    res.json({ ok: false, code: 'ocr_unavailable', error: 'A javaslat most nem érhető el.' });
+  }
+});
+
+// --- NetMozi CAPTCHA OCR benchmark (operator-initiated, local only) --
+// Measures whether the optional system-tesseract suggestion is accurate
+// enough on REAL captcha images. Every step is an explicit operator
+// action in the verify UI: no scheduled collection, no unattended
+// challenge generation, nothing is ever submitted to NetMozi by the
+// benchmark. Images (only when saveImage is explicitly true) and the
+// JSONL report live under data/captcha-benchmark/ (gitignored, outside
+// the Docker image), modes 0600, capped at 10 images. Answers and
+// suggestions are stored ONLY in that local report file — never
+// logged, never in diagnostics/status responses.
+function benchmarkDir() {
+  return captchaBenchmark.defaultBenchmarkDir(process.env);
+}
+function benchmarkSuggestGate(req, res, opts = {}) {
+  // Light mode (record/cleanup/report): no env/admission gating at
+  // all — hygiene operations must stay available even when OCR is
+  // disabled, so an operator can always delete collected samples.
+  if (opts.light) return true;
+  if (process.env.NETMOZI_OCR_SUGGEST === '0') {
+    res.json({ ok: false, code: 'ocr_unavailable', error: 'A javaslat nincs bekapcsolva.' });
+    return false;
+  }
+  // Only compute-bearing calls (suggest / benchmark start) charge the
+  // 5-per-10-min budget. Record/cleanup/report are cheap local file
+  // ops (rows capped) and must not starve OCR or each other.
+  if (opts.charge !== false) {
+    const suggestKey = (req.socket && req.socket.remoteAddress) || getClientIp(req) || req.ip || 'local';
+    if (!netmoziSuggestAllowed(suggestKey)) {
+      res.status(429).json({ ok: false, code: 'rate_limited', error: 'Túl sok próbálkozás, pihenj pár percet.' });
+      return false;
+    }
+  }
+  if (admissionDisabled()) {
+    res.status(503).json({ ok: false, code: 'rate_limited', error: 'A javaslatkészítő nem érhető el.' });
+    return false;
+  }
+  return true;
+}
+
+app.post('/api/netmozi/verify/benchmark/start', express.json({ limit: '16kb' }), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  let releaseSuggest = null;
+  try {
+    if (!benchmarkSuggestGate(req, res)) return;
+    try {
+      releaseSuggest = netmoziSuggestLimiter.acquireNow();
+    } catch (e) {
+      return res.status(429).json({ ok: false, code: 'rate_limited', error: 'A javaslatkészítő foglalt, próbáld később.' });
+    }
+    const { pendingId, saveImage } = req.body || {};
+    // Reuse the existing retrieval path: the exact bytes the operator
+    // sees, fetched upstream ONCE. checkin:false keeps this read-only
+    // w.r.t. the shared session (a stale snapshot jar must never merge
+    // back over a sibling verification's fresher cookies).
+    const img = await fetchNetMoziCaptchaImage(pendingId, { checkin: false });
+    if (!img.ok) {
+      return res.json({ ok: false, code: 'pending_unavailable', error: 'A kérelem lejárt.' });
+    }
+    // Explicitly requested saves happen regardless of OCR outcome:
+    // harvesting calibration samples must work even where no tesseract
+    // binary exists (the operator can evaluate them later/offline).
+    // A full store never blocks OCR — it reports saved:false+saveError.
+    let saved = null;
+    let saveError = null;
+    if (saveImage === true) {
+      const attempt = captchaBenchmark.saveBenchmarkImage(benchmarkDir(), img.data, img.contentType);
+      if (attempt.ok) saved = attempt;
+      else saveError = attempt.code;
+    }
+    const wrappedTransport = {
+      fetchImage: async () => ({ statusCode: 200, headers: { 'content-type': img.contentType }, body: img.data }),
+    };
+    const t0 = Date.now();
+    const sug = await getNetMoziCaptchaSuggestion(pendingId, { transport: wrappedTransport, benchmark: true });
+    const ocrMs = Date.now() - t0;
+    if (!sug.ok || !sug.suggestion) {
+      return res.json({
+        ok: false, code: sug.code || 'ocr_unavailable',
+        error: sug.error || 'A javaslat most nem érhető el.',
+        imageId: saved ? saved.id : null, saved: !!saved, ocrMs,
+        ...(saveError ? { saveError } : {}),
+      });
+    }
+    const benchmarkId = captchaBenchmark.stashBenchmarkStart({
+      suggestion: sug.suggestion, ocrMs, imageId: saved ? saved.id : null,
+    });
+    res.json({
+      ok: true, benchmarkId, suggestion: sug.suggestion, ocrMs,
+      imageId: saved ? saved.id : null, saved: !!saved,
+      ...(saveError ? { saveError } : {}),
+    });
+  } catch (err) {
+    res.json({ ok: false, code: 'ocr_unavailable', error: 'A benchmark most nem érhető el.' });
+  } finally {
+    if (releaseSuggest) { try { releaseSuggest(); } catch {} }
+  }
+});
+
+app.post('/api/netmozi/verify/benchmark/record', express.json({ limit: '16kb' }), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    if (!benchmarkSuggestGate(req, res, { charge: false, light: true })) return;
+    const { benchmarkId, userAnswer } = req.body || {};
+    const answer = String(userAnswer || '').trim();
+    if (!/^[A-Za-z0-9]{4,8}$/.test(answer)) {
+      return res.json({ ok: false, code: 'invalid_format', error: 'A kód 4–8 alfanumerikus karakter legyen.' });
+    }
+    // Row-cap check BEFORE consuming the starter, so a full report
+    // refuses without burning the operator's in-flight benchmark.
+    if (captchaBenchmark.readReport(benchmarkDir()).length >= captchaBenchmark.MAX_REPORT_ROWS) {
+      return res.json({ ok: false, code: 'benchmark_report_full', error: 'A benchmark riport megtelt. Töröld a régi adatokat.' });
+    }
+    const started = captchaBenchmark.takeBenchmarkStart(String(benchmarkId || ''));
+    if (!started) {
+      return res.json({ ok: false, code: 'pending_unavailable', error: 'A benchmark munkamenet lejárt.' });
+    }
+    const id = 'bench-' + require('node:crypto').randomBytes(8).toString('hex');
+    const appended = captchaBenchmark.appendBenchmarkResult(benchmarkDir(), {
+      id,
+      imageId: started.imageId,
+      suggestion: started.suggestion,
+      userAnswer: answer,
+      ...captchaBenchmark.scoreRow(started.suggestion, answer, started.ocrMs),
+      at: new Date().toISOString(),
+    });
+    if (!appended.ok) {
+      return res.json({ ok: false, code: appended.code, error: 'A mentés nem sikerült.' });
+    }
+    const row = appended.row;
+    res.json({
+      ok: true, id: row.id, exact: row.exact, charAccuracy: row.charAccuracy, ocrMs: row.ocrMs,
+      summary: captchaBenchmark.summarizeReport(captchaBenchmark.readReport(benchmarkDir())),
+    });
+  } catch (err) {
+    res.json({ ok: false, code: 'benchmark_unavailable', error: 'A mentés most nem érhető el.' });
+  }
+});
+
+app.post('/api/netmozi/verify/benchmark/cleanup', express.json({ limit: '16kb' }), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    if (!benchmarkSuggestGate(req, res, { charge: false, light: true })) return;
+    // Destructive op on an unauthenticated-by-design surface: require
+    // an explicit confirm flag (the UI asks first). Residual risk is
+    // the same trusted-operator assumption as all verify endpoints.
+    const { confirm } = req.body || {};
+    if (confirm !== true) {
+      return res.json({ ok: false, code: 'confirm_required', error: 'A törléshez megerősítés szükséges.' });
+    }
+    const cleared = captchaBenchmark.clearBenchmark(benchmarkDir());
+    res.json({ ok: true, imagesRemoved: cleared.imagesRemoved, reportRowsRemoved: cleared.reportRowsRemoved });
+  } catch (err) {
+    res.json({ ok: false, code: 'benchmark_unavailable', error: 'A törlés most nem érhető el.' });
+  }
+});
+
+app.get('/api/netmozi/verify/benchmark/report', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  // Light read gate (no env/admission gating, no budget charge):
+  // the summary cost is bounded by the 500-row report cap.
+  if (!benchmarkSuggestGate(req, res, { charge: false, light: true })) return;
+  try {
+    // Aggregate only: counts, accuracies, timings, confusion pairs.
+    // Individual answers/suggestions are never exposed over the API.
+    res.json({ ok: true, summary: captchaBenchmark.summarizeReport(captchaBenchmark.readReport(benchmarkDir())) });
+  } catch (err) {
+    res.json({ ok: false, code: 'benchmark_unavailable', error: 'A riport most nem érhető el.' });
   }
 });
 

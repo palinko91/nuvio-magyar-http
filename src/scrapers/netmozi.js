@@ -2017,10 +2017,12 @@ const defaultVerificationTransport = {
  * - Reuses the stored session when still valid (no network needed).
  * - Otherwise performs the genuine loadLinks request; on captcha:1 it
  *   stores the single-use challenge and returns a local image URL.
- * Never solves, forges, or bypasses anything: only a human-typed code
- * submitted via submitNetMoziVerification can complete verification.
+ * Forges or bypasses nothing: only a human-confirmed code submitted
+ * via submitNetMoziVerification can complete verification (an optional
+ * OCR suggestion may prefill the operator's input for proofreading;
+ * it is never submitted automatically).
  */
-async function startNetMoziVerification(input = {}, deps = {}) {
+async function startNetMoziVerificationUncached(input = {}, deps = {}) {
   const session = deps.session || getNetMoziSession();
   const transport = deps.transport || defaultVerificationTransport;
   const mid = String(input.mid || '');
@@ -2123,9 +2125,28 @@ async function startNetMoziVerification(input = {}, deps = {}) {
     if (!form) return { ok: false, error: 'Az ellenőrző űrlap nem dolgozható fel.' };
     let imageAbs;
     try {
-      imageAbs = new URL(form.imageSrc, 'https://netmozi.com').toString();
+      const resolved = new URL(form.imageSrc, 'https://netmozi.com');
+      // Host allowlist: the image is fetched with the session cookie jar
+      // attached, so an off-host imageSrc (compromised/MITM response)
+      // must never be followed. Fail closed.
+      if (resolved.hostname !== 'netmozi.com') {
+        return { ok: false, error: 'Az ellenőrző kép nem érhető el.' };
+      }
+      imageAbs = resolved.toString();
     } catch (err) {
       return { ok: false, error: 'Az ellenőrző kép nem érhető el.' };
+    }
+    // A sibling verification may have completed while this request was
+    // in flight: never spawn a useless challenge for a verified session.
+    if (session.isVerified()) {
+      const desc = session.describeForStatus();
+      return {
+        ok: true, verified: true, alreadyVerified: true,
+        validUntil: desc.validUntil,
+        mid, season: s, episode: e,
+        persisted: desc.persisted,
+        ...(desc.persisted ? {} : { persistWarning: desc.persistError || 'A munkamenet nincs fájlba mentve.' })
+      };
     }
     sweepPendingVerifications(session.now());
     if (pendingVerifications.size >= MAX_PENDING) {
@@ -2154,6 +2175,25 @@ async function startNetMoziVerification(input = {}, deps = {}) {
   return { ok: false, error: siteError };
 }
 
+// Single-flight on concurrent starts for the same target+session: two
+// simultaneous clicks share one network flow (and one pending challenge)
+// instead of spawning duplicates. Keyed per session object via WeakMap;
+// entries are removed on settle, so sequential starts are unaffected.
+const startInflightBySession = new WeakMap();
+async function startNetMoziVerification(input = {}, deps = {}) {
+  const session = deps.session || getNetMoziSession();
+  const key = `${input.mid}|${input.season ?? ''}|${input.episode ?? ''}`;
+  let byKey = startInflightBySession.get(session);
+  if (!byKey) { byKey = new Map(); startInflightBySession.set(session, byKey); }
+  const existing = byKey.get(key);
+  if (existing) return existing;
+  const promise = startNetMoziVerificationUncached(input, { ...deps, session });
+  byKey.set(key, promise);
+  const cleanup = () => { if (byKey.get(key) === promise) byKey.delete(key); };
+  promise.then(cleanup, cleanup);
+  return promise;
+}
+
 /**
  * Submits the human-read CAPTCHA code for a pending verification, using the
  * exact fields of the genuine website form. Single-use: the pending entry is
@@ -2165,14 +2205,14 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
   const transport = deps.transport || defaultVerificationTransport;
   sweepPendingVerifications(session.now());
   const id = String(input.pendingId || '');
-  if (!/^[a-f0-9]{32}$/.test(id)) return { ok: false, error: 'Érvénytelen vagy lejárt kérelem.' };
+  if (!/^[a-f0-9]{32}$/.test(id)) return { ok: false, code: 'pending_expired', error: 'Érvénytelen vagy lejárt kérelem.' };
   const pending = pendingVerifications.get(id);
-  if (!pending) return { ok: false, error: 'A kérelem lejárt, kérj új ellenőrző képet.' };
+  if (!pending) return { ok: false, code: 'pending_expired', error: 'A kérelem lejárt, kérj új ellenőrző képet.' };
   pendingVerifications.delete(id);
 
   const code = String(input.captcha || '').trim();
   if (!/^[A-Za-z0-9]{4,8}$/.test(code)) {
-    return { ok: false, error: 'A kód 4–8 alfanumerikus karakter legyen.' };
+    return { ok: false, code: 'invalid_format', error: 'A kód 4–8 alfanumerikus karakter legyen.' };
   }
 
   const jar = session.checkoutJar();
@@ -2194,7 +2234,7 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
       jar
     );
   } catch (err) {
-    return { ok: false, error: 'Az ellenőrzés nem sikerült (hálózati hiba).' };
+    return { ok: false, code: 'network_error', error: 'Az ellenőrzés nem sikerült (hálózati hiba).' };
   }
   session.checkinJar(jar);
 
@@ -2202,7 +2242,7 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
   try {
     data = JSON.parse(res.body);
   } catch (err) {
-    return { ok: false, error: 'Érvénytelen válasz érkezett.' };
+    return { ok: false, code: 'invalid_response', error: 'Érvénytelen válasz érkezett.' };
   }
   if (data && data.success) {
     const persisted = session.markVerified();
@@ -2211,7 +2251,7 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
     // avoids a top-level addon <-> netmozi cycle; never throws.
     try { require('../addon').invalidateVodCacheOnVerification('netmozi-submit'); } catch (e) {}
     return {
-      ok: true, verified: true,
+      ok: true, verified: true, code: 'verified',
       validUntil: new Date(session.verifiedUntil()).toISOString(),
       mid: pending.mid, season: pending.season, episode: pending.episode,
       persisted: persisted.ok === true,
@@ -2226,7 +2266,7 @@ async function submitNetMoziVerification(input = {}, deps = {}) {
   const siteError = typeof data?.error === 'string' && data.error.length > 0 && data.error.length <= 200
     ? data.error
     : 'Hibás kód, kérj új ellenőrző képet.';
-  return { ok: false, error: siteError };
+  return { ok: false, code: 'rejected', error: siteError };
 }
 
 /**
@@ -2248,13 +2288,107 @@ async function fetchNetMoziCaptchaImage(pendingId, deps = {}) {
   } catch (err) {
     return { ok: false, error: 'A kép nem tölthető be.' };
   }
-  session.checkinJar(jar);
+  // Read-only callers (benchmark prefetch) pass deps.checkin === false:
+  // a snapshot jar must never merge back over a sibling verification's
+  // fresher cookies. Default preserves the historical check-in.
+  if (deps.checkin !== false) session.checkinJar(jar);
   const contentType = String(res?.headers?.['content-type'] || '').split(';')[0].trim();
   if (!res || Number(res.statusCode) < 200 || Number(res.statusCode) >= 300 ||
     !Buffer.isBuffer(res.body) || res.body.length === 0 || !/^image\//i.test(contentType)) {
     return { ok: false, error: 'A kép nem tölthető be.' };
   }
   return { ok: true, contentType, data: res.body };
+}
+
+/**
+ * OCR-assisted SUGGESTION for a pending CAPTCHA (user-confirmed only).
+ *
+ * Runs at most once per pending challenge (one-shot, single-flight):
+ * the suggestion is computed in memory, returned to the caller for the
+ * operator to proofread against the image, and never persisted, logged,
+ * or submitted by this code. Submission remains exclusively the manual
+ * submitNetMoziVerification step. Session state is read-only here:
+ * no jar check-in, no markVerified/markUnverified — a sibling submit
+ * landing mid-OCR drops the suggestion instead of returning it.
+ *
+ * Gates, in order: pending exists → session NOT verified (never OCR
+ * when a valid session already exists) → image host allowlist (defense
+ * in depth; start already enforced it) → byte cap inside the OCR
+ * helper. deps.ocr(buffer, contentType) is injectable for tests and
+ * must resolve {ok, suggestion?} or {ok:false, code}; the default is
+ * utils/captchaOcr (system tesseract binary if present, else
+ * ocr_unavailable — manual flow untouched).
+ */
+async function getNetMoziCaptchaSuggestion(pendingId, deps = {}) {
+  const session = deps.session || getNetMoziSession();
+  const transport = deps.transport || defaultVerificationTransport;
+  const genericFail = { ok: false, code: 'pending_unavailable', error: 'A kérelem lejárt.' };
+  sweepPendingVerifications(session.now());
+  const id = String(pendingId || '');
+  if (!/^[a-f0-9]{32}$/.test(id)) return genericFail;
+  if (session.isVerified()) {
+    return { ok: true, suggestion: null, code: 'already_verified' };
+  }
+  const pending = pendingVerifications.get(id);
+  if (!pending) return genericFail;
+  if (pending.suggestionPromise) return pending.suggestionPromise;
+  // Benchmark calls pass deps.benchmark: they share the single-flight
+  // promise but must NOT consume the plain-suggest one-shot, so both
+  // buttons stay usable for the same challenge in any order.
+  const benchmarkBypass = deps.benchmark === true;
+  if (!benchmarkBypass && pending.suggestionUsed) {
+    return { ok: false, code: 'suggestion_unavailable', error: 'Ehhez a képhez már készült javaslat.' };
+  }
+  if (!benchmarkBypass) pending.suggestionUsed = true;
+  const ocrFn = typeof deps.ocr === 'function'
+    ? deps.ocr
+    : (buf) => require('../utils/captchaOcr').suggestFromImage(buf);
+  pending.suggestionPromise = (async () => {
+    try {
+      let host = '';
+      try { host = new URL(pending.imageSrc).hostname; } catch (e) { host = ''; }
+      if (host !== 'netmozi.com') {
+        return { ok: false, code: 'ocr_unavailable', error: 'A javaslat most nem érhető el.' };
+      }
+      const jar = session.checkoutJar();
+      let res;
+      try {
+        res = await transport.fetchImage(pending.imageSrc, jar);
+      } catch (err) {
+        return { ok: false, code: 'ocr_unavailable', error: 'A javaslat most nem érhető el.' };
+      }
+      // No checkinJar here: suggestion fetching is read-only w.r.t. the
+      // shared session (a stale jar must never overwrite a sibling's).
+      const contentType = String(res?.headers?.['content-type'] || '').split(';')[0].trim();
+      if (!res || Number(res.statusCode) < 200 || Number(res.statusCode) >= 300 ||
+        !Buffer.isBuffer(res.body) || res.body.length === 0 || !/^image\//i.test(contentType)) {
+        return { ok: false, code: 'ocr_unavailable', error: 'A javaslat most nem érhető el.' };
+      }
+      let outcome;
+      try {
+        outcome = await ocrFn(res.body, contentType);
+      } catch (e) {
+        outcome = { ok: false, code: 'ocr_unavailable' };
+      }
+      // Drop the suggestion if the world changed underneath the OCR:
+      // pending consumed (submit/sweep), session verified by a sibling,
+      // or the pending TTL expired while fetch/OCR was in flight.
+      if (pendingVerifications.get(id) !== pending || session.isVerified()
+        || session.now() - pending.createdAt > PENDING_TTL_MS) return genericFail;
+      const suggestion = outcome && outcome.ok && typeof outcome.suggestion === 'string'
+        && /^[A-Za-z0-9]{4,8}$/.test(outcome.suggestion)
+        ? outcome.suggestion
+        : null;
+      if (!suggestion) {
+        const code = outcome && typeof outcome.code === 'string' && outcome.code ? outcome.code : 'ocr_no_text';
+        return { ok: false, code, error: 'Nem sikerült javaslatot készíteni, írd be kézzel.' };
+      }
+      return { ok: true, suggestion, code: 'suggestion_ready' };
+    } finally {
+      pending.suggestionPromise = null;
+    }
+  })();
+  return pending.suggestionPromise;
 }
 
 /**
@@ -2656,6 +2790,7 @@ module.exports = {
   startNetMoziVerification,
   submitNetMoziVerification,
   fetchNetMoziCaptchaImage,
+  getNetMoziCaptchaSuggestion,
   getNetMoziSession,
   getNetMoziDiagnostics,
   recordLoadLinksOutcome,

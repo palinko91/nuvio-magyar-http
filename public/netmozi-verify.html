@@ -27,8 +27,8 @@
 <body>
 <main>
   <h1>NetMozi vendég-ellenőrzés</h1>
-  <p>A NetMozi vendégként időnként ellenőrző kódot kér. Írd be az alábbi képen látható kódot — a szerver <strong>csak továbbítja</strong> a NetMozi saját ellenőrző rendszerének, nem fejti meg helyetted. Sikeres ellenőrzés után kb. 6 órán át nem kér új kódot.</p>
-  <div id="status">Állapot lekérdezése…</div>
+  <p>A NetMozi vendégként időnként ellenőrző kódot kér. Írd be az alábbi képen látható kódot — a szerver a beírt kódot <strong>csak továbbítja</strong> a NetMozi saját ellenőrző rendszerének. Ha a szerveren elérhető szövegfelismerő (OCR), a „Kód felismerése” gomb <strong>javaslatot</strong> tölthet be a mezőbe — azt mindig hasonlítsd össze a képpel, és te magad küldd be. Sikeres ellenőrzés után kb. 6 órán át nem kér új kódot.</p>
+  <div id="status" role="status" aria-live="polite">Állapot lekérdezése…</div>
 
   <div class="row">
     <div><label for="mid">NetMozi azonosító (mid)</label><input id="mid" inputmode="numeric" placeholder="pl. 1390"></div>
@@ -39,11 +39,20 @@
 
   <div id="challenge" hidden>
     <img id="captchaImg" alt="Ellenőrző kód képe">
+    <button id="suggestBtn" type="button">Kód felismerése (javaslat)</button>
+    <p id="suggestHint"><small>A javaslat csak bekerül a mezőbe — ellenőrzés után magad küldd be.</small></p>
     <label for="code">A képen látható kód</label>
-    <input id="code" autocomplete="off" maxlength="8" placeholder="4 karakter">
+    <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="8" placeholder="4 karakter" aria-describedby="suggestHint">
     <button id="submitBtn" type="button">Ellenőrzés beküldése</button>
+    <div id="benchmarkBox">
+      <label for="benchSave"><input type="checkbox" id="benchSave"> Benchmark-kép mentése helyileg (opcionális, max. 10 db, OCR nélkül is)</label>
+      <button id="benchBtn" type="button">Benchmark: OCR futtatása</button>
+      <button id="benchRecordBtn" type="button" hidden>Benchmark eredmény mentése</button>
+      <p id="benchInfo"><small>Az OCR-javaslatot ezután hasonlítsd össze a képpel, javítsd a mezőben, és mentsd az eredményt. A benchmark semmit nem küld be a NetMozinak.</small></p>
+    </div>
   </div>
-  <div id="result"></div>
+  <div id="result" role="status" aria-live="polite"></div>
+  <button id="benchCleanupBtn" type="button">Benchmark adatok törlése</button>
   <p><small>Filmekhez hagyd üresen az évad/rész mezőket. Ha Dockerben fut az addon, ezt az oldalt a hosztolt porton keresztül nyisd meg ugyanabban a böngészőben.</small></p>
 </main>
 <script>
@@ -62,10 +71,17 @@
       body: body ? JSON.stringify(body) : undefined
     }).then(function (r) { return r.json(); });
   }
+  function fmtValidUntil(iso) {
+    if (!iso) return 'ismeretlen ideig';
+    try { return new Intl.DateTimeFormat('hu-HU', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(iso)); }
+    catch (e) { return iso; }
+  }
   function refreshStatus() {
     api('/api/netmozi/verify/status').then(function (s) {
       if (s.ok && s.verified) {
-        show(statusEl, 'ok', 'Ellenőrzött munkamenet, érvényes: ' + (s.validUntil || 'ismeretlen ideig'));
+        show(statusEl, 'ok', 'Ellenőrzött munkamenet, érvényes: ' + fmtValidUntil(s.validUntil));
+      } else if (s.ok && s.validUntil && Date.parse(s.validUntil) < Date.now()) {
+        show(statusEl, 'warn', 'A munkamenet lejárt (' + fmtValidUntil(s.validUntil) + '). Kérj új kódot.');
       } else {
         show(statusEl, 'warn', 'Nincs érvényes ellenőrzés. Kérj képet és írd be a kódot.');
       }
@@ -82,16 +98,99 @@
       if (!r.ok) { show(resultEl, 'err', r.error || 'Nem indítható.'); return; }
       if (r.verified) {
         show(resultEl, 'ok', r.alreadyVerified ? 'Már ellenőrzött munkamenet van érvényben.' : 'Ellenőrzés sikeres, nincs szükség kódra.');
+        if (r.persistWarning) show(resultEl, 'warn', 'Ellenőrizve, de a munkamenet nem menthető lemezre: ' + r.persistWarning);
         challengeEl.hidden = true; refreshStatus(); return;
       }
       if (r.verificationRequired) {
         pendingId = r.pendingId;
+        benchmarkId = null;
+        document.getElementById('benchRecordBtn').hidden = true;
         imgEl.src = r.imageUrl + '&t=' + Date.now();
         challengeEl.hidden = false;
         document.getElementById('code').value = '';
         document.getElementById('code').focus();
-        show(resultEl, 'warn', 'Írd be a képen látható kódot, majd küldd be.');
+        show(resultEl, 'warn', 'Írd be a képen látható kódot, majd küldd be. A kód kb. 10 percig érvényes.');
       }
+    }).catch(function () { btn.disabled = false; show(resultEl, 'err', 'Hálózati hiba.'); });
+  });
+  document.getElementById('suggestBtn').addEventListener('click', function () {
+    if (!pendingId) { show(resultEl, 'warn', 'Előbb kérj ellenőrző képet.'); return; }
+    var btn = this; btn.disabled = true;
+    api('/api/netmozi/verify/suggest', { pendingId: pendingId }).then(function (r) {
+      btn.disabled = false;
+      if (r && r.ok && r.suggestion) {
+        var input = document.getElementById('code');
+        input.value = r.suggestion;
+        input.focus(); input.select();
+        show(resultEl, 'warn', 'Javaslat beillesztve — hasonlítsd össze a képpel, javítsd ha kell, majd küldd be.');
+      } else if (r && r.code === 'already_verified') {
+        show(resultEl, 'ok', 'Már ellenőrzött munkamenet van érvényben, nincs szükség kódra.');
+        challengeEl.hidden = true; pendingId = null; refreshStatus();
+      } else if (r && r.code === 'pending_unavailable') {
+        show(resultEl, 'err', 'A kérelem lejárt, kérj új ellenőrző képet.');
+        pendingId = null; challengeEl.hidden = true;
+      } else {
+        show(resultEl, 'warn', 'A felismerés most nem elérhető — írd be a kódot kézzel.');
+      }
+    }).catch(function () { btn.disabled = false; show(resultEl, 'warn', 'A felismerés most nem elérhető — írd be a kódot kézzel.'); });
+  });
+  var benchmarkId = null;
+  document.getElementById('benchBtn').addEventListener('click', function () {
+    if (!pendingId) { show(resultEl, 'warn', 'Előbb kérj ellenőrző képet.'); return; }
+    var btn = this; btn.disabled = true;
+    var saveImage = document.getElementById('benchSave').checked;
+    api('/api/netmozi/verify/benchmark/start', { pendingId: pendingId, saveImage: saveImage }).then(function (r) {
+      btn.disabled = false;
+      if (r && r.ok && r.suggestion) {
+        benchmarkId = r.benchmarkId;
+        var input = document.getElementById('code');
+        input.value = r.suggestion;
+        input.focus(); input.select();
+        document.getElementById('benchRecordBtn').hidden = false;
+        show(resultEl, 'warn', 'OCR-javaslat (' + r.ocrMs + ' ms' + (r.saved ? ', kép mentve: ' + r.imageId : (r.saveError ? ', mentés nem sikerült: ' + r.saveError : '')) + ') — ellenőrizd a képpel, javítsd, majd mentsd az eredményt.');
+      } else if (r && r.code === 'already_verified') {
+        show(resultEl, 'ok', 'Már ellenőrzött munkamenet van érvényben, nincs szükség kódra.');
+        challengeEl.hidden = true; pendingId = null; benchmarkId = null;
+        document.getElementById('benchRecordBtn').hidden = true; refreshStatus();
+      } else if (r && r.code === 'pending_unavailable') {
+        show(resultEl, 'err', 'A kérelem lejárt, kérj új ellenőrző képet.');
+        pendingId = null; benchmarkId = null;
+        document.getElementById('benchRecordBtn').hidden = true;
+        challengeEl.hidden = true;
+      } else {
+        show(resultEl, 'warn', (r && r.error) || 'A felismerés most nem elérhető — írd be a kódot kézzel.');
+      }
+    }).catch(function () { btn.disabled = false; show(resultEl, 'warn', 'A felismerés most nem elérhető — írd be a kódot kézzel.'); });
+  });
+  document.getElementById('benchRecordBtn').addEventListener('click', function () {
+    if (!benchmarkId) { show(resultEl, 'warn', 'Előbb futtasd a benchmark OCR-t.'); return; }
+    var btn = this; btn.disabled = true;
+    var answer = document.getElementById('code').value.trim();
+    api('/api/netmozi/verify/benchmark/record', { benchmarkId: benchmarkId, userAnswer: answer }).then(function (r) {
+      btn.disabled = false;
+      if (r && r.ok) {
+        benchmarkId = null;
+        document.getElementById('benchRecordBtn').hidden = true;
+        var s = r.summary || {};
+        show(resultEl, r.exact ? 'ok' : 'warn',
+          'Mentve. Találat: ' + (r.exact ? 'igen' : 'nem') + ', karakterpontosság: ' + Math.round((r.charAccuracy || 0) * 100) + '% (összesen ' +
+          (s.samples || '?') + ' minta, pontos: ' + Math.round((s.exactAccuracy || 0) * 100) + '%, átlag OCR: ' + (s.avgOcrMs != null ? s.avgOcrMs + ' ms' : '?') + ')');
+      } else {
+        show(resultEl, 'err', (r && r.error) || 'A mentés nem sikerült.');
+      }
+    }).catch(function () { btn.disabled = false; show(resultEl, 'err', 'Hálózati hiba.'); });
+  });
+  document.getElementById('benchCleanupBtn').addEventListener('click', function () {
+    if (!window.confirm('Törli az összes helyi benchmark-képet és eredményt? Ez nem vonható vissza.')) return;
+    var btn = this; btn.disabled = true;
+    api('/api/netmozi/verify/benchmark/cleanup', { confirm: true }).then(function (r) {
+      btn.disabled = false;
+      if (r && r.ok) {
+        benchmarkId = null;
+        document.getElementById('benchRecordBtn').hidden = true;
+        show(resultEl, 'ok', 'Benchmark törölve: ' + r.imagesRemoved + ' kép, ' + r.reportRowsRemoved + ' eredmény.');
+      }
+      else show(resultEl, 'err', (r && r.error) || 'A törlés nem sikerült.');
     }).catch(function () { btn.disabled = false; show(resultEl, 'err', 'Hálózati hiba.'); });
   });
   document.getElementById('submitBtn').addEventListener('click', function () {
@@ -100,7 +199,8 @@
     api('/api/netmozi/verify/submit', { pendingId: pendingId, captcha: code }).then(function (r) {
       btn.disabled = false;
       if (r.ok && r.verified) {
-        show(resultEl, 'ok', 'Sikeres ellenőrzés, érvényes: ' + (r.validUntil || 'ismeretlen ideig'));
+        show(resultEl, 'ok', 'Sikeres ellenőrzés, érvényes: ' + fmtValidUntil(r.validUntil));
+        if (r.persistWarning) show(resultEl, 'warn', 'Sikeres, de a munkamenet nem menthető lemezre: ' + r.persistWarning);
         challengeEl.hidden = true; pendingId = null; refreshStatus();
       } else {
         show(resultEl, 'err', (r && r.error) || 'Sikertelen, kérj új képet.');
