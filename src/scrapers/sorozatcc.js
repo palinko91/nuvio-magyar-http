@@ -477,6 +477,7 @@ async function searchSorozatCc(query, type = null, opts = {}) {
     }
     return results;
   } catch {
+    diag('provider_request_failed', 'site');
     return [];
   }
 }
@@ -1441,8 +1442,12 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     }
   }
 
-  if (targetSeason == null || targetEpisode == null) return [];
-  if (!cleanTitle && !directSeriesId) return [];
+  // Series-only provider: without S/E there is no episode to look up.
+  // Record a definitive no_episode outcome (not a silent return that
+  // the orchestrator would misreport as no_links for a never-searched
+  // provider).
+  if (targetSeason == null || targetEpisode == null) { diag('no_episode', 'site'); return []; }
+  if (!cleanTitle && !directSeriesId) { diag('no_episode', 'site'); return []; }
 
   const titles = [...new Set([cleanTitle, englishTitle, directTitle].filter(Boolean))];
   const normTargets = titles.map(normalizeTitle).filter(Boolean);
@@ -1640,6 +1645,7 @@ async function scrapeSorozatCc(metaOrTitle, year = null, season = null, episode 
     return streams;
   } catch (e) {
     if (signal && signal.aborted) throw e;
+    diag('provider_request_failed', 'embed');
     return [];
   }
 }

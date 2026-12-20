@@ -2166,7 +2166,7 @@
         </div>
       </div>
 
-      <!-- Dropdown 1: Film & Sorozat VOD Források (13 Scraper) -->
+      <!-- Dropdown 1: Film & Sorozat VOD Források (14 Scraper) -->
       <div class="dropdown-wrap" id="sourcesDropdownWrap">
         <div class="dropdown-trigger">
           <button type="button" class="dropdown-toggle-btn" id="sourcesDropdownTrigger" aria-expanded="false" aria-controls="sourcesDropdownPanel" onclick="toggleDropdown('sources')">
@@ -2176,9 +2176,9 @@
             <span class="dropdown-header-text">
               <span class="dropdown-title-line">
                 <span class="dropdown-title">Film &amp; Sorozat Források</span>
-                <span class="dropdown-badge badge-sources" id="sourcesDropdownCount">13 / 13 aktív</span>
+                <span class="dropdown-badge badge-sources" id="sourcesDropdownCount">14 / 14 aktív</span>
               </span>
-              <span class="dropdown-preview" id="sourcesDropdownPreview">Minden VOD forrás aktív (13/13)</span>
+              <span class="dropdown-preview" id="sourcesDropdownPreview">Minden VOD forrás aktív (14/14)</span>
             </span>
             <span class="dropdown-chevron" aria-hidden="true">▼</span>
           </button>
@@ -2281,6 +2281,13 @@
                 <span class="row-name">DMDamedia</span>
                 <span class="row-desc">Magyar szinkronos sorozatok és filmek</span>
                 <span class="row-meta"><span class="tag tag-warn">Cím alapú</span><span class="tag tag-sh">Csak Self-Host</span></span>
+              </label>
+              <label class="list-row" data-tier="verified">
+                <input type="checkbox" class="clean-cb" value="sorozatcc" checked onchange="onConfigChange()" />
+                <span class="row-idx">14</span>
+                <span class="row-name">Sorozat.cc</span>
+                <span class="row-desc">Magyar szinkronos sorozat epizódok (VOE, StreamRuby, Vidmoly)</span>
+                <span class="row-meta"><span class="tag tag-ok">Ellenőrzött</span></span>
               </label>
             </div>
           </div>
@@ -2659,7 +2666,7 @@
 
     const ALL_VOD_SOURCE_IDS = [
       'mediaklikk','videa','indavideo','hdmozi','filmvilag2','jobbmintatv',
-      'netmozi','filmezek','onlinefilmek','dmdamedia','mesefilm','videakid','sorozatoknet'
+      'netmozi','filmezek','onlinefilmek','dmdamedia','mesefilm','videakid','sorozatoknet','sorozatcc'
     ];
     const ALL_LIVE_SOURCE_IDS = ['mediaklikk', 'onlinestream', 'onlinestream_local'];
     const ALL_SOURCE_IDS = [...ALL_VOD_SOURCE_IDS, 'onlinestream', 'onlinestream_local'];
@@ -2878,7 +2885,7 @@
       }
       if (sourcesPreviewEl) {
         if (selectedVodSources.length === ALL_VOD_SOURCE_IDS.length) {
-          sourcesPreviewEl.textContent = 'Minden VOD forrás aktív (13/13)';
+          sourcesPreviewEl.textContent = `Minden VOD forrás aktív (${ALL_VOD_SOURCE_IDS.length}/${ALL_VOD_SOURCE_IDS.length})`;
         } else if (selectedVodSources.length === 0) {
           sourcesPreviewEl.textContent = 'Nincs VOD forrás kiválasztva';
         } else {
@@ -2887,7 +2894,7 @@
             'videa': 'Videa', 'indavideo': 'Indavideo', 'filmvilag2': 'Filmvilág2',
             'mesefilm': 'MeseKincstár', 'videakid': 'Videakid', 'netmozi': 'NetMozi',
             'onlinefilmek': 'OnlineFilmek', 'sorozatoknet': 'Sorozatok.net', 'hdmozi': 'HDMozi',
-            'dmdamedia': 'DMDamedia'
+            'dmdamedia': 'DMDamedia', 'sorozatcc': 'Sorozat.cc'
           };
           const names = selectedVodSources.map(s => nameMap[s] || s);
           sourcesPreviewEl.textContent = names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} +${names.length - 3}`;

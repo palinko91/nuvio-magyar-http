@@ -294,6 +294,72 @@ function prependVercelNoticeIfNeeded(streams, config = {}) {
   return cloned;
 }
 
+// Per-request diagnostic sequence: every diag/providers line carries
+// req=<n> so concurrent requests' provider outcomes cannot be confused.
+let streamRequestSeq = 0;
+
+// Season/episode encoded in the request id itself (tt...:S:E, tmdb:...:S:E,
+// tvdb:...:S:E). Used to repair null S/E on degraded meta fallbacks so
+// episode-scoped providers (e.g. Sorozat.cc, which needs S/E) are not
+// silently skipped when metadata resolution times out or aborts.
+function seasonEpisodeFromId(id) {
+  try {
+    const s = String(id || '');
+    let m = s.match(/^tt\d+:(?:(\d+):(\d+))?/i);
+    if (m && m[1] !== undefined) return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10) };
+    m = s.match(/^(?:tmdb|tvdb):\d+:(?:(\d+):(\d+))?/i);
+    if (m && m[1] !== undefined) return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10) };
+    // netmozi:series:<mid>:<S>:<E> and netmozi:series:<mid>:<slug>:<S>:<E>
+    m = s.match(/^netmozi:series:\d+:(?:[^:]+\:)?(\d+):(\d+)/i);
+    if (m) return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10) };
+    // mediaklikk:program:<slug>:<S>:<E>
+    m = s.match(/^mediaklikk:program:[^:]+:(\d+):(\d+)/i);
+    if (m) return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10) };
+  } catch {}
+  return { season: null, episode: null };
+}
+
+// Id-fallback meta used when the metadata phase times out or throws:
+// mirrors meta.js's own caller-abort fallback contract, plus S/E parsed
+// from the id. Providers that key off imdbId/id (NetMozi direct-mid,
+// Sorozat.cc direct-series) and title-search providers all still run;
+// their individual outcomes are reported honestly instead of the whole
+// scrape being suppressed by a shared pre-scrape gate.
+function fallbackMetaFromId(type, id) {
+  const se = seasonEpisodeFromId(id);
+  // Slug-bearing ids carry a usable title even when metadata is down:
+  // netmozi:series:<mid>:<slug>:S:E and mediaklikk:program:<slug>:S:E.
+  // Title-search providers get a real query instead of the raw id.
+  let derivedTitle = '';
+  try {
+    const s = String(id || '');
+    let m = s.match(/^netmozi:series:\d+:([^:]+):\d+:\d+/i);
+    if (m && !/^\d+$/.test(m[1])) derivedTitle = m[1].replace(/-/g, ' ').trim();
+    if (!derivedTitle) {
+      m = s.match(/^mediaklikk:program:([^:]+):\d+:\d+/i);
+      if (m && !/^\d+$/.test(m[1])) derivedTitle = m[1].replace(/-/g, ' ').trim();
+    }
+  } catch {}
+  const title = derivedTitle || id;
+  return {
+    imdbId: id, id, type,
+    englishTitle: title, hungarianTitle: title, year: '',
+    season: se.season, episode: se.episode, episodeTitle: ''
+  };
+}
+
+// Terminal reasons that do NOT prove a provider has nothing for this
+// title (transient/auth/extraction failures): an aggregate assembled
+// with such an outcome is cached partial (short TTL) so the provider is
+// retried soon instead of being pinned invisible for the full TTL.
+// Definitive absence (no_episode, no_links, unsupported_host,
+// invalid_url_or_redirect) keeps the full TTL.
+const NONDEFINITIVE_REASONS = new Set([
+  'provider_request_failed', 'cancelled', 'blocked_or_auth', 'expired_token',
+  'extraction_failed', 'invalid_media', 'media_validation_timeout',
+  'proxy_session_failed', 'unsupported_playlist', 'timeout'
+]);
+
 function getVodCacheKey(type, id, activeScrapers, config) {
   const srcKey = activeScrapers.map(s => s.id).sort().join(',');
   const qualList = config.qualities || config.resolutions || [];
@@ -668,7 +734,7 @@ async function getStreams(type, rawId, config = {}) {
   if (type === 'tv' || type === 'channel' || (id && (id.startsWith('onlinestream-live-') || id.startsWith('mediaklikk-live-')))) {
     let releaseLive = null;
     try { releaseLive = await liveLimiter.acquire({ signal: config.signal }); }
-    catch (e) { return { streams: [] }; }
+    catch (e) { console.log(`[Stream] diag provider=live reason=skipped_cooldown stage=provider_race type=${type} id=${id}`); return { streams: [] }; }
     try {
     const osMeta = getOnlineStreamMeta(id, config.hostUrl);
     const liveCh = LIVE_CHANNELS.find(c => c.id === id || c.channelKey === id);
@@ -714,7 +780,7 @@ async function getStreams(type, rawId, config = {}) {
   if (id.startsWith('mediaklikk:video:') || id.startsWith('mediaklikk:program:')) {
     let releaseMk = null;
     try { releaseMk = await getProviderLimiter('mediaklikk').acquire({ signal: config.signal, waitMs: 4000 }); }
-    catch (e) { return { streams: [] }; }
+    catch (e) { console.log(`[Stream] diag provider=mediaklikk reason=skipped_cooldown stage=provider_race type=${type} id=${id}`); return { streams: [] }; }
     try {
       const streams = await scrapeMediaKlikk({ id, clientIp: config.clientIp, signal: config.signal });
       if (Array.isArray(streams)) streams.forEach(s => stripUnevidencedHuFlag(s));
@@ -730,15 +796,25 @@ async function getStreams(type, rawId, config = {}) {
 
   let candidateScrapers = ALL_SCRAPERS;
   let timeoutMs = config.timeoutMs || 6500;
+  // Runtime/stage filters below also remove providers from candidacy.
+  // Record exactly which ids each filter removed so the providers line
+  // can report skipped_remote_cloud / skipped_stage_fast instead of
+  // silently omitting never-invoked providers.
+  let remoteSkippedIds = [];
+  let stageSkippedIds = [];
 
   // On remote cloud servers (Vercel, Render), skip strictly IP-bound Self-Host-only scrapers
   if (isRemoteCloudRuntime()) {
+    const beforeRemote = candidateScrapers;
     candidateScrapers = candidateScrapers.filter(s => s.id !== 'hdmozi' && s.id !== 'dmdamedia');
+    remoteSkippedIds = beforeRemote.filter(s => !candidateScrapers.includes(s)).map(s => s.id);
     timeoutMs = Math.min(timeoutMs, isVercelRuntime() ? 5200 : 6500);
   }
 
   if (config.stage === 'fast') {
+    const beforeStage = candidateScrapers;
     candidateScrapers = candidateScrapers.filter(s => FAST_SCRAPER_IDS.has(s.id));
+    stageSkippedIds = beforeStage.filter(s => !candidateScrapers.includes(s)).map(s => s.id);
     timeoutMs = Math.min(timeoutMs, 4500);
   }
 
@@ -746,8 +822,15 @@ async function getStreams(type, rawId, config = {}) {
     if (!config.sources || config.sources.length === 0) return true;
     return config.sources.includes(s.id);
   });
+  // Providers present in the candidate set but filtered out by
+  // config.sources: reported as skipped_disabled in the providers line
+  // so a never-invoked provider is never misread as returning no_links.
+  const disabledScraperIds = candidateScrapers.filter(s => !activeScrapers.includes(s)).map(s => s.id);
+  const requestSeq = ++streamRequestSeq;
+  const skipTokens = `${disabledScraperIds.length ? ` skipped_disabled=${disabledScraperIds.join(',')}` : ''}${remoteSkippedIds.length ? ` skipped_remote_cloud=${remoteSkippedIds.join(',')}` : ''}${stageSkippedIds.length ? ` skipped_stage_fast=${stageSkippedIds.join(',')}` : ''}`;
 
   if (activeScrapers.length === 0) {
+    console.log(`[Stream] providers req=${requestSeq} type=${type} id=${id} fast= reason=no_active_providers${skipTokens}`);
     return { streams: [] };
   }
 
@@ -755,7 +838,7 @@ async function getStreams(type, rawId, config = {}) {
   const requestGeneration = vodCacheGeneration;
   // Safe diagnostic fields only: media type + id (which carries the
   // season/episode for series). Never cookies, tokens or URLs.
-  console.log(`[Stream] request type=${type} id=${id} gen=${requestGeneration}`);
+  console.log(`[Stream] request req=${requestSeq} type=${type} id=${id} gen=${requestGeneration}`);
   const cachedEntry = VOD_STREAM_CACHE.get(vodCacheKey);
   if (cachedEntry) {
     const baseTtl = (cachedEntry.data?.streams?.length || 0) > 0 ? VOD_CACHE_TTL_MS : VOD_EMPTY_CACHE_TTL_MS;
@@ -763,20 +846,20 @@ async function getStreams(type, rawId, config = {}) {
     // so the missing provider is retried soon instead of staying hidden.
     const ttl = cachedEntry.partial ? Math.min(baseTtl, VOD_PARTIAL_CACHE_TTL_MS) : baseTtl;
     if (Date.now() - cachedEntry.ts < ttl) {
-      console.log(`[VOD Cache] hit type=${type} id=${id} streams=${cachedEntry.data.streams.length} gen=${requestGeneration}`);
+      console.log(`[VOD Cache] hit req=${requestSeq} type=${type} id=${id} streams=${cachedEntry.data.streams.length} gen=${requestGeneration} skipped_cache=all`);
       return {
         streams: prependVercelNoticeIfNeeded(cachedEntry.data.streams, config),
         metaInfo: cachedEntry.data.metaInfo
       };
     }
-    console.log(`[VOD Cache] expired type=${type} id=${id} gen=${requestGeneration}`);
+    console.log(`[VOD Cache] expired req=${requestSeq} type=${type} id=${id} gen=${requestGeneration}`);
     VOD_STREAM_CACHE.delete(vodCacheKey);
   } else {
-    console.log(`[VOD Cache] miss type=${type} id=${id} gen=${requestGeneration}`);
+    console.log(`[VOD Cache] miss req=${requestSeq} type=${type} id=${id} gen=${requestGeneration}`);
   }
 
   if (INFLIGHT_VOD_SCRAPES.has(vodCacheKey)) {
-    console.log(`[VOD Cache] inflight join type=${type} id=${id} gen=${requestGeneration}`);
+    console.log(`[VOD Cache] inflight join req=${requestSeq} type=${type} id=${id} gen=${requestGeneration}`);
     const entry = VOD_INFLIGHT_ENTRIES.get(vodCacheKey);
     if (!entry) {
       const sharedResult = await INFLIGHT_VOD_SCRAPES.get(vodCacheKey).catch(() => null);
@@ -809,8 +892,17 @@ async function getStreams(type, rawId, config = {}) {
     let overallTimer = null;
     const overallCtrl = entry.ctrl;
     try {
-    releaseScrape = await vodScrapeLimiter.acquire({ signal: overallCtrl.signal });
-    if (entry.ctrl.signal.aborted) return null;
+    try {
+      releaseScrape = await vodScrapeLimiter.acquire({ signal: overallCtrl.signal });
+    } catch (e) {
+      const oc = entry.ctrl.signal.aborted ? 'aborted' : 'skipped_overload';
+      console.log(`[Stream] diag req=${requestSeq} provider=all reason=${oc} stage=provider_race`);
+      throw e;
+    }
+    if (entry.ctrl.signal.aborted) {
+      console.log(`[Stream] diag req=${requestSeq} provider=all reason=aborted stage=provider_race`);
+      return null;
+    }
     const fastScrapers = activeScrapers.filter(s => s.fast);
     const otherScrapers = activeScrapers.filter(s => !s.fast);
     const fastTimeoutMs = Math.min(timeoutMs, isVercelRuntime() ? 5200 : 6000);
@@ -822,6 +914,7 @@ async function getStreams(type, rawId, config = {}) {
     // Phase 10 (D3/D4): HARD race — a signal-ignoring meta branch must
     // not hold the response or the in-flight slot past the meta budget.
     let metaRaw;
+    let metaDegraded = false;
     {
       let metaTimer = null;
       const timedOutP = new Promise(res => { metaTimer = setTimeout(() => res('__meta_timeout__'), META_BUDGET_MS); if (metaTimer.unref) metaTimer.unref(); });
@@ -830,16 +923,45 @@ async function getStreams(type, rawId, config = {}) {
           getMediaMeta(type, id, { signal: combineSignal(overallCtrl.signal, META_BUDGET_MS) }),
           timedOutP
         ]);
+      } catch (e) {
+        // A metadata failure must not suppress provider execution: fall
+        // through with the id-fallback meta (below) and let each provider
+        // report its own outcome.
+        console.log(`[Stream] diag req=${requestSeq} provider=meta reason=meta_failed stage=meta`);
+        metaDegraded = true;
+        metaRaw = null;
       } finally { clearTimeout(metaTimer); }
       if (metaRaw === '__meta_timeout__') {
-        console.log(`[Stream] meta hard-timeout type=${type} id=${id}`);
+        console.log(`[Stream] diag req=${requestSeq} provider=meta reason=timeout stage=meta`);
+        console.log(`[Stream] meta hard-timeout req=${requestSeq} type=${type} id=${id}`);
+        metaDegraded = true;
         metaRaw = null;
       }
     }
     if (!metaRaw) {
-      return null;
+      // Degraded meta: providers still run (id-keyed providers parse
+      // their own ids; title-search providers report honest outcomes).
+      // The aggregate is marked partial below so a warm-meta retry
+      // happens on the short TTL instead of pinning this result.
+      metaDegraded = true;
+      metaRaw = fallbackMetaFromId(type, id);
+    }
+    // Repair null season/episode from the id (meta caller-abort fallback
+    // returns null S/E even for tt...:S:E ids; episode-scoped providers
+    // such as Sorozat.cc would otherwise return [] without searching,
+    // while id-parsing providers such as NetMozi proceed — asymmetry).
+    // Caller-abort fallback shape (id-as-title): degraded like a timeout.
+    // Structured-id prefixes only — a bare raw-title id (e.g. "Avatar")
+    // legitimately resolves to title===id and is not degradation.
+    if (/^(tt\d+|tmdb:|tvdb:|netmozi:|sorozatcc:|mediaklikk:|kitsu:|title:)/i.test(String(id || ''))
+      && metaRaw.englishTitle === id && metaRaw.hungarianTitle === id) metaDegraded = true;
+    if (metaRaw.season == null || metaRaw.episode == null) {
+      const se = seasonEpisodeFromId(id);
+      if (metaRaw.season == null && se.season != null) metaRaw = { ...metaRaw, season: se.season };
+      if (metaRaw.episode == null && se.episode != null) metaRaw = { ...metaRaw, episode: se.episode };
     }
     if (entry.ctrl.signal.aborted) {
+      console.log(`[Stream] diag req=${requestSeq} provider=all reason=aborted stage=provider_race`);
       return null;
     }
     // Shallow copy (Phase 7 P1): getMediaMeta returns the cached object by
@@ -866,6 +988,12 @@ async function getStreams(type, rawId, config = {}) {
     // partial (short TTL) and is logged distinctly as 'overload'.
     const saturatedFast = new Set();
     const saturatedSlow = new Set();
+    // Provider independence diagnostics: per-provider terminal outcome
+    // (invoked/skipped_*/aborted/timeout/error/no_links/links_found...)
+    // and the set of providers whose empty outcome is non-definitive
+    // (aggregate must be cached partial so they are retried soon).
+    const providerOutcomes = new Map();
+    const incompleteProviders = new Set();
     // Phase 11K (Agent E): bucketed error code per provider (code/name
     // only — never err.message, which can embed signed URLs) so the
     // outcome log distinguishes e.g. timeout vs DNS vs TLS failures.
@@ -882,7 +1010,9 @@ async function getStreams(type, rawId, config = {}) {
       const waitBudget = Math.min(budgetMs, remainingMs(deadlineAt));
       if (waitBudget <= 0 || entry.ctrl.signal.aborted) {
         timedOutSet.add(scraper.id);
-        console.log(`[Stream] diag provider=${scraper.id} reason=timeout stage=provider_race`);
+        const oc = entry.ctrl.signal.aborted ? 'aborted' : 'skipped_budget';
+        providerOutcomes.set(scraper.id, oc);
+        console.log(`[Stream] diag req=${requestSeq} provider=${scraper.id} reason=${oc} stage=provider_race`);
         return [];
       }
       // Phase 10 (D3/D1): bounded outstanding work per provider. The
@@ -896,14 +1026,18 @@ async function getStreams(type, rawId, config = {}) {
           waitMs: waitBudget,
         });
       } catch (e) {
-        if (entry.ctrl.signal.aborted) { timedOutSet.add(scraper.id); console.log(`[Stream] diag provider=${scraper.id} reason=cancelled stage=provider_race`); return []; }
+        if (entry.ctrl.signal.aborted) { timedOutSet.add(scraper.id); providerOutcomes.set(scraper.id, 'aborted'); console.log(`[Stream] diag req=${requestSeq} provider=${scraper.id} reason=aborted stage=provider_race`); return []; }
         saturatedSet.add(scraper.id);
-        console.log(`[Stream] diag provider=${scraper.id} reason=provider_request_failed stage=provider_race`);
+        providerOutcomes.set(scraper.id, 'skipped_cooldown');
+        console.log(`[Stream] diag req=${requestSeq} provider=${scraper.id} reason=skipped_cooldown stage=provider_race`);
         return [];
       }
       const raceMs = Math.min(budgetMs, remainingMs(deadlineAt));
       if (raceMs <= 0 || entry.ctrl.signal.aborted) {
         timedOutSet.add(scraper.id);
+        const oc = entry.ctrl.signal.aborted ? 'aborted' : 'skipped_budget';
+        providerOutcomes.set(scraper.id, oc);
+        console.log(`[Stream] diag req=${requestSeq} provider=${scraper.id} reason=${oc} stage=provider_race`);
         try { releaseProvider(); } catch {}
         return [];
       }
@@ -929,7 +1063,7 @@ async function getStreams(type, rawId, config = {}) {
       // grace window) rather than unbounded, and late settles remain
       // discarded with no unhandled rejection (both branches handled).
       graceTimer = setTimeout(() => {
-        console.log(`[Limiter] grace-release provider=${scraper.id} type=${type} id=${id}`);
+        console.log(`[Limiter] grace-release req=${requestSeq} provider=${scraper.id} type=${type} id=${id}`);
         releaseOnce();
       }, raceMs + 60000);
       if (graceTimer.unref) graceTimer.unref();
@@ -969,10 +1103,23 @@ async function getStreams(type, rawId, config = {}) {
             if (term) { reason = term.code; stage = term.stage; }
             else if (!outcome || outcome.length === 0) reason = 'no_links';
           }
+          const hasLinks = Array.isArray(outcome) && outcome.length > 0;
+          // Terminal outcome for the providers summary line: invoked
+          // providers that produced links are links_found (never
+          // no_links); empty invoked providers carry their real reason.
+          providerOutcomes.set(scraper.id,
+            timedOutSet.has(scraper.id) ? 'timeout'
+            : erroredSet.has(scraper.id) ? 'error'
+            : hasLinks ? 'links_found'
+            : (reason || 'no_links'));
+          // Non-definitive empty outcomes make the aggregate partial:
+          // cached with the short TTL so this provider is retried soon
+          // instead of staying hidden behind a full-TTL entry.
+          if (!hasLinks && reason && NONDEFINITIVE_REASONS.has(reason)) incompleteProviders.add(scraper.id);
           // Phase 11P: success-with-reason is not a failure — only log
           // when nothing playable came back (or the race itself failed).
           if (reason && (!outcome || outcome.length === 0 || timedOutSet.has(scraper.id) || erroredSet.has(scraper.id))) {
-            console.log(`[Stream] diag provider=${scraper.id} reason=${reason} stage=${stage}`);
+            console.log(`[Stream] diag req=${requestSeq} provider=${scraper.id} reason=${reason} stage=${stage}`);
           }
         } catch {}
         return outcome;
@@ -990,17 +1137,17 @@ async function getStreams(type, rawId, config = {}) {
     // Per-provider outcome line (ids + status + counts only, never URLs or
     // credentials) so "site returned nothing" is distinguishable from
     // "provider errored/timed out" in the server log.
-    console.log(`[Stream] providers type=${type} id=${id} fast=${fastScrapers.map((s, i) => {
-      const r = fastResults[i];
-      const n = r && r.status === 'fulfilled' && Array.isArray(r.value) ? r.value.length : 0;
-      const st = timedOutFast.has(s.id) ? 'timeout' : saturatedFast.has(s.id) ? 'overload' : erroredFast.has(s.id) ? 'error' : 'ok';
-      const dc = st === 'error' ? diagCodes.get(s.id) : null;
-      return `${s.id}:${st}(${n})${dc ? ':' + dc : ''}`;
-    }).join(',')}`);
-
     const hasGoodStreams =
       allStreams.some(s => s.height >= 720 && s.yearVerified !== false) ||
       allStreams.filter(s => s.yearVerified !== false).length >= 3;
+    const slowSkipped = otherScrapers.length > 0 && config.stage !== 'fast' && hasGoodStreams;
+    console.log(`[Stream] providers req=${requestSeq} type=${type} id=${id} fast=${fastScrapers.map((s, i) => {
+      const r = fastResults[i];
+      const n = r && r.status === 'fulfilled' && Array.isArray(r.value) ? r.value.length : 0;
+      const st = providerOutcomes.get(s.id) || (timedOutFast.has(s.id) ? 'timeout' : saturatedFast.has(s.id) ? 'overload' : erroredFast.has(s.id) ? 'error' : 'ok');
+      const dc = st === 'error' ? diagCodes.get(s.id) : null;
+      return `${s.id}:${st}(${n})${dc ? ':' + dc : ''}`;
+    }).join(',')}${skipTokens}${slowSkipped ? ` slow_skipped=good_fast_results:${otherScrapers.map(s => s.id).join(',')}` : ''}`);
     if (!hasGoodStreams && otherScrapers.length > 0 && config.stage !== 'fast') {
       const otherPromises = otherScrapers.map(scraper => runProvider(scraper, timeoutMs, timedOutSlow, erroredSlow, saturatedSlow));
       const otherResults = await Promise.allSettled(otherPromises);
@@ -1009,10 +1156,10 @@ async function getStreams(type, rawId, config = {}) {
           allStreams.push(...res.value);
         }
       });
-      console.log(`[Stream] providers type=${type} id=${id} slow=${otherScrapers.map((s, i) => {
+      console.log(`[Stream] providers req=${requestSeq} type=${type} id=${id} slow=${otherScrapers.map((s, i) => {
         const r = otherResults[i];
         const n = r && r.status === 'fulfilled' && Array.isArray(r.value) ? r.value.length : 0;
-        const st = timedOutSlow.has(s.id) ? 'timeout' : saturatedSlow.has(s.id) ? 'overload' : erroredSlow.has(s.id) ? 'error' : 'ok';
+        const st = providerOutcomes.get(s.id) || (timedOutSlow.has(s.id) ? 'timeout' : saturatedSlow.has(s.id) ? 'overload' : erroredSlow.has(s.id) ? 'error' : 'ok');
         const dc = st === 'error' ? diagCodes.get(s.id) : null;
         return `${s.id}:${st}(${n})${dc ? ':' + dc : ''}`;
       }).join(',')}`);
@@ -1068,7 +1215,7 @@ async function getStreams(type, rawId, config = {}) {
     // Phase 11P: surface filter-stage rejections in diagnostics
     // (previously discarded; a provider could show ok(1) with [] out).
     if (addonFilterRejects > 0) {
-      console.log(`[Stream] diag provider=all reason=invalid_url_or_redirect stage=addon_filter count=${addonFilterRejects}`);
+      console.log(`[Stream] diag req=${requestSeq} provider=all reason=invalid_url_or_redirect stage=addon_filter count=${addonFilterRejects}`);
     }
 
     uniqueStreams.sort((a, b) => compareAddonStreams(a, b, id));
@@ -1098,9 +1245,10 @@ async function getStreams(type, rawId, config = {}) {
         && cleanResult.streams.some(s => s && typeof s.url === 'string'
           && (s.url.includes('/proxy-ruby/') || s.url.includes('/proxy-hls/')
             || /[?&](expires|exp|expiry|x-expires)=/i.test(s.url)));
-      const partial = timedOut || errored || overloaded || hasProxied;
+      const incomplete = incompleteProviders.size > 0 || metaDegraded;
+      const partial = timedOut || errored || overloaded || incomplete || hasProxied;
       if (partial) {
-        console.log(`[VOD Cache] partial type=${type} id=${id} timedOut=${[...timedOutFast, ...timedOutSlow].join(',')} errored=${[...erroredFast, ...erroredSlow].join(',')} overloaded=${[...saturatedFast, ...saturatedSlow].join(',')} gen=${requestGeneration}`);
+        console.log(`[VOD Cache] partial req=${requestSeq} type=${type} id=${id} timedOut=${[...timedOutFast, ...timedOutSlow].join(',')} errored=${[...erroredFast, ...erroredSlow].join(',')} overloaded=${[...saturatedFast, ...saturatedSlow].join(',')} incomplete=${[...incompleteProviders].join(',')} metaDegraded=${metaDegraded} gen=${requestGeneration}`);
       }
       setVodCacheEntry(vodCacheKey, cleanResult, partial);
     }
@@ -1176,6 +1324,8 @@ module.exports = {
     inflight: INFLIGHT_VOD_SCRAPES,
     entries: VOD_INFLIGHT_ENTRIES,
     limiterStats: allLimiterStats,
-    getProviderLimiter
+    getProviderLimiter,
+    seasonEpisodeFromId,
+    fallbackMetaFromId
   }
 };

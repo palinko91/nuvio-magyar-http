@@ -1650,9 +1650,11 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
         // session token now. Report it distinctly; do NOT retry or forge one.
         recordMindjartGate(gate, { mid: movieId, season, episode }, 'scrape:direct');
         setNetMoziStatus(gate, { mid: movieId, season, episode });
+        noteScraperReason(gate === 'expired_token' ? 'expired_token' : 'blocked_or_auth', 'site');
         console.warn(`[NetMozi] Mindjart ${gate === 'expired_token' ? 'expired-token' : 'missing-token'} gate (mid=${movieId} s=${season || 1} e=${episode || 1})`);
       } else {
         setNetMoziStatus('error', { mid: movieId, season, episode });
+        noteScraperReason('provider_request_failed', 'site');
       }
       return [];
     }
@@ -1661,6 +1663,7 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
     if (bodyGate) {
       recordMindjartGate(bodyGate, { mid: movieId, season, episode }, 'scrape:direct');
       setNetMoziStatus(bodyGate, { mid: movieId, season, episode });
+      noteScraperReason(bodyGate === 'expired_token' ? 'expired_token' : 'blocked_or_auth', 'site');
       console.warn(`[NetMozi] Mindjart ${bodyGate === 'expired_token' ? 'expired-token' : 'missing-token'} gate (mid=${movieId} s=${season || 1} e=${episode || 1})`);
       return [];
     }
@@ -1674,6 +1677,7 @@ async function scrapeMindjartDirect(movieId, isSeries = false, season = null, ep
     return await resolveMindjartHtml(html, mindjartUrl, cleanTitle, { ...opts, mid: opts.mid || movieId, season, episode }, resolveJar || new Map(), false);
   } catch (err) {
     console.warn('[NetMozi] scrapeMindjartDirect error:', err.message);
+    noteScraperReason('provider_request_failed', 'site');
     return [];
   }
 }
@@ -1729,6 +1733,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     const detailPageRes = await netmoziFetchWithRedirects(targetPageUrl, { referer: 'https://netmozi.com/', clientIp }, cookieJar);
     if (!detailPageRes.body) {
       recordDetailStage('detail_page_empty', 'empty', { mid: urlMid, season: urlS, episode: urlE });
+      noteScraperReason('provider_request_failed', 'site');
       return await directFallback();
     }
 
@@ -1745,6 +1750,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
       // The detail page carries no link loader: the authenticated flow has
       // nothing to post, so the direct listing is the only remaining hope.
       recordDetailStage('detail_page_missing_loader', 'empty', { mid: urlMid, season: urlS, episode: urlE });
+      noteScraperReason('provider_request_failed', 'site');
       return await directFallback();
     }
 
@@ -1777,6 +1783,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
       recordLoadLinksOutcome('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
       recordDetailStage('loadLinks_invalid_response', 'error', { mid: movieId, season: targetSeason, episode: targetEpisode });
       setNetMoziStatus('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
+      noteScraperReason('provider_request_failed', 'site');
       return await directFallback();
     }
 
@@ -1794,6 +1801,7 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
         recordDetailStage('loadLinks_captcha_required', 'captcha', { mid: movieId, season: targetSeason, episode: targetEpisode });
         getNetMoziSession().markUnverifiedUnlessReverified(captchaGuardMs);
         setNetMoziStatus('captcha_required', { mid: movieId, season: targetSeason, episode: targetEpisode });
+        noteScraperReason('blocked_or_auth', 'site');
         console.warn(`[NetMozi] Guest CAPTCHA required (provider=netmozi mid=${movieId} season=${targetSeason} episode=${targetEpisode})`);
       } else {
         recordLoadLinksOutcome('no_results', { mid: movieId, season: targetSeason, episode: targetEpisode });
