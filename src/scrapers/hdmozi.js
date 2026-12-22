@@ -174,8 +174,13 @@ async function resolveHdmoziUrl(mediaInfo, season = null, episode = null, signal
 
     const best = scored[0];
     if (!best || best.score < 40) {
-      // Do not blindly fall back to an unverified slug if search returned wrong-year remakes
-      if (results.length > 0 && mediaInfo.type === 'movie' && mediaInfo.year) {
+      // Search returned results but none plausibly matches this title:
+      // never guess a slug from unrelated hits (series included — a
+      // guessed /episodes/<slug>-1x2/ would 404 or, worse, resolve to
+      // the wrong show). Guessed-slug fallback stays only for the
+      // zero-result parser-miss path above.
+      if (results.length > 0) {
+        setHdmoziStatus('not_found');
         return null;
       }
       return createHdmoziUrl(mediaInfo, season, episode);
@@ -406,13 +411,23 @@ async function scrapeHDMozi(meta) {
       year: meta.year ? parseInt(meta.year, 10) : null
     };
 
-    let hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode, meta.signal || null);
-    if (!hdmoziUrl && meta.englishTitle) {
-      const engTitle = meta.englishTitle.replace(/\+/g, ' ').trim();
-      if (engTitle !== rawTitle) {
-        mediaInfo.title = engTitle;
-        hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode, meta.signal || null);
-      }
+    // Try every known title alias (HU, EN, meta searchTitles/titles):
+    // HDMozi indexes Hungarian titles, but some catalogue entries are
+    // only findable under their English or alternate title. Each alias
+    // is searched independently; a no-results page for one alias never
+    // fabricates a slug.
+    const aliasTitles = [...new Set([
+      rawTitle,
+      meta.englishTitle || '',
+      ...(Array.isArray(meta.searchTitles) ? meta.searchTitles : []),
+      ...(Array.isArray(meta.titles) ? meta.titles : [])
+    ].map(t => String(t || '').replace(/\+/g, ' ').trim()).filter(Boolean))];
+    let hdmoziUrl = null;
+    for (const alias of aliasTitles) {
+      mediaInfo.title = alias;
+      hdmoziUrl = await resolveHdmoziUrl(mediaInfo, meta.season, meta.episode, meta.signal || null);
+      if (hdmoziUrl) break;
+      if (meta.signal && meta.signal.aborted) break;
     }
 
     if (!hdmoziUrl) {

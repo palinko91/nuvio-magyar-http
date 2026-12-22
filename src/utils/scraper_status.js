@@ -69,7 +69,17 @@ const REASON_PRIORITY = [
   'no_links'
 ];
 
-const MAX_EVENTS = 8;
+const MAX_EVENTS = 32;
+
+// Provider-final summary codes: scrapers note these AFTER all per-host
+// embed attempts settle (e.g. Sorozat.cc extraction_failed when every
+// ranked embed failed). As the chronologically last event they are the
+// provider's own verdict and must outrank earlier per-host events.
+const SUMMARY_CODES = new Set([
+  'extraction_failed', 'provider_request_failed', 'no_links',
+  'no_episode', 'unsupported_host', 'timeout', 'cancelled',
+  'expired_token', 'blocked_or_auth'
+]);
 
 function createState(provider) {
   return {
@@ -106,8 +116,29 @@ function noteReason(code, stage) {
   const ctx = storage.getStore();
   if (!ctx || !REASONS.has(code)) return;
   if (!Array.isArray(ctx.events)) ctx.events = [];
-  if (ctx.events.length >= MAX_EVENTS) return;
-  ctx.events.push({ code, stage: STAGES.has(stage) ? stage : 'embed' });
+  const evStage = STAGES.has(stage) ? stage : 'embed';
+  if (ctx.events.length >= MAX_EVENTS) {
+    // Never drop the provider's final summary for an earlier per-host
+    // event: evict the oldest non-summary event to make room.
+    if (!SUMMARY_CODES.has(code)) return;
+    const idx = ctx.events.findIndex(e => e && !SUMMARY_CODES.has(e.code));
+    if (idx < 0) return;
+    ctx.events.splice(idx, 1);
+  }
+  ctx.events.push({ code, stage: evStage });
+}
+
+/** Removes recorded events with the given codes from the current context.
+ *  Used when a later authenticated flow supersedes an earlier gate (e.g.
+ *  NetMozi loadLinks success after a token-less direct attempt), so the
+ *  superseded gate cannot remain the terminal reason. */
+function clearReasonEvents(codes) {
+  const ctx = storage.getStore();
+  if (!ctx || !Array.isArray(ctx.events) || !codes) return 0;
+  const set = codes instanceof Set ? codes : new Set(codes);
+  const before = ctx.events.length;
+  ctx.events = ctx.events.filter(e => e && !set.has(e.code));
+  return before - ctx.events.length;
 }
 
 const INVALID_URL_CODES = new Set([
@@ -137,14 +168,54 @@ function reasonForHttpStatus(status) {
 }
 
 /**
- * Picks the terminal {code, stage} from recorded events by priority;
- * falls back to `fallbackCode` (stage 'embed') when no events exist.
+ * Picks the terminal {code, stage} from recorded events; falls back to
+ * `fallbackCode` (stage 'embed') when no events exist.
+ *
+ * Order of evidence (Stranger Things S1E2 investigation):
+ *  1. The provider's final summary event (noted last, after every embed
+ *     attempt settled) is its own verdict and wins over earlier
+ *     per-host events. Without this, one hoster's 403 (blocked_or_auth)
+ *     masks a provider that found the episode and tried eight dead
+ *     embeds before concluding extraction_failed.
+ *  2. A site-stage blocked_or_auth/expired_token is a provider-level
+ *     gate (login/CAPTCHA/token) and keeps priority over embed noise.
+ *  3. An embed-stage blocked_or_auth/expired_token only wins when it is
+ *     at least half of all recorded failures — a lone hoster challenge
+ *     among many dead embeds is not a provider auth failure.
+ *  4. Otherwise the historical priority table applies (skipping the
+ *     minority embed blocks excluded by rule 3).
  */
 function terminalReason(events, fallbackCode) {
-  const list = Array.isArray(events) ? events : [];
-  for (const code of REASON_PRIORITY) {
-    const hit = list.find(ev => ev && ev.code === code);
-    if (hit) return { code: hit.code, stage: hit.stage || 'embed' };
+  const list = (Array.isArray(events) ? events : []).filter(ev => ev && REASONS.has(ev.code));
+  const isBlock = (ev) => ev.code === 'blocked_or_auth' || ev.code === 'expired_token';
+  if (list.length) {
+    const last = list[list.length - 1];
+    if (SUMMARY_CODES.has(last.code) && list.length > 1) {
+      // A trailing summary only outranks earlier events when it is not
+      // itself an embed-stage block minority (rule 3 still applies to a
+      // summary that IS a lone embed block with no other summary after).
+      const embedBlocks = list.filter(ev => isBlock(ev) && ev.stage !== 'site');
+      const loneEmbedBlock = isBlock(last) && last.stage !== 'site'
+        && embedBlocks.length * 2 < list.length
+        && list.some(ev => SUMMARY_CODES.has(ev.code) && ev !== last && !isBlock(ev));
+      if (!loneEmbedBlock) return { code: last.code, stage: last.stage || 'embed' };
+    }
+    const siteBlock = [...list].reverse().find(ev => isBlock(ev) && ev.stage === 'site');
+    if (siteBlock) return { code: siteBlock.code, stage: siteBlock.stage };
+    const embedBlocks = list.filter(ev => isBlock(ev) && ev.stage !== 'site');
+    const embedBlockDominant = embedBlocks.length > 0 && embedBlocks.length * 2 >= list.length;
+    for (const code of REASON_PRIORITY) {
+      if ((code === 'blocked_or_auth' || code === 'expired_token') && !embedBlockDominant) continue;
+      const hit = list.filter(ev => ev.code === code)
+        .find(ev => code !== 'blocked_or_auth' && code !== 'expired_token' ? true : ev.stage !== 'site');
+      if (hit) return { code: hit.code, stage: hit.stage || 'embed' };
+    }
+    if (list.length === 1) return { code: last.code, stage: last.stage || 'embed' };
+    // All events were minority embed blocks: fall through to the last
+    // non-block event if any, else the final event.
+    const nonBlock = [...list].reverse().find(ev => !isBlock(ev));
+    if (nonBlock) return { code: nonBlock.code, stage: nonBlock.stage || 'embed' };
+    return { code: last.code, stage: last.stage || 'embed' };
   }
   if (fallbackCode && REASONS.has(fallbackCode)) return { code: fallbackCode, stage: 'embed' };
   return null;
@@ -156,6 +227,7 @@ module.exports = {
   withStatusContext,
   createState,
   noteReason,
+  clearReasonEvents,
   diagFromErr,
   reasonForHttpStatus,
   terminalReason,

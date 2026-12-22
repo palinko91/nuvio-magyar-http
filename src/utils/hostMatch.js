@@ -107,11 +107,21 @@ function voeFamilyHost(host) {
   const sld = String(reg.split('.')[0] || '').toLowerCase();
   return sld === 'voe' || sld.startsWith('voe-');
 }
-/** Phase 15 (F3b): redirect-hop policy — same host, the established
+/** Established VOE mirror hosts (exact registrable only, never wildcards).
+ *  susanexpectcare.com was already established in-tree. brittanytotalunder.com
+ *  (voe.sx JS-redirect target) and arianathankspecial.com (susanexpectcare
+ *  HTTP-redirect target) were live-verified 2026-12-22: deterministic per
+ *  slug, serving the canonical VOE payload whose file_code matches the
+ *  requested slug (enforced at emission in hosters.js/crypto_decoders.js).
+ *  Unknown rotating mirrors stay blocked. */
+const VOE_ESTABLISHED_MIRROR_HOSTS = new Set([
+  'susanexpectcare.com', 'brittanytotalunder.com', 'arianathankspecial.com'
+]);
+/** Phase 15 (F3b): redirect-hop policy — same host, an established
  *  mirror, or a strict VOE-family registrable. */
 function voeHopAllowed(host, sameHost) {
   const h = String(host || '').toLowerCase().replace(/\.$/, '');
-  if (h === 'susanexpectcare.com') return true;
+  if (VOE_ESTABLISHED_MIRROR_HOSTS.has(h)) return true;
   if (sameHost && h === String(sameHost).toLowerCase().replace(/\.$/, '')) return true;
   return voeFamilyHost(h);
 }
@@ -139,12 +149,12 @@ function hasPunycodeLabel(host) {
 
 function isVoeCandidateHost(P) {
   if (!hosterGate(P)) return false;
-  if (segIs(P, 'voe') || P.sld.startsWith('voe-') || regIs(P, 'susanexpectcare.com')) return true;
+  if (segIs(P, 'voe') || P.sld.startsWith('voe-') || [...VOE_ESTABLISHED_MIRROR_HOSTS].some(m => regIs(P, m))) return true;
   return VOE_MIRROR_WORDS.some(w => segHas(P, w));
 }
 
 module.exports = {
   parseEmbedUrl, registrableOf, regIs, segIs, segHas, hosterGate,
   isVoeCandidateHost, VOE_MIRROR_WORDS,
-  voeFamilyHost, voeHopAllowed, isEmittablePayloadUrl, hasPunycodeLabel,
+  voeFamilyHost, voeHopAllowed, VOE_ESTABLISHED_MIRROR_HOSTS, isEmittablePayloadUrl, hasPunycodeLabel,
 };

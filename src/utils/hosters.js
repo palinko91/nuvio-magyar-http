@@ -392,6 +392,13 @@ async function extractVoe(embedUrl, sourceLabel = 'VOE', customTitle = '', clien
     const jsonScriptMatch = html.match(/<script type="application\/json">\["([^"]+)"\]<\/script>/i);
     if (jsonScriptMatch) {
       const data = decodeVoePayload(jsonScriptMatch[1]);
+      // Mirror payload must prove it is the requested file: a decoded
+      // file_code contradicting the requested slug means the mirror
+      // served a different video — never emit its media URLs.
+      if (data && slug && data.file_code && String(data.file_code) !== slug) {
+        try { require('./scraper_status').noteReason('extraction_failed', 'embed'); } catch {}
+        return streams;
+      }
       if (data) {
         const mp4Url = data.direct_access_url && typeof data.direct_access_url === 'string' && data.direct_access_url.startsWith('http') && isEmittablePayloadUrl(data.direct_access_url) ? data.direct_access_url : null; // Phase 15 F1: gate BEFORE probe/emission (loopback/credentialed/non-default-port payloads never contacted)
         let hlsHeight = 0;

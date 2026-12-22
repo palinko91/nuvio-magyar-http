@@ -482,6 +482,7 @@ function isTitleMatch(targetTitle, candidateTitle, targetYear, isSeries = false)
   if (JUNK_TITLE_REGEX.test(candidateTitle)) return false;
 
   const norm = (s) => s.toLowerCase()
+    .replace(/@/g, "a").replace(/\$/g, "s")
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")

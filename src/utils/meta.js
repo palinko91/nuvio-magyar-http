@@ -765,6 +765,8 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
       type,
       englishTitle: preloaded.en,
       hungarianTitle: preloaded.hu,
+      searchTitles: [...new Set([preloaded.hu, preloaded.en].filter(Boolean))],
+      titles: [...new Set([preloaded.hu, preloaded.en].filter(Boolean))],
       year: preloaded.year,
       runtimeMinutes: preloaded.runtime,
       season,
@@ -827,11 +829,15 @@ async function getMediaMetaUncached(type, rawId, opts = {}) {
     episodeTitle = HOHO_HORGASZ_EPISODES[season][episode];
   }
 
+  const resolvedEn = englishTitle || huTitle || id;
+  const resolvedHu = huTitle || englishTitle || id;
   const result = {
     imdbId: imdbId || id,
     type,
-    englishTitle: englishTitle || huTitle || id,
-    hungarianTitle: huTitle || englishTitle || id,
+    englishTitle: resolvedEn,
+    hungarianTitle: resolvedHu,
+    searchTitles: [...new Set([resolvedHu, resolvedEn].filter(Boolean))],
+    titles: [...new Set([resolvedHu, resolvedEn].filter(Boolean))],
     year,
     runtimeMinutes,
     season,

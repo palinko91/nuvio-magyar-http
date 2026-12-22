@@ -519,6 +519,15 @@ async function extractVoeDirectStreams(voeUrl, providerName, title, sourceId, si
       const scriptMatch = html.match(/<script[^>]*type=["']application\/json["'][^>]*>\s*\["([^"]+)"\]\s*<\/script>/i);
       if (scriptMatch) {
         const decoded = decodeVoePayload(scriptMatch[1]);
+        // Same file_code guard as hosters.js extractVoe: a mirror payload
+        // for a different slug must never be emitted.
+        let expectedSlug = null;
+        try {
+          const segs = new URL(currentUrl).pathname.split('/').filter(Boolean);
+          const cand = (segs[0] === 'e' || segs[0] === 'd') ? segs[1] : segs[0];
+          if (cand && /^[a-zA-Z0-9]+$/.test(cand)) expectedSlug = cand;
+        } catch {}
+        if (decoded && expectedSlug && decoded.file_code && String(decoded.file_code) !== expectedSlug) break;
         if (decoded) {
           const hlsUrl = decoded.source || decoded.file;
           const mp4Url = decoded.direct_access_url && typeof decoded.direct_access_url === 'string' && decoded.direct_access_url.startsWith('http') && isEmittablePayloadUrl(decoded.direct_access_url) ? decoded.direct_access_url : null; // Phase 15 F1: gate before probe/emission

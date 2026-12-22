@@ -35,7 +35,7 @@ function normalizeEpisodeText(s) {
 
 const SEASON_RE = /(?:^|[^0-9])(\d+)\s*\.?\s*(?:[eé]vad)/i;
 const SEASON_WORD_RE = /\bseason\s*(\d+)\b/i;
-const EPISODE_RE = /(?:^|[^0-9])(\d+)\s*\.?\s*(?:r[eé]sz)/i;
+const EPISODE_RE = /(?:^|[^0-9])(\d+)\s*\.?\s*(?:r[eé]sz|fejezet)/i;
 const EPISODE_ALT_RE = /(?:^|[^0-9])(\d+)\s*\.?\s*(?:epiz[oó]d)/i;
 const EPISODE_AFTER_RE = /\b(?:episode|epiz[oó]d)\s*(\d+)\b/i;
 // SxxExx with an optional separator. The s must not be glued to a
@@ -70,7 +70,7 @@ function parseEpisodeEvidence(text) {
       if (m) season = parseInt(m[1], 10);
     }
     if (episode == null) {
-      const m = nt.match(/(?:^|\s)(\d+)\s+resz/) || nt.match(/(?:^|\s)(\d+)\s+epizod/) || nt.match(/\b(?:episode|epizod)\s*(\d+)\b/);
+      const m = nt.match(/(?:^|\s)(\d+)\s+resz/) || nt.match(/(?:^|\s)(\d+)\s+epizod/) || nt.match(/(?:^|\s)(\d+)\s+fejezet/) || nt.match(/\b(?:episode|epizod)\s*(\d+)\b/);
       if (m) episode = parseInt(m[1], 10);
     }
   }

@@ -940,6 +940,10 @@ function supersedeNetMoziGate(info = {}) {
     if (!numEq(target.season, info.season) || !numEq(target.episode, info.episode)) return false;
     target.code = 'ok';
     target.provider = 'netmozi';
+    // Also supersede the ALS diagnostic events: the early token-less
+    // direct gate must not remain the terminal reason once the
+    // authenticated loadLinks flow has succeeded for this target.
+    try { require('../utils/scraper_status').clearReasonEvents(['blocked_or_auth', 'expired_token']); } catch (e) {}
     return true;
   } catch (e) {
     return false;
@@ -1712,6 +1716,11 @@ async function scrapeNetMoziDetailPage(targetPageUrl, cleanTitle, optsOrClientIp
     let directPreTried = false;
     const directFallback = async () => {
       if (directPreTried || !urlMid) return streams;
+      // The token-less direct listing cannot succeed without a verified
+      // guest session (live: HTTP 403 missing-token for every episode).
+      // Firing it anyway overwrites the recorded status with
+      // missing_token and masks the real detail/loadLinks outcome.
+      if (!getNetMoziSession().isVerified()) return streams;
       if (isSameMissingTokenTarget(getNetMoziStatus(), urlMid, urlS, urlE)) return streams;
       directPreTried = true;
       const fb = await scrapeMindjartDirect(urlMid, urlIsSeries, urlS, urlE, cleanTitle, { ...opts, mid: opts.mid || urlMid }, cookieJar);
