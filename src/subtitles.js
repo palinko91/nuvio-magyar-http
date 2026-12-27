@@ -1,6 +1,13 @@
 /**
  * Hungarian Subtitles Provider (OpenSubtitles v3 + TMDB->IMDb Bridge)
- * Returns direct UTF-8 transcoded .srt subtitle URLs with zero proxying.
+ * Returns direct .srt subtitle URLs with zero proxying. The upstream
+ * subs5 URLs under `/subencoding-stremio-utf8/` are already transcoded
+ * to UTF-8 by Stremio's server (verified live: valid UTF-8 bytes,
+ * `Content-Type: …; charset=utf-8`), so the wire encoding we declare
+ * must be UTF-8 there — see resolveWireSubEncoding. Declaring the
+ * upstream *source* encoding (e.g. CP1250 for Hungarian files) makes
+ * clients that honor SubEncoding decode UTF-8 bytes as CP1250 and
+ * show mojibake (elvégre → elvĂ©gre family).
  */
 
 const { safeFetchText } = require('./utils/safeFetch');
@@ -9,6 +16,28 @@ const SUBTITLES_CACHE = new Map();
 const IMDB_FROM_TMDB_CACHE = new Map();
 const CACHE_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 150;
+
+/**
+ * Encoding of the bytes actually served at `url`.
+ *
+ * - subs5 `/subencoding-stremio-utf8/` URLs: Stremio's server transcodes
+ *   the source file to UTF-8 (the `senc=` query only tells it the source
+ *   encoding; output verified UTF-8 for CP1250/CP1252/UTF-8/Unknown
+ *   sources). Declaring the source encoding here corrupts decoding in
+ *   clients that honor SubEncoding, so always declare UTF-8.
+ * - Any other URL: pass the upstream declaration through; missing or
+ *   `Unknown` falls back to UTF-8 (the historical default).
+ * Pure; never throws.
+ */
+function resolveWireSubEncoding(url, declared) {
+  const d = typeof declared === 'string' ? declared.trim() : '';
+  try {
+    const u = new URL(String(url || ''));
+    if (u.pathname.includes('/subencoding-stremio-utf8/')) return 'UTF-8';
+  } catch {}
+  if (!d || /^unknown$/i.test(d)) return 'UTF-8';
+  return d;
+}
 
 function setBoundedCache(map, key, val) {
   if (map.size >= MAX_CACHE_ENTRIES) {
@@ -121,7 +150,7 @@ async function getSubtitles(type, rawId, opts = {}) {
         id: String(s.id || `hu-${hunSubtitles.length + 1}`),
         url: String(s.url),
         lang: 'hun',
-        SubEncoding: s.SubEncoding || 'UTF-8',
+        SubEncoding: resolveWireSubEncoding(s.url, s.SubEncoding),
         movieReleaseName: s.movieReleaseName || s.subtitleFileName || 'Magyar felirat'
       });
     }
@@ -136,4 +165,4 @@ async function getSubtitles(type, rawId, opts = {}) {
   }
 }
 
-module.exports = { getSubtitles };
+module.exports = { getSubtitles, resolveWireSubEncoding };
