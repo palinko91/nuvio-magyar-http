@@ -17,6 +17,17 @@ const IMDB_FROM_TMDB_CACHE = new Map();
 const CACHE_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 150;
 
+// Only genuine Stremio subs5 hosts serve the transcoding endpoint:
+// https, hostname exactly `subs<digits>.strem.io` (no lookalikes, no
+// trailing-dot/userinfo/port tricks — URL parsing normalizes those
+// into hostname/protocol fields we check), plus the transcoding path
+// segment. Anything else is never rewritten or re-declared.
+const SUBS5_HOST_RE = /^subs\d*\.strem\.io$/i;
+function isTranscodedSubs5Url(u) {
+  return !!u && u.protocol === 'https:' && SUBS5_HOST_RE.test(u.hostname)
+    && u.pathname.includes('/subencoding-stremio-utf8/');
+}
+
 /**
  * Encoding of the bytes actually served at `url`.
  *
@@ -33,10 +44,50 @@ function resolveWireSubEncoding(url, declared) {
   const d = typeof declared === 'string' ? declared.trim() : '';
   try {
     const u = new URL(String(url || ''));
-    if (u.pathname.includes('/subencoding-stremio-utf8/')) return 'UTF-8';
+    if (isTranscodedSubs5Url(u)) return 'UTF-8';
   } catch {}
   if (!d || /^unknown$/i.test(d)) return 'UTF-8';
   return d;
+}
+
+// Declared source-encoding label -> `senc` query value understood by the
+// subs5 transcoder. Labels outside this map are never guessed.
+const SENC_LABELS = new Map([
+  ['utf-8', 'utf-8'], ['utf8', 'utf-8'],
+  ['cp1250', 'cp1250'], ['windows-1250', 'cp1250'],
+  ['cp1252', 'cp1252'], ['windows-1252', 'cp1252']
+]);
+
+/**
+ * Returns `url` with `senc=<declared source encoding>` appended when the
+ * upstream transcoder would otherwise have to guess the encoding.
+ *
+ * subs5 `/subencoding-stremio-utf8/` URLs transcode the source file to
+ * UTF-8. When `senc` is absent the transcoder guesses (live-verified:
+ * it mis-detects UTF-8 Hungarian sources as cp1252 and serves
+ * double-encoded mojibake text, e.g. Stranger Things S4E7
+ * "GyerÃ¼nk mÃ¡r!" — appending `senc=utf-8` serves clean text).
+ * When `senc` is already present (e.g. Hungarian CP1250 entries) the
+ * URL is returned byte-identical. Non-transcoded URLs, missing/Unknown
+ * declarations, and malformed URLs are also returned unchanged.
+ * Pure; never throws.
+ */
+function withSourceEncodingParam(url, declared) {
+  const d = typeof declared === 'string' ? declared.trim().toLowerCase() : '';
+  const senc = SENC_LABELS.get(d);
+  if (!senc) return url;
+  try {
+    const u = new URL(String(url || ''));
+    if (!isTranscodedSubs5Url(u)) return url;
+    // Never overwrite/duplicate an existing senc, whatever its case.
+    for (const k of u.searchParams.keys()) {
+      if (k.toLowerCase() === 'senc') return url;
+    }
+    u.searchParams.set('senc', senc);
+    return u.toString();
+  } catch {
+    return url;
+  }
 }
 
 function setBoundedCache(map, key, val) {
@@ -143,12 +194,13 @@ async function getSubtitles(type, rawId, opts = {}) {
       if (!s || !s.url) continue;
       const lang = String(s.lang || '').toLowerCase().trim();
       if (lang !== 'hun' && lang !== 'hu') continue;
-      if (seenUrls.has(s.url)) continue;
-      seenUrls.add(s.url);
+      const wireUrl = withSourceEncodingParam(String(s.url), s.SubEncoding);
+      if (seenUrls.has(wireUrl)) continue;
+      seenUrls.add(wireUrl);
 
       hunSubtitles.push({
         id: String(s.id || `hu-${hunSubtitles.length + 1}`),
-        url: String(s.url),
+        url: wireUrl,
         lang: 'hun',
         SubEncoding: resolveWireSubEncoding(s.url, s.SubEncoding),
         movieReleaseName: s.movieReleaseName || s.subtitleFileName || 'Magyar felirat'
@@ -165,4 +217,4 @@ async function getSubtitles(type, rawId, opts = {}) {
   }
 }
 
-module.exports = { getSubtitles, resolveWireSubEncoding };
+module.exports = { getSubtitles, resolveWireSubEncoding, withSourceEncodingParam };
