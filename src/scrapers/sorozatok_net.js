@@ -6,6 +6,18 @@ const { extractIndavideoStreams } = require('./indavideo');
 const { extractOkRuStreams } = require('./filmezek');
 const { parseEpisodeEvidence, parseLabelledSeason } = require('../utils/episodeDiscovery');
 
+// Test-only transport seam (mirrors safeFetch's setSafeFetcherForTests):
+// lets offline tests stub the fingerprinted transport and observe the
+// exact signals handed to each stage. Null = production cfRequest.
+let cfRequestForTests = null;
+function cfFetch(url, options, redirectCount) {
+  const impl = cfRequestForTests || cfRequest;
+  return redirectCount === undefined ? impl(url, options) : impl(url, options, redirectCount);
+}
+function setCfRequestForTests(fn) {
+  cfRequestForTests = typeof fn === 'function' ? fn : null;
+}
+
 function normalizeTitle(str) {
   if (!str) return '';
   return str
@@ -23,11 +35,14 @@ const seriesPageCache = new Map();
 const PAGE_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_PAGE_CACHE = 15;
 
-async function getSorozatokIndex() {
+async function getSorozatokIndex(signal = null) {
   if (searchIndexCache && Date.now() - searchIndexTime < 6 * 3600 * 1000) {
     return searchIndexCache;
   }
-  const res = await cfRequest('https://sorozatok.net/api/search.json', { timeoutMs: 7000 });
+  // Pre-aborted callers must not start network work they will never
+  // consume; the cached-or-empty result keeps the historical contract.
+  if (signal && signal.aborted) return searchIndexCache || [];
+  const res = await cfFetch('https://sorozatok.net/api/search.json', { timeoutMs: 7000, signal });
   if (res?.status === 200 && res.text) {
     try {
       const parsed = JSON.parse(res.text);
@@ -46,8 +61,9 @@ async function getSorozatokIndex() {
  * Supports Videa, Videakid, Indavideo, OK.ru (both Vercel & Self-Host)
  * and VOE direct HLS/MP4 (Self-Host only, since VOE tokens are IP-bound).
  */
-async function resolveHosterStream(rawUrl, epLabel) {
+async function resolveHosterStream(rawUrl, epLabel, signal = null) {
   const streams = [];
+  if (signal && signal.aborted) return streams;
   if (!rawUrl || typeof rawUrl !== 'string') return streams;
   const url = rawUrl.startsWith('//') ? 'https:' + rawUrl : rawUrl;
   const lower = url.toLowerCase();
@@ -57,7 +73,7 @@ async function resolveHosterStream(rawUrl, epLabel) {
     if (lower.includes('videa.hu') || lower.includes('videakid.hu')) {
       const vMatch = url.match(/[?&]v=([a-zA-Z0-9]{16})/) || url.match(/-([a-zA-Z0-9]{16})(?:$|[/?#])/);
       if (vMatch) {
-        const vd = await extractVideaStreams(vMatch[1]);
+        const vd = await extractVideaStreams(vMatch[1], signal);
         if (vd && vd.sources) {
           for (const vs of vd.sources) {
             const qualLabel = vs.height >= 1080 ? '1080p FHD' : vs.height >= 720 ? '720p HD' : `${vs.height}p`;
@@ -80,7 +96,7 @@ async function resolveHosterStream(rawUrl, epLabel) {
     if (lower.includes('indavideo.hu')) {
       const iMatch = url.match(/(?:video\/|v\/)([a-zA-Z0-9]+)/);
       if (iMatch) {
-        const iData = await extractIndavideoStreams(iMatch[1]);
+        const iData = await extractIndavideoStreams(iMatch[1], signal);
         for (const is of (iData?.streams || [])) {
           const qualLabel = is.height >= 1080 ? '1080p FHD' : is.height >= 720 ? '720p HD' : `${is.height}p`;
           streams.push({
@@ -99,7 +115,10 @@ async function resolveHosterStream(rawUrl, epLabel) {
 
     // 3. OK.ru (Direct HLS/MP4)
     if (lower.includes('ok.ru')) {
-      const okStreams = await extractOkRuStreams(url, 'Sorozatok.net');
+      // mediaMeta carries only the signal here: its season field gates
+      // OK.ru's duration reject, and this call site historically passed
+      // none — preserving that behavior exactly.
+      const okStreams = await extractOkRuStreams(url, 'Sorozatok.net', { signal });
       for (const os of okStreams) {
         os.source = 'sorozatoknet';
         streams.push(os);
@@ -109,7 +128,7 @@ async function resolveHosterStream(rawUrl, epLabel) {
 
     // 4. VOE (Self-Host Direct HLS/MP4 extraction)
     if (lower.includes('voe.sx') || lower.includes('voe.')) {
-      const voeStreams = await extractVoeDirectStreams(url, 'Sorozatok.net', epLabel, 'sorozatoknet');
+      const voeStreams = await extractVoeDirectStreams(url, 'Sorozatok.net', epLabel, 'sorozatoknet', signal);
       streams.push(...voeStreams);
       return streams;
     }
@@ -159,12 +178,19 @@ function parseSorozatokEpisodeNums(epTitle) {
 }
 
 async function scrapeSorozatokNet(meta) {
+  // Caller deadline signal (addon race): every network stage below
+  // receives it, and stage boundaries re-check it so a cancelled
+  // scrape starts no further work and settles promptly (releasing
+  // the provider limiter slot held by the orchestrator).
+  const signal = (meta && meta.signal) || null;
+  if (signal && signal.aborted) return [];
   const rawTitles = meta.searchTitles || meta.titles || [meta.hungarianTitle, meta.englishTitle];
   const titles = [...new Set(rawTitles.filter(Boolean))];
   const { type, season, episode } = meta;
   if (type !== 'series' || season == null || episode == null) return [];
 
-  const index = await getSorozatokIndex();
+  const index = await getSorozatokIndex(signal);
+  if (signal && signal.aborted) return [];
   const normTargets = titles.map(normalizeTitle).filter(Boolean);
   let matchedSeries = null;
 
@@ -204,8 +230,9 @@ async function scrapeSorozatokNet(meta) {
   if (cachedPage && Date.now() - cachedPage.ts < PAGE_CACHE_TTL_MS) {
     seriesHtml = cachedPage.html;
   } else {
-    const seriesRes = await cfRequest(seriesUrl, { timeoutMs: 5500 });
+    const seriesRes = await cfFetch(seriesUrl, { timeoutMs: 5500, signal });
     seriesHtml = seriesRes?.text || null;
+    if (signal && signal.aborted) return [];
     if (seriesHtml) {
       if (seriesPageCache.size >= MAX_PAGE_CACHE) {
         const oldest = seriesPageCache.keys().next().value;
@@ -275,7 +302,8 @@ async function scrapeSorozatokNet(meta) {
     try {
       const epRes = await safeFetchText(epUrl, {
         timeoutMs: 6000, maxBytes: 4 * 1024 * 1024,
-        allowedHosts: ['sorozatok.net']
+        allowedHosts: ['sorozatok.net'],
+        signal
       });
       if (epRes.ok) epPageText = await epRes.text();
     } catch { return []; }
@@ -287,9 +315,10 @@ async function scrapeSorozatokNet(meta) {
     targetEmbedId = embedIdMatch[1];
   }
 
+  if (signal && signal.aborted) return [];
   const goUrl = `https://sorozatok.net/go.php?id=${targetEmbedId}&key=${urlId}`;
-  const sbPage = await cfRequest(goUrl, { timeoutMs: 6500 }, 4);
-  if (!sbPage?.text) return [];
+  const sbPage = await cfFetch(goUrl, { timeoutMs: 6500, signal }, 4);
+  if ((signal && signal.aborted) || !sbPage?.text) return [];
 
   const hunterRegex = /decodeURIComponent\(escape\(r\)\)\}\(\s*"([^"]+)",\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/g;
   const hosterUrls = [];
@@ -305,12 +334,14 @@ async function scrapeSorozatokNet(meta) {
 
   await Promise.allSettled(
     hosterUrls.slice(0, 4).map(async (vpUrl) => {
-      const vpRes = await cfRequest(vpUrl, { timeoutMs: 5500 }, 0);
+      if (signal && signal.aborted) return;
+      const vpRes = await cfFetch(vpUrl, { timeoutMs: 5500, signal }, 0);
+      if (signal && signal.aborted) return;
       const loc = vpRes?.headers?.location;
       if (!loc || seen.has(loc)) return;
       seen.add(loc);
 
-      const resolved = await resolveHosterStream(loc, targetEpTitle || `${(matchedSeries?.cat_name || meta.hungarianTitle || meta.englishTitle)} S${season}E${episode}`);
+      const resolved = await resolveHosterStream(loc, targetEpTitle || `${(matchedSeries?.cat_name || meta.hungarianTitle || meta.englishTitle)} S${season}E${episode}`, signal);
       streams.push(...resolved);
     })
   );
@@ -325,4 +356,4 @@ async function scrapeSorozatokNet(meta) {
   return streams;
 }
 
-module.exports = { scrapeSorozatokNet, searchSorozatokNet: scrapeSorozatokNet, getSorozatokIndex, parseSorozatokEpisodeNums };
+module.exports = { scrapeSorozatokNet, searchSorozatokNet: scrapeSorozatokNet, getSorozatokIndex, parseSorozatokEpisodeNums, setCfRequestForTests };

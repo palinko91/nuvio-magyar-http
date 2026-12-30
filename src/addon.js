@@ -408,6 +408,22 @@ function parseTimeoutValue(raw) {
   return Math.min(15000, Math.max(250, ms));
 }
 
+// Fast-race deadline (S5E4 investigation): the historical 6000ms cap
+// stays the default for every user. Only an explicitly configured
+// timeout (or a programmatic timeoutMs above the 6500ms default) may
+// extend the fast race, bounded by the same 15000ms safety ceiling
+// parseTimeoutValue enforces.
+// Callers in getStreams pass a timeoutMs already clamped by the
+// remote-cloud (5200/6500) and stage-fast (4500) caps, so those
+// existing protections keep applying underneath this computation;
+// Vercel additionally keeps its hard 5200ms cap here.
+function computeFastTimeoutMs(timeoutMs, timeoutExplicit = false) {
+  const t = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 6500;
+  if (isVercelRuntime()) return Math.min(t, 5200);
+  const cap = (timeoutExplicit === true || t > 6500) ? 15000 : 6000;
+  return Math.min(t, cap);
+}
+
 function parseConfig(configStr, query = {}) {
   const config = {
     sources: [...DEFAULT_CONFIG.sources],
@@ -442,7 +458,7 @@ function parseConfig(configStr, query = {}) {
   }
   if (query.timeout) {
     const ms = parseTimeoutValue(query.timeout);
-    if (ms !== null) config.timeoutMs = ms;
+    if (ms !== null) { config.timeoutMs = ms; config.timeoutExplicit = true; }
   }
 
   if (!configStr) return config;
@@ -466,7 +482,7 @@ function parseConfig(configStr, query = {}) {
       }
       if (parsed.timeout) {
         const ms = parseTimeoutValue(parsed.timeout);
-        if (ms !== null) config.timeoutMs = ms;
+        if (ms !== null) { config.timeoutMs = ms; config.timeoutExplicit = true; }
       }
       return config;
     }
@@ -491,7 +507,7 @@ function parseConfig(configStr, query = {}) {
       config.subtitles = !parseBoolFlag(val, false);
     } else if (key === 'timeout') {
       const ms = parseTimeoutValue(val);
-      if (ms !== null) config.timeoutMs = ms;
+      if (ms !== null) { config.timeoutMs = ms; config.timeoutExplicit = true; }
     }
   }
 
@@ -905,7 +921,7 @@ async function getStreams(type, rawId, config = {}) {
     }
     const fastScrapers = activeScrapers.filter(s => s.fast);
     const otherScrapers = activeScrapers.filter(s => !s.fast);
-    const fastTimeoutMs = Math.min(timeoutMs, isVercelRuntime() ? 5200 : 6000);
+    const fastTimeoutMs = computeFastTimeoutMs(timeoutMs, config.timeoutExplicit === true);
     const startedAt = Date.now();
     const slowEligible = otherScrapers.length > 0 && config.stage !== 'fast';
     const deadlineAt = startedAt + META_BUDGET_MS + fastTimeoutMs + (slowEligible ? timeoutMs : 0);
@@ -1326,6 +1342,8 @@ module.exports = {
     limiterStats: allLimiterStats,
     getProviderLimiter,
     seasonEpisodeFromId,
-    fallbackMetaFromId
+    fallbackMetaFromId,
+    computeFastTimeoutMs,
+    parseConfig
   }
 };
